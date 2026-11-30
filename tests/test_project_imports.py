@@ -135,7 +135,7 @@ class ManualImportTests(unittest.TestCase):
         claimed, = (self.out / "inbox").rglob(f.name)
         self.assertIn(str(claimed), project.status(self.out))
         retry = self.cli("--inbox")
-        self.assertIn(str(claimed), retry.stdout)
+        self.assertIn(str(claimed.resolve()), retry.stdout)
         self.assertIn("move", retry.stdout)
         # If the writer dies after publication, recovery points at that precise action.
         claimed.rename(f)
