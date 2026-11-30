@@ -277,7 +277,7 @@ def build_one(src: Path, out_html: Path, out_pdf: Path, lang: str = "en") -> Non
         print(f"{out_html.name} via builtin converter (install pandoc for a nicer one)")
     engine = next((e for e in ENGINES if shutil.which(e)), None)
     if shutil.which("pandoc") and engine:
-        ok = _run(["pandoc", src.name, "--toc", "--toc-depth=2", f"--pdf-engine={engine}",
+        ok = _run(["pandoc", src.name, f"--pdf-engine={engine}",
                    "-V", "geometry:margin=2.2cm", "-V", "colorlinks=true", "-V", "mainfont=",
                    "-o", out_pdf.name], HERE)
         print(f"{out_pdf.name} via pandoc+{engine}" if ok else f"{out_pdf.name} via pandoc FAILED")
@@ -294,7 +294,8 @@ def main() -> int:
         for name in stamp_translations(HERE.parent):
             print(f"stamped {name}")
         return 0
-    sync_check_count()
+    if any(count_mentions(f.read_text(encoding="utf-8")) for f in doc_files()):
+        sync_check_count()
     build_one(SRC, OUT_HTML, OUT_PDF)
     for lang in DOC_LANGS:
         src = HERE / f"USER_MANUAL.{lang}.md"

@@ -4,6 +4,9 @@ All notable changes to scitech-librarian. Dates are release dates.
 
 ## Unreleased
 
+- Shortened the README and researcher’s manual in all five languages. The command
+  reference now holds the full option list.
+
 - Automated searches reserve unique archive directories. The count history records
   the full run ID and can be recovered offline with `--publish-history RUN_DIR`.
   Existing timestamp-only archives remain readable.

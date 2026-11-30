@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Offline regression tests for archive identity and count history."""
 import csv
 import io

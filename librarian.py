@@ -436,8 +436,7 @@ def unpaywall(doi: str) -> dict:
 # ---------------------------------------------------------------------------
 # Declarative backends: every JSON-REST database is DATA, not code.
 # ---------------------------------------------------------------------------
-# A backend entry has four parts (README, "Adding a database (no code)", and
-# docs/DESIGN.md 2.2 walk through one end to end):
+# See docs/FUTURE_BACKENDS.md for an example. Each backend entry describes:
 #   syntax   how to render the structural query in this engine's grammar
 #   request  url, param templates ({q} query, {n} page size, {page}/{start}/
 #            {cursor} pagination, {contact} CONTACT_EMAIL), paging style

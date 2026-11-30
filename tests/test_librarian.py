@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import shutil
 import sys
 import tempfile
 from unittest.mock import patch
@@ -236,7 +238,7 @@ try:
     check("core key is optional (backend usable with no CORE_API_KEY)",
           "core" in lib.NOKEY)
 
-    CANNED["export.arxiv.org"] = (
+    ARXIV_RESPONSE = (
         b'<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom" '
         b'xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" '
         b'xmlns:arxiv="http://arxiv.org/schemas/atom">'
@@ -244,6 +246,7 @@ try:
         b'<entry><title>ArXiv paper</title><published>2022-01-01</published>'
         b'<id>http://arxiv.org/abs/2201.00001</id><summary>S</summary>'
         b'<author><name>B. Author</name></author></entry></feed>')
+    CANNED["export.arxiv.org"] = ARXIV_RESPONSE
     total, recs = lib.bk_arxiv("q", 10)
     check("arxiv total parsed from Atom", total == 1)
     check("arxiv preprint journal label", recs[0]["journal"] == "arXiv preprint")
@@ -1148,7 +1151,7 @@ _d = {"counts": {"A": {"openalex": 500}, "B": {"openalex": 500}}, "backends": ["
 check("capped heuristic counts junk per block/backend (B is not capped by A's junk)",
       sorted(n for n, _, _ in report.stats(_d)["capped"]) == ["A"])
 
-# docs guard: every CLI flag of every script (and subcommand) is in the manual and AGENTS.md
+# Every CLI flag belongs in the command reference linked by the researcher’s manual.
 import re as _re
 _MAN = (HERE.parent / "docs" / "USER_MANUAL.md").read_text(encoding="utf-8")
 _AG = (HERE.parent / "AGENTS.md").read_text(encoding="utf-8")
@@ -1164,10 +1167,10 @@ for script in ("librarian.py", "project.py", "report.py", "journals.py", "wos_ma
         for fl in sorted(set(_re.findall(r"(?<![\w-])--[a-z][a-z-]+", h))):
             if fl in ("--help", "--version"):
                 continue
-            for doc, name in ((_MAN, "manual"), (_AG, "AGENTS")):
-                if fl not in doc:
-                    _missing.append(f"{name}:{script}{' ' + sub[0] if sub else ''} {fl}")
-check("docs guard: every CLI flag appears in USER_MANUAL.md and AGENTS.md", not _missing, "; ".join(_missing))
+            if fl not in _AG:
+                _missing.append(f"{script}{' ' + sub[0] if sub else ''} {fl}")
+check("manual links to a command reference covering every CLI flag",
+      "](../AGENTS.md)" in _MAN and not _missing, "; ".join(_missing))
 
 # roadmap guard: the README's Roadmap and docs/FUTURE_BACKENDS.md are one list.
 # 3.4.3 came from these two drifting -- the roadmap advertised DBLP as a
@@ -1258,13 +1261,10 @@ check("every tracked .py carries the SPDX header", not _nospdx, f"missing: {_nos
 _ci = (HERE.parent / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
 _no_os = [o for o in ("ubuntu-latest", "windows-latest", "macos-latest") if o not in _ci]
 check("CI matrix covers Linux, Windows and macOS", not _no_os, f"missing: {_no_os}")
-_pos = _re.compile(r"Linux,\s+Windows\s+and\s+macOS")          # any hard-wrap
-_neg = _re.compile(r"Linux and\s+Windows")                       # nowhere, in any prose
-_need = {"README": 2, "manual": 1, "AGENTS": 1}                    # README says it twice
-_stale = [n for n, d in (("README", _readme), ("manual", _MAN), ("AGENTS", _AG))
-          if len(_pos.findall(d)) < _need[n] or _neg.search(d)]
-check("README (x2), manual and AGENTS.md state the CI platforms as Linux, Windows and macOS",
-      not _stale, f"stale platform wording in: {_stale}")
+_contributing = (HERE.parent / "CONTRIBUTING.md").read_text(encoding="utf-8")
+check("contributors can find the CI platforms and researchers can reach the actual workflow",
+      "Linux, Windows and macOS" in _contributing
+      and "/actions/workflows/tests.yml)" in _readme)
 
 # the vendored checker must stay byte-identical to the canonical copy on every
 # platform: a Windows checkout with core.autocrlf=true would turn it CRLF
@@ -1306,6 +1306,34 @@ with tempfile.TemporaryDirectory() as _td:
           len(_results) >= 3 and all(r.returncode == 0 for r in _results)
           and any((Path(_td) / "study/lit/reports").glob("*/report.md")),
           str([r.stderr for r in _results if r.returncode]))
+# Exercise the README's first search in an isolated installation, including its
+# default output layout. Use the same Atom response as the backend parser test.
+with tempfile.TemporaryDirectory() as _td:
+    _root = Path(_td)
+    for _src in [*(HERE.parent.glob("*.py")), HERE.parent / "queries.example.json"]:
+        shutil.copyfile(_src, _root / _src.name)
+    (_root / "response.xml").write_bytes(ARXIV_RESPONSE)
+    _offline_search = (
+        "import io, runpy, sys, urllib.request; from pathlib import Path; "
+        "data = Path('response.xml').read_bytes(); "
+        "urllib.request.urlopen = lambda *args, **kwargs: io.BytesIO(data); "
+        "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+    )
+    _commands = [shlex.split(ln)[1:] for ln in _readme.splitlines() if ln.startswith("python ")]
+    _results = []
+    for _script, *_args in _commands:
+        _cmd = [sys.executable]
+        if _script == "librarian.py":
+            _cmd.extend(["-c", _offline_search])
+        _results.append(_sp.run([*_cmd, _script, *_args], cwd=_root, capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", timeout=30))
+    _html = list((_root / "lit/reports").glob("*/report.html"))
+    _archived = list((_root / "lit/runs").glob("*/counts.json"))
+    check("README quick start retrieves the example block and renders the project report",
+          all(r.returncode == 0 for r in _results) and len(_archived) == len(_html) == 1
+          and json.loads(_archived[0].read_text(encoding="utf-8")) == {"PSC": {"arxiv": 1}}
+          and "ArXiv paper" in _html[0].read_text(encoding="utf-8"),
+          str([r.stderr for r in _results if r.returncode]) or str(_archived))
 # The manual PDF must be reproducible: pandoc + xelatex stamp CreationDate,
 # ModDate and the trailer /ID from SOURCE_DATE_EPOCH when it is set, so
 # build_manual.py derives it from the manual's own front-matter date and an
@@ -1378,7 +1406,10 @@ def _flags(text):
 def _targets(text):
     # in-page anchors are language-specific (GitHub derives them from the
     # heading text), so they are not held to parity
-    return {t for t in _re.findall(r"\]\(([^)\s]+)\)", text)
+    # Each language links its own rendered manual. Check the common target here
+    # and the existence of each translated artifact in the checks below.
+    return {_re.sub(r"USER_MANUAL\.(?:pt-BR|es|de|fr)\.(html|pdf)$", r"USER_MANUAL.\1", t)
+            for t in _re.findall(r"\]\(([^)\s]+)\)", text)
             if not t.startswith("#")
             and not _re.search(r"(README|USER_MANUAL)(\.[a-zA-Z-]+)?\.md$", t)}
 
@@ -1458,7 +1489,8 @@ for _lang in ("pt-BR", "es", "de", "fr"):
     _pp = HERE.parent / "docs" / f"USER_MANUAL.{_lang}.pdf"
     check(f"[{_lang}] built USER_MANUAL.{_lang}.html carries librarian.VERSION and the .pdf exists",
           _hp.exists() and lib.VERSION in _hp.read_text(encoding="utf-8", errors="replace")
-          and _pp.exists() and _pp.stat().st_size > 10000)
+          and _pp.exists() and _pp.stat().st_size > 10000
+          and all(f"](docs/{p.name})" in _rt for p in (_hp, _pp)))
 
 # ---------------------------------------------------------------------------
 print("\n3.5.1: the review of 3.5.0 (line-by-line read of every module)")
@@ -1792,21 +1824,19 @@ def test_offline_suite():
 
 # ---------------------------------------------------------------------------
 # check-count guard -- deliberately NOT a check(): it runs when the total is
-# final, so there is no "keep this last" fragility and no +1. Every doc that
-# quotes the count (build_manual.py syncs the first three; the HTML is built
-# from the manual) must say exactly CHECKS, at least once each.
+# final. A document that quotes the suite size must use the actual count.
 _counted = [("README.md", _readme), ("USER_MANUAL.md", _MAN),
             ("AGENTS.md", _AG), ("USER_MANUAL.html", _HTMLDOC)]
 for _lang in ("pt-BR", "es", "de", "fr"):          # translations quote it too
     for _rel in (f"README.{_lang}.md", f"docs/USER_MANUAL.{_lang}.md"):
         if (HERE.parent / _rel).exists():
             _counted.append((_rel, (HERE.parent / _rel).read_text(encoding="utf-8")))
-_badcnt = [n for n, d in _counted if set(_bm.count_mentions(d)) != {CHECKS}]
+_badcnt = [n for n, d in _counted if any(n != CHECKS for n in _bm.count_mentions(d))]
 if _badcnt:
     FAILED.append("docs quote the actual check count")
 print("\nsummary")
 if _badcnt:
-    print(f"  count guard: {', '.join(_badcnt)} do not quote exactly {CHECKS}"
+    print(f"  count guard: {', '.join(_badcnt)} quote a stale suite size (current count {CHECKS})"
           " (run docs/build_manual.py, restage README/manual/AGENTS/HTML)")
 if FAILED:
     print(f"  {len(FAILED)} FAILED: {', '.join(FAILED)}")

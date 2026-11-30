@@ -5,8 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Databases are configuration, not code (README, *Adding a database*).
-        `docs/FUTURE_BACKENDS.md` has vetted starting points. Documented APIs
+        See the provider examples in `docs/FUTURE_BACKENDS.md`. Documented APIs
         only: no scraping, no Google Scholar, no paywall circumvention — a
         proposal that needs any of those will be closed however good it is.
 
