@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: e0e3c0c1c20af34a -->
+<!-- source-digest: 7c25e46ffbd2645a -->
 
 [![Tests](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml/badge.svg)](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
@@ -157,9 +157,7 @@ berührt, ernst — nicht als Kleingedrucktes, sondern als Konstruktionsprinzip:
   Portugiesisch, Spanisch, Deutsch oder Französisch. Datensätze,
   Abfragestrings, Blocknamen, Dateinamen und Logs werden nie übersetzt: ein
   Bericht bleibt in jeder Sprache eine getreue Aufzeichnung der Suche.
-- **Absturzsicher durch Checkpoints.** Trefferzahlen werden nach *jedem*
-  API-Aufruf gespeichert und Strg-C ist sicher — ein Hänger spät in einem
-  langen Lauf verliert nichts.
+- **Gesicherter Fortschritt.** Trefferzahlen werden gespeichert, sobald ein Anbieter einen Abfrageblock abgeschlossen hat. Bei einem Abbruch können die bereits abgerufenen Seiten der laufenden Abfrage verloren gehen.
 - **Ein Schrottfilter mit Belegen.** OpenAlex indexiert nicht kuratierte
   Repositorien; in einem Lauf mit 5.146 Datensätzen kamen 15,3 % seiner
   Datensätze von Zenodo, SSRN, Figshare und dergleichen — gegenüber 0 % bei

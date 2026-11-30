@@ -78,6 +78,15 @@ class RunIdentityTests(Fixture):
         self.assertIn("test/runs", err)
         fetch.assert_not_called()
 
+    def test_standalone_search_retains_provenance(self):
+        with patch.dict(sys.modules, {"project": None}):
+            status, err = self.search(lambda q, n: (1, [record("standalone")]))
+        self.assertEqual(status, 0, err)
+        run, = (self.out / "runs").iterdir()
+        saved, = read(run / "all_records.json")
+        self.assertEqual(saved["first_seen"], read(run / "meta.json")["started"])
+        self.assertEqual(saved["found_by"], ["openalex@" + run.name])
+
     def test_full_run_provenance_and_clock(self):
         status, err = self.search(lambda q, want: (1, [record("saved")]))
         self.assertEqual(status, 0, err)
@@ -141,6 +150,34 @@ class ArchiveReaderTests(Fixture):
         for ident, value in zip([self.legacy] + IDS, [1, 3, 4, 5]):
             self.assertIn(f"| {ident} | {value} |", md)
         self.assertFalse(report._drift(report.load_run(self.out / "runs" / self.legacy)))
+
+    def test_checklist_distinguishes_unavailable_history_and_same_second_peers(self):
+        run = self.out / "runs" / IDS[-1]
+        header, _, *peers = self.table.read_text(encoding="utf-8").splitlines()
+        for contents, expected in (("damaged", "Count history unavailable"),
+                                   ("\n".join([header] + peers), "No strictly earlier start is recorded")):
+            self.table.write_text(contents + "\n", encoding="utf-8")
+            report.write_reports(run, "full", ["md"])
+            item = next(line for line in (run / "report.md").read_text(encoding="utf-8").splitlines()
+                        if line.startswith("| 12 |"))
+            self.assertIn(expected, item)
+
+    def test_partial_or_different_provider_sets_do_not_establish_drift(self):
+        run = self.out / "runs" / IDS[0]
+        for new_counts in ({"x": 1, "y": "ERR"}, {"x": 1}, {"x": 1, "z": 0}):
+            dump(run / "counts.json", {"A": new_counts})
+            with self.table.open("w", encoding="utf-8", newline="") as f:
+                csv.writer(f).writerows([["timestamp", "block", "backend", "count", "run_id"],
+                                         [self.legacy, "A", "x", 1, self.legacy],
+                                         [self.legacy, "A", "y", 9, self.legacy]] +
+                                        [[STAMP, "A", k, v, run.name] for k, v in new_counts.items()])
+            data = report.load_run(run)
+            with self.subTest(new_counts=new_counts):
+                self.assertEqual(report._drift(data), [])
+                if "ERR" in new_counts.values():
+                    report.write_reports(run, "full", ["md"])
+                    md = (run / "report.md").read_text(encoding="utf-8")
+                    self.assertIn(f"| {run.name} | Incomplete |", md)
 
     def test_legacy_inspection_only_normalizes_in_memory(self):
         self.table.write_bytes(b"timestamp,block,backend,count\r\n20251130T143205,A,x,1\r\n")
@@ -293,6 +330,27 @@ class HistoryPublicationTests(Fixture):
         with self.assertRaisesRegex(ValueError, "conflict"):
             lib.publish_run_history(run)
         self.assertEqual(self.hist.read_bytes(), before)
+
+    def test_replay_with_full_install_and_invalid_backend_overlay(self):
+        tools = self.out / "tools"
+        tools.mkdir()
+        for src in ROOT.glob("*.py"):
+            shutil.copyfile(src, tools / src.name)
+        (self.out / "backends.json").write_text("malformed", encoding="utf-8")
+        run = self.archive(IDS[0])
+        proc = subprocess.run([sys.executable, str(tools / "librarian.py"), "--publish-history", str(run)],
+                              cwd=self.out, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.rows()[1][-1], run.name)
+
+    def test_impossible_timestamp_leaves_legacy_history_intact(self):
+        run = self.archive(IDS[0])
+        for stamp in ("20260231T143205", "20261130T246199", "20261130T144799"):
+            before = f"timestamp,block,backend,count\n{stamp},A,x,70\n".encode()
+            self.hist.write_bytes(before)
+            with self.assertRaisesRegex(ValueError, "timestamp"):
+                lib.publish_run_history(run)
+            self.assertEqual(self.hist.read_bytes(), before)
 
     def test_other_run_conflicts_block_publication(self):
         first, second = [self.archive(ident) for ident in IDS[:2]]

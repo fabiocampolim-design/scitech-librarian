@@ -14,32 +14,14 @@ WINDOWS NOTE: cmd.exe does NOT treat '#' as a comment. Do not paste a trailing
 '# explanation' after a command -- argparse will reject it. Either drop the
 comment or use PowerShell.
 
-EVERYTHING IS SAVED. Every run writes a timestamped directory under lit/runs/
-containing the raw records (JSON), RIS files for Zotero, a combined CSV, the
-exact query string sent to each backend, a log, and a literature-search
-REPORT with a PRISMA 2020 flow (report.py; --report-level simple|intermediate|
-full, --report-format md html tex pdf txt). Counts are also appended to
-lit/counts_history.csv so drift over time is visible.
+Each automated search saves its evidence under lit/runs/<run-id>/. After a
+provider finishes a query block, the run checkpoints its counts. Completed
+archives include the queries, counts and run log. Retrieved records have
+their own files. Use --publish-history RUN_DIR to replay the saved counts.
 
-Backends
---------
-no key needed:  openalex  arxiv  inspire  semanticscholar  crossref  core
-                (OpenAlex has a daily free budget; OPENALEX_API_KEY raises it.
-                 CORE answers anonymous callers but rate-limits them;
-                 CORE_API_KEY raises that ceiling.)
-key needed:     scopus (SCOPUS_API_KEY + institutional network/VPN)
-                ads    (ADS_TOKEN)
-                wos    (WOS_STARTER_KEY; restricted grammar, see .env.example)
-
-Keys are read from the process environment. A `.env` next to this file
-(gitignored) is loaded automatically to fill in what the environment does
-not already set -- a variable exported by your shell, your agent's settings
-or a CI secret always wins. See `.env.example`.
-Stdlib only -- no pip install required.
-
-LEGAL: documented public APIs only. Never point a scraper at the Web of
-Science or Scopus web interfaces; that breaches their terms and can get
-your institution's access suspended.
+Use --list to see configured backends and --selftest to check live access.
+Credentials come from the environment or the project's optional .env file.
+See .env.example for variable names. Searches use documented APIs.
 """
 
 from __future__ import annotations
@@ -58,6 +40,8 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
+from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 VERSION = "3.6.1"
@@ -947,6 +931,17 @@ HISTORY_FIELDS = ["timestamp", "block", "backend", "count", "run_id"]
 RUN_ID = re.compile(r"(\d{8}T\d{6})-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
 
+@lru_cache(maxsize=256)
+def _valid_stamp(stamp: str) -> bool:
+    if not re.fullmatch(r"[0-9]{8}T[0-9]{6}", stamp):
+        return False
+    try:
+        datetime.strptime(stamp, "%Y%m%dT%H%M%S")
+    except ValueError:
+        return False
+    return True
+
+
 def read_history(path: Path) -> list:
     try:
         f = path.open(encoding="utf-8", newline="")
@@ -966,8 +961,9 @@ def read_history(path: Path) -> list:
                 row = dict(zip(header, values))
                 stamp = row["timestamp"]
                 ident = row.setdefault("run_id", stamp)
-                if (not re.fullmatch(r"\d{8}T\d{6}", stamp)
-                        or not row["block"] or not row["backend"]
+                if not _valid_stamp(stamp):
+                    raise ValueError(f"{path}:{reader.line_num}: invalid timestamp {stamp!r}")
+                if (not row["block"] or not row["backend"]
                         or not re.fullmatch(r"(?:[0-9]+|ERR)?", row["count"])
                         or ident != stamp and not (RUN_ID.fullmatch(ident) and ident[:15] == stamp)):
                     raise ValueError(f"{path}:{reader.line_num}: invalid history row")
@@ -1000,7 +996,7 @@ def _history_lock(path: Path):
 def publish_run_history(run: Path) -> None:
     """Publish the final archive's counts without modifying or rerunning the search."""
     match = RUN_ID.fullmatch(run.name)
-    if run.parent.name != "runs" or not match:
+    if run.parent.name != "runs" or not match or not _valid_stamp(match[1]):
         raise ValueError(f"{run}: expected a timestamp-plus-UUID archive under runs/")
     stamp = match[1]
     meta = json.loads((run / "meta.json").read_text(encoding="utf-8"))
@@ -1505,7 +1501,7 @@ def main() -> int:
                     errors[name][bk] = {"kind": kind, "code": getattr(e, "code", None),
                                         "message": str(e)}
                     log(f"    {bk:16s} ERROR [{kind}]: {e}")
-                # checkpoint after every single call -- a later hang loses nothing
+                # The backend has returned for this block, including any fetched pages.
                 (run / "counts.json").write_text(json.dumps(counts, indent=2), encoding="utf-8")
                 (run / "errors.json").write_text(json.dumps(errors, indent=2), encoding="utf-8")
                 time.sleep(0.2)
@@ -1579,12 +1575,20 @@ def main() -> int:
         if _project:                                  # one dedup rule for runs and projects
             uniq = _project.merge(everything)
         else:
-            seen = set()
+            by_key = {}
             for r in sorted(everything, key=lambda x: -x["cited_by"]):
-                k = r["doi"].lower() or r["title"].lower()[:90]
-                if k and k not in seen:
-                    seen.add(k)
-                    uniq.append(r)
+                key = r["doi"].lower() or r["title"].lower()[:90]
+                if not key:
+                    continue
+                if key not in by_key:
+                    by_key[key] = dict(r, first_seen=started, found_by=[], blocks=[])
+                saved = by_key[key]
+                source = f"{r['backend']}@{run.name}"
+                if source not in saved["found_by"]:
+                    saved["found_by"].append(source)
+                if r["block"] not in saved["blocks"]:
+                    saved["blocks"].append(r["block"])
+            uniq = list(by_key.values())
         write_csv(uniq, run / "all_records.csv")
         write_ris(uniq, run / "all_records.ris")
         write_bibtex(uniq, run / "all_records.bib")
@@ -1617,4 +1621,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # Companion scripts import librarian for its version and search configuration.
+    sys.modules.setdefault("librarian", sys.modules[__name__])
     sys.exit(main())

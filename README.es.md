@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: e0e3c0c1c20af34a -->
+<!-- source-digest: 7c25e46ffbd2645a -->
 
 [![Tests](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml/badge.svg)](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
@@ -157,9 +157,7 @@ datos que toca — no como letra pequeña, sino como principio de diseño:
   español, alemán o francés. Los registros, las cadenas de consulta, los
   nombres de bloque, los nombres de archivo y los logs nunca se traducen: un
   informe sigue siendo un registro fiel de la búsqueda en cualquier idioma.
-- **A prueba de fallos mediante puntos de control.** Los recuentos se guardan
-  tras *cada* llamada a la API y Ctrl-C es seguro — un bloqueo al final de
-  una ejecución larga no pierde nada.
+- **Progreso guardado.** Los recuentos se guardan cuando el proveedor termina un bloque de consulta. Si se interrumpe una petición de varias páginas, pueden perderse las páginas ya recibidas de esa petición.
 - **Un filtro de basura con justificantes.** OpenAlex indexa repositorios no
   curados; en una ejecución de 5.146 registros, el 15,3 % de sus registros
   venían de Zenodo, SSRN, Figshare y similares — frente al 0 % de ADS,

@@ -93,11 +93,11 @@ researcher-supplied exports.
 Every new automated run reserves a timestamp-plus-UUID directory for its evidence: raw records per block and
 backend, deduplicated combined sets in five formats, the exact query per
 backend, counts as JSON and as a paste-ready table, metadata, a full log.
-Counts append to a history file. Counts are saved after every API call and
-Ctrl-C is safe.
+A completed provider/block retrieval checkpoints its counts. Pages held in memory
+can be lost if the retrieval is interrupted. After finalizing the archive, Librarian
+publishes that run’s counts to the project history.
 
-- *Gain:* six months later the search is reproducible and the drift of the
-  counts is visible; a hang late in a long run loses nothing.
+- *Gain:* a researcher can reopen a saved search and compare its counts over time.
 - *Cost:* disk (a 5,000-record run is tens of megabytes); a run is never
   "just a number on screen".
 - *Rejected:* an in-memory run with an optional `--save`. The default must

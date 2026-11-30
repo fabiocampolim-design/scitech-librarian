@@ -136,8 +136,7 @@ not as fine print, but as a design principle:
   German or French. Records, query strings, block names, file names and
   logs are never translated: a report is still a faithful record of the
   search in every language.
-- **Crash-proof by checkpointing.** Counts are saved after *every* API call
-  and Ctrl-C is safe — a hang late in a long run loses nothing.
+- **Saved progress.** Counts are checkpointed when a provider finishes a query block. An interrupted multi-page request can lose the pages fetched for that request.
 - **A junk filter with receipts.** OpenAlex indexes non-curated repositories;
   on a 5,146-record run, 15.3 % of its records came from Zenodo, SSRN,
   Figshare and the like — versus 0 % for ADS, Scopus, Semantic Scholar and

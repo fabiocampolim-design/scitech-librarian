@@ -149,18 +149,27 @@ def _int(v) -> int | None:
         return None
 
 
-def _history(outdir: Path) -> list:
-    hfile = Path(outdir) / "counts_history.csv"
-    if hasattr(_lib, "read_history"):
-        try:
-            return _lib.read_history(hfile)
-        except (OSError, ValueError) as e:
-            print(f"Historical comparisons unavailable: {e}", file=sys.stderr)
-            return []
-    if hfile.exists():
-        with hfile.open(encoding="utf-8", newline="") as f:
-            return [dict(r, run_id=r.get("run_id") or r["timestamp"]) for r in csv.DictReader(f)]
-    return []
+def _history(outdir: Path) -> list | None:
+    path = Path(outdir) / "counts_history.csv"
+    try:
+        if not path.exists():
+            return None
+        if hasattr(_lib, "read_history"):
+            return _lib.read_history(path)
+        with path.open(encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f, strict=True)
+            fields = ["timestamp", "block", "backend", "count"]
+            if reader.fieldnames not in (fields, fields + ["run_id"]):
+                raise ValueError("unrecognized history header")
+            rows = []
+            for row in reader:
+                if None in row or None in row.values():
+                    raise ValueError(f"wrong number of fields on line {reader.line_num}")
+                rows.append(dict(row, run_id=row.get("run_id") or row["timestamp"]))
+            return rows
+    except (OSError, ValueError, csv.Error) as e:
+        print(f"Historical comparisons unavailable for {path}: {e}", file=sys.stderr)
+        return None
 
 
 def load_run(run: Path) -> dict:
@@ -621,6 +630,19 @@ def diagnostics(d: dict, lang: str = "en") -> list[str]:
     return out
 
 
+def _complete_total(provider_counts):
+    """A total needs one known count for each participating provider."""
+    seen = set()
+    total = 0
+    for backend, value in provider_counts:
+        count = _int(value)
+        if count is None or backend in seen:
+            return None
+        seen.add(backend)
+        total += count
+    return total if seen else None
+
+
 def _drift(d: dict) -> list[tuple]:
     out = []
     hist = d["history"]
@@ -631,8 +653,12 @@ def _drift(d: dict) -> list[tuple]:
         if not rows:
             continue
         last = max(r["run_id"] for r in rows)
-        prev = sum(_int(r["count"]) or 0 for r in rows if r["run_id"] == last)
-        now = sum(_int(v) or 0 for v in d["counts"].get(n, {}).values())
+        prior = [(r["backend"], r["count"]) for r in rows if r["run_id"] == last]
+        current = d["counts"].get(n, {})
+        if {b for b, _ in prior} != set(current) or set(current) != set(d["backends"]):
+            continue
+        prev = _complete_total(prior)
+        now = _complete_total(current.items())
         if prev and now and (max(prev, now) / max(min(prev, now), 1)) > 1.5:
             out.append((n, prev, now, last))
     return out
@@ -967,15 +993,15 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
         N.append(("h", 2, _("Count history")))
         N.append(("p", _("Per-block totals across archived runs (counts_history.csv); "
                          "drift shows how the indexes -- or your queries -- changed.")))
-        totals = defaultdict(list)
+        groups = defaultdict(list)
         for entry in d["history"]:
-            value = _int(entry["count"])
-            if value is not None:
-                totals[entry["run_id"], entry["block"]].append(value)
-        rows = []
-        for ident in sorted({r["run_id"] for r in d["history"]})[-6:]:
-            rows.append([ident] + [_.num(sum(totals[ident, n])) if (ident, n) in totals else "-"
-                                   for n in blocks])
+            groups[entry["run_id"], entry["block"]].append((entry["backend"], entry["count"]))
+        totals = {}
+        for key, pairs in groups.items():
+            total = _complete_total(pairs)
+            totals[key] = _("Incomplete") if total is None else _.num(total)
+        rows = [[ident] + [totals.get((ident, n), "-") for n in blocks]
+                for ident in sorted({r["run_id"] for r in d["history"]})[-6:]]
         N.append(("table", [_("Source")] + blocks, rows))
     if lvl >= 1:
         errs = [ln for ln in d["log"].splitlines() if "ERROR" in ln]
@@ -1075,7 +1101,6 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
     limit = meta.get("limit")
     filt = _("off") if meta.get("keep_junk") else \
         _("on: records from non-curated repositories (Zenodo, Figshare, SSRN...) removed")
-    prev = {r["run_id"] for r in d["history"] if r["timestamp"] < d["stamp"].partition("-")[0]}
     p = d["prisma"]
     manual = [m for m in d.get("members") or [] if m["kind"] == "manual"]
     by_method = defaultdict(list)
@@ -1083,6 +1108,15 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
         by_method[m.get("method", "other")].append(m["id"])
     dbs = [b for b in backends if not b.startswith("manual:")]
     n_runs = sum(1 for m in d.get("members") or [] if m["kind"] == "run")
+    if d.get("project"):
+        updates = _("{n} run(s) combined; see Timeline", n=n_runs)
+    elif d["history"] is None:
+        updates = _("Count history unavailable")
+    else:
+        cutoff = d["stamp"].partition("-")[0]
+        previous = {r["run_id"] for r in d["history"] if r["timestamp"] < cutoff}
+        updates = (_("{n} earlier run(s) archived; counts tracked in counts_history.csv", n=len(previous))
+                   if previous else _("No strictly earlier start is recorded in the count history"))
     auto = {
         "1": _("{dbs} (documented public APIs)", dbs=", ".join(dbs))
              + (_("; manual database exports: {names}", names=", ".join(by_method["database"]))
@@ -1104,10 +1138,7 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
                   filters=", ".join(f"{k}={v}" for k, v in d["filters"].items())) if d["filters"] else ""),
         "10": _("venue filter {filt}", filt=filt),
         "11": p.get("prior_work") or _("none"),
-        "12": (_("{n} earlier run(s) archived; counts tracked in counts_history.csv", n=len(prev))
-               if prev and not d.get("project") else
-               _("{n} run(s) combined; see Timeline", n=n_runs)
-               if d.get("project") else _("first run of these blocks")),
+        "12": updates,
         "13": _("searched on {date}", date=started),
         "14": p.get("peer_review") or _("none"),
         "15": _("{n} identified from databases", n=_.num(s["n_identified"]))

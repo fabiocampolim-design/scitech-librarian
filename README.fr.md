@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: e0e3c0c1c20af34a -->
+<!-- source-digest: 7c25e46ffbd2645a -->
 
 [![Tests](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml/badge.svg)](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
@@ -161,9 +161,7 @@ conception :
   espagnol, allemand ou français. Les notices, chaînes de requête, noms de
   blocs, noms de fichiers et journaux ne sont jamais traduits : un rapport
   reste une trace fidèle de la recherche dans chaque langue.
-- **Résistant aux plantages grâce aux points de reprise.** Les nombres sont
-  sauvegardés après *chaque* appel d'API et Ctrl-C est sûr — un blocage
-  tardif dans une longue exécution ne perd rien.
+- **Progression enregistrée.** Les décomptes sont sauvegardés lorsque le fournisseur termine un bloc de requête. En cas d’interruption, les pages déjà reçues pour la requête en cours peuvent être perdues.
 - **Un filtre à déchets avec justificatifs.** OpenAlex indexe des dépôts non
   curatés ; sur une exécution de 5 146 notices, 15,3 % de ses notices
   venaient de Zenodo, SSRN, Figshare et consorts — contre 0 % pour ADS,
