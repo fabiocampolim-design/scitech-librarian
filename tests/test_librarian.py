@@ -1255,12 +1255,13 @@ _nospdx = [f for f in ("librarian.py", "project.py", "report.py", "render.py", "
            if "SPDX-License-Identifier: Apache-2.0" not in (HERE.parent / f).read_text(encoding="utf-8")[:300]]
 check("every tracked .py carries the SPDX header", not _nospdx, f"missing: {_nospdx}")
 
-# githubify rule 19: CI covers Linux + Windows + macOS -- and the README says
-# so honestly (the sister project's badge read "Windows | Linux" three
-# releases after macOS joined its matrix).
+# The CI matrix must exercise all three supported operating systems.
 _ci = (HERE.parent / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
-_no_os = [o for o in ("ubuntu-latest", "windows-latest", "macos-latest") if o not in _ci]
-check("CI matrix covers Linux, Windows and macOS", not _no_os, f"missing: {_no_os}")
+_os_matrix = _re.search(r"(?m)^\s*os:\s*\[([^\]]+)\]", _ci)
+_runners = _os_matrix.group(1).split(",") if _os_matrix else []
+_platforms = {runner.strip().split("-")[0] for runner in _runners}
+check("CI matrix covers Linux, Windows and macOS",
+      {"ubuntu", "windows", "macos"}.issubset(_platforms), str(_runners))
 _contributing = (HERE.parent / "CONTRIBUTING.md").read_text(encoding="utf-8")
 check("contributors can find the CI platforms and researchers can reach the actual workflow",
       "Linux, Windows and macOS" in _contributing
