@@ -1,6 +1,6 @@
 # Run archive identity
 
-**Decision.** The maintainer selected a timestamp plus UUID for every new search run. The remaining details below are proposed for approval. The design targets the same-second archive collision in v3.6.1.
+**Status: approved by the maintainer on 2026-11-30.** This design addresses the same-second archive collision in v3.6.1. The [implementation plan](../plans/2026-11-30-run-archive-identity.md) is ready for review.
 
 **Acceptance example.** A full search for block A and a counts-only search for block B start in the same second, in the same project. In v3.6.1 both can write into one folder. With this change the researcher can reopen A and recover A’s queries, counts and records, reopen B and recover B’s queries and counts, and trace each history entry to the right run. [Current run creation](../../../librarian.py#L1296)
 
