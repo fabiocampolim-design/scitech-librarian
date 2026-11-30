@@ -268,6 +268,17 @@ _C = {
     "Identified": ("Identificados", "Identificados", "Identifiziert", "Identifiées"),
     "Retrieved": ("Recuperados", "Recuperados", "Abgerufen", "Récupérées"),
     "Unique": ("Únicos", "Únicos", "Eindeutig", "Uniques"),
+    "New to project": ("Novos no projeto", "Nuevos en el proyecto", "Neu im Projekt", "Nouvelles dans le projet"),
+    "The reference list shows project discoveries in this update. Retrieval and PRISMA totals "
+    "cover all selected records.": (
+        "A lista de referências mostra as descobertas do projeto nesta atualização. Os totais de "
+        "registros recuperados e do fluxo PRISMA abrangem todos os registros selecionados.",
+        "La lista de referencias muestra los hallazgos del proyecto en esta actualización. Los "
+        "totales de registros recuperados y del flujo PRISMA abarcan todos los registros seleccionados.",
+        "Das Literaturverzeichnis zeigt die in dieser Aktualisierung neu entdeckten Referenzen. "
+        "Die Abrufzahlen und die PRISMA-Angaben umfassen alle ausgewählten Datensätze.",
+        "La liste des références présente les découvertes du projet lors de cette mise à jour. "
+        "Les totaux de références récupérées et du diagramme PRISMA couvrent toutes les références sélectionnées."),
     "Total": ("Total", "Total", "Gesamt", "Total"),
     "Identified = database hit counts (not comparable across backends: proximity operators are "
     "dropped and stemming differs){proj}. Retrieved = records actually downloaded after the venue "
@@ -451,11 +462,11 @@ _C = {
     " of each run": (" de cada execução", " de cada ejecución", " jedes Laufs", " de chaque exécution"),
     "counts only, no records": ("apenas contagens, sem registros", "solo recuentos, sin registros",
                                 "nur Trefferzahlen, keine Datensätze", "décomptes seulement, aucune référence"),
-    "record download capped at {limit} per block and backend, most-cited first": (
-        "download de registros limitado a {limit} por bloco e backend, mais citados primeiro",
-        "descarga de registros limitada a {limit} por bloque y backend, los más citados primero",
-        "Datensatzabruf auf {limit} je Block und Backend begrenzt, meistzitierte zuerst",
-        "téléchargement des références plafonné à {limit} par bloc et backend, les plus citées d'abord"),
+    "record download capped at {limit} per block and backend, in provider order": (
+        "download de registros limitado a {limit} por bloco e backend, na ordem do provedor",
+        "descarga de registros limitada a {limit} por bloque y backend, en el orden del proveedor",
+        "Datensatzabruf auf {limit} je Block und Backend begrenzt, in der Reihenfolge des Anbieters",
+        "téléchargement des références plafonné à {limit} par bloc et backend, dans l’ordre du fournisseur"),
     "; no date, language or document-type limits applied": (
         "; sem limites de data, idioma ou tipo de documento",
         "; sin límites de fecha, idioma ni tipo de documento",
@@ -480,8 +491,14 @@ _C = {
                                           "{n} ejecución(es) combinada(s); véase Cronología",
                                           "{n} Lauf/Läufe zusammengeführt; siehe Zeitverlauf",
                                           "{n} exécution(s) combinée(s) ; voir Chronologie"),
-    "first run of these blocks": ("primeira execução destes blocos", "primera ejecución de estos bloques",
-                                  "erster Lauf dieser Blöcke", "première exécution de ces blocs"),
+    "Incomplete": ("Incompleto", "Incompleto", "Unvollständig", "Incomplet"),
+    "Count history unavailable": ("Histórico de contagens indisponível", "Historial de recuentos no disponible",
+                                  "Trefferzahlverlauf nicht verfügbar", "Historique des décomptes indisponible"),
+    "No strictly earlier start is recorded in the count history": (
+        "O histórico de contagens não registra nenhum início estritamente anterior",
+        "El historial de recuentos no registra ningún inicio estrictamente anterior",
+        "Im Trefferzahlverlauf ist kein früherer Startzeitpunkt verzeichnet",
+        "L’historique des décomptes ne mentionne aucune heure de début strictement antérieure"),
     "searched on {date}": ("buscado em {date}", "búsqueda realizada el {date}",
                            "gesucht am {date}", "recherche effectuée le {date}"),
     "{n} identified from databases": ("{n} identificados em bases de dados", "{n} identificados en bases de datos",
@@ -523,6 +540,14 @@ _C = {
                                "Block {n} ({k} eindeutig)", "Bloc {n} ({k} uniques)"),
     "(no authors)": ("(sem autores)", "(sin autores)", "(keine Autoren)", "(sans auteurs)"),
     "Cited by {k}.": ("Citado por {k}.", "Citado por {k}.", "Zitiert von {k}.", "Cité par {k}."),
+    "New project references": ("Novas referências no projeto", "Nuevas referencias en el proyecto",
+                               "Neue Referenzen im Projekt", "Nouvelles références dans le projet"),
+    " First seen in project on {date}.": (
+        " Primeiro registro no projeto em {date}.", " Primer registro en el proyecto el {date}.",
+        " Erstmals im Projekt erfasst am {date}.", " Premier signalement dans le projet le {date}."),
+    "First seen in project": ("Primeiro registro no projeto", "Primer registro en el proyecto",
+                              "Erstmals im Projekt erfasst", "Premier signalement dans le projet"),
+    "Project sources": ("Fontes do projeto", "Fuentes del proyecto", "Projektquellen", "Sources du projet"),
     " Found by: {who}.": (" Encontrado por: {who}.", " Encontrado por: {who}.",
                           " Gefunden von: {who}.", " Trouvé par : {who}."),
     " OA: {yn}": (" AA: {yn}", " AA: {yn}", " OA: {yn}", " LA : {yn}"),
@@ -683,15 +708,15 @@ _C = {
         "références et l'ensemble dédoublonné sont donc vides. Relancez sans `--counts-only` pour les "
         "références, le RIS et les nombres PRISMA."),
     "{n} block/backend pair(s) hit the `--limit` cap ({limit}); raise it (largest total {worst}) if "
-    "you need the complete record set rather than the most-cited slice.": (
+    "you need more records.": (
         "{n} par(es) bloco/backend atingiram o limite `--limit` ({limit}); aumente-o (maior total "
-        "{worst}) se precisar do conjunto completo de registros em vez da fatia mais citada.",
+        "{worst}) se precisar de mais registros.",
         "{n} par(es) bloque/backend alcanzaron el tope `--limit` ({limit}); auméntelo (mayor total "
-        "{worst}) si necesita el conjunto completo de registros y no solo los más citados.",
+        "{worst}) si necesita más registros.",
         "{n} Block/Backend-Paar(e) haben die `--limit`-Grenze ({limit}) erreicht; erhöhen (größte "
-        "Summe {worst}), wenn Sie den vollständigen Datensatz statt der meistzitierten Auswahl brauchen.",
+        "Summe {worst}), wenn Sie mehr Datensätze benötigen.",
         "{n} paire(s) bloc/backend ont atteint le plafond `--limit` ({limit}) ; augmentez-le (plus "
-        "grand total {worst}) s'il vous faut l'ensemble complet plutôt que la tranche la plus citée."),
+        "grand total {worst}) si vous avez besoin de plus de notices."),
     "{b}: {k} of {tot} records ({pct}%) came from non-curated venues and were filtered; its raw count "
     "overstates the curated literature by about that much.": (
         "{b}: {k} de {tot} registros ({pct}%) vieram de veículos não curados e foram filtrados; sua "

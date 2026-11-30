@@ -1,4 +1,4 @@
-# Pinned: databases and features to add later
+# Candidate databases and features
 
 The engine is declarative (see the `DEFAULT_BACKENDS` section of `librarian.py`
 and `--init-backends`): most databases below can be added as a `backends.json`
@@ -48,33 +48,36 @@ index state and will drift; the *shape* of the four numbers is what matters.
 
 ### Europe PMC, written out
 
-Verified against the live response shape on 2026-09-04. Paste into
-`backends.json` and validate with `--selftest`:
+Save this example as `europepmc.json`. Run
+`python librarian.py --backends-file europepmc.json --list` to check that the
+source loads. Use the four probes above to check live search behaviour.
 
 ```json
-"europepmc": {
-  "syntax": {"term": "always", "term_join": " OR ", "group_join": " AND "},
-  "request": {
-    "url": "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
-    "params": {"query": "{q}", "format": "json", "pageSize": "{n}",
-               "cursorMark": "{cursor}", "resultType": "core"},
-    "paging": {"style": "cursor", "next": "nextCursorMark",
-               "start": "*", "size": 100, "sleep": 0.2}
-  },
-  "parse": {
-    "total": "hitCount",
-    "items": "resultList.result",
-    "fields": {
-      "title":    "title",
-      "year":     "pubYear",
-      "doi":      "doi",
-      "journal":  "journalInfo.journal.title",
-      "issn":     "journalInfo.journal.issn",
-      "authors":  {"path": "authorString", "aslist": true},
-      "url":      {"template": "https://europepmc.org/article/{src}/{id}",
-                   "vars": {"src": "source", "id": "id"}},
-      "abstract": "abstractText",
-      "cited":    "citedByCount"
+{
+  "europepmc": {
+    "syntax": {"term": "always", "term_join": " OR ", "group_join": " AND "},
+    "request": {
+      "url": "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+      "params": {"query": "{q}", "format": "json", "pageSize": "{n}",
+                 "cursorMark": "{cursor}", "resultType": "core"},
+      "paging": {"style": "cursor", "next": "nextCursorMark",
+                 "start": "*", "size": 100, "sleep": 0.2}
+    },
+    "parse": {
+      "total": "hitCount",
+      "items": "resultList.result",
+      "fields": {
+        "title":    "title",
+        "year":     "pubYear",
+        "doi":      "doi",
+        "journal":  "journalInfo.journal.title",
+        "issn":     "journalInfo.journal.issn",
+        "authors":  {"path": "authorString", "aslist": true},
+        "url":      {"template": "https://europepmc.org/article/{src}/{id}",
+                     "vars": {"src": "source", "id": "id"}},
+        "abstract": "abstractText",
+        "cited":    "citedByCount"
+      }
     }
   }
 }
@@ -146,20 +149,10 @@ above touches patent text before any of this is built.
 | Google Patents, WIPO PATENTSCOPE | BigQuery-only and no public API respectively. Scraping either breaches the terms this tool's own rules forbid crossing. |
 | Google Scholar | No API; scraping breaches ToS — against this tool's stance. |
 
-## What adding them costs
+## Before adding a source
 
-Worth weighing before saying yes to all of it:
-
-- **Counts drift further apart.** Nineteen backends means nineteen stemmers.
-  The README's warning that counts are not comparable across databases stops
-  being a caveat and becomes the headline.
-- **Key sprawl.** Six more environment variables. `--list` and `--selftest`
-  carry that weight already; the manual's key table does not.
-- **Redistribution terms multiply.** CORE, Springer, IEEE and Lens each attach
-  their own reuse conditions, and the licence section currently reasons about
-  eight sources by name.
-- **The suite grows with each one.** Every backend needs canned responses and a
-  parse test — roughly forty new offline checks for the seven drop-ins.
+Record the provider's search syntax, key requirements and redistribution terms.
+Add an offline response fixture that checks counts, record fields and pagination.
 
 ## Corrections to the August 2026 edition of this list
 
@@ -196,23 +189,4 @@ Recorded so the same mistakes are not re-derived:
 - **Citation graphs** — with snowball data in hand, emit edges among the
   result set as DOT/GraphML from the same run directory.
 
-## Competitor facts worth keeping
-
-findpapers accesses Web of Science via the **Starter API**
-(`api.clarivate.com/apis/wos-starter/v1`, free-trial rate 1 req/s, 50/page) —
-the same endpoint this tool's `wos` backend uses. No competitor has ADS or
-INSPIRE. paperscraper scrapes Google Scholar (ToS-gray); we don't.
-
-## Done since this list was written
-
-- v3.1 (2026-08-28): literature-search reports in md/html/tex/pdf/txt at
-  three levels, PRISMA 2020 flow + PRISMA-S checklist, suggestions.
-- v3.2 (2026-08-28): research directories (`project.py`), ingest of
-  RIS/BibTeX/CSV/JSON with provenance, project reports with filters and the
-  two-column PRISMA flow, journal metrics (`journals.py`: OpenAlex, Scopus,
-  SCImago, JCR import), audit logs, AGENTS.md and the user manual.
-- v3.3 (2026-08-31): report languages (pt-BR, es, de, fr) for the
-  non-conversation index, reports and PRISMA.
-- v3.4 (2026-09-01/04): README and User Manual in four languages with drift
-  guards; community pathways and the design account; keys read from the
-  environment with `.env` as one route among several.
+[Release history](../CHANGELOG.md)

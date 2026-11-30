@@ -16,9 +16,9 @@ helper `wos_manual.py` shells out to.
 | 2026-09-06 | Windows 10 (10.0.19045), native | 3.13.11 (Anaconda) | full offline suite; `--list`, `--version`, `project.py status`, `journals.py list/show`, `report.py --latest`, `wos_manual.py status`; a report rendered to md/html/tex/txt/pdf; manuals rebuilt in five languages | pass — PDF via pandoc + lualatex |
 | 2026-09-04 | ubuntu-latest, windows-latest, macos-latest (GitHub Actions) | 3.9 and 3.13 | pyflakes + offline suite, six jobs, commit `41f0d74` | pass |
 
-CI re-runs that matrix on every push, so the second row is the one that goes
-stale first; check the Actions tab for the latest commit rather than
-trusting the date here.
+CI runs Python 3.9 and 3.13 on Linux, Windows and macOS for each push and pull
+request. Linux uses Ubuntu 24.04, which provides both interpreters.
+[Latest CI results](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml)
 
 ## Notes per platform
 

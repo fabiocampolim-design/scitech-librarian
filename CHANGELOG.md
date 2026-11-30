@@ -2,6 +2,21 @@
 
 All notable changes to scitech-librarian. Dates are release dates.
 
+## Unreleased
+
+- Each manual import preserves its original files under a permanent action ID. Explicitly linked imports of an identical export from one search count once in retrieval totals.
+- Project updates report first discoveries across archived searches and imports. A previously seen reference still contributes to retrieval totals when a later search finds it again.
+- Restored the single-run and project PRISMA figures to all five README editions, with a guide to interpreting their counts.
+
+- Shortened the README and researcher’s manual in all five languages. The command
+  reference now holds the full option list.
+
+- Automated searches reserve unique archive directories. The count history records
+  the full run ID and can be recovered offline with `--publish-history RUN_DIR`.
+  Existing timestamp-only archives remain readable.
+- Reports compare counts with strictly earlier runs. The researcher and agent guides
+  now describe provider retrieval order and use tested project commands.
+
 ## 3.6.1 - 2026-09-07
 
 - **The `wos` backend has now been run against a real key.** It shipped in

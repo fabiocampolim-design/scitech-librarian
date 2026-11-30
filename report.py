@@ -68,6 +68,7 @@ import re
 import sys
 import time
 from collections import Counter, defaultdict
+from itertools import chain
 from pathlib import Path
 
 import i18n as _i18n
@@ -149,12 +150,27 @@ def _int(v) -> int | None:
         return None
 
 
-def _history(outdir: Path) -> list:
-    hfile = Path(outdir) / "counts_history.csv"
-    if hfile.exists():
-        with hfile.open(encoding="utf-8", newline="") as f:
-            return list(csv.DictReader(f))
-    return []
+def _history(outdir: Path) -> list | None:
+    path = Path(outdir) / "counts_history.csv"
+    try:
+        if not path.exists():
+            return None
+        if hasattr(_lib, "read_history"):
+            return _lib.read_history(path)
+        with path.open(encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f, strict=True)
+            fields = ["timestamp", "block", "backend", "count"]
+            if reader.fieldnames not in (fields, fields + ["run_id"]):
+                raise ValueError("unrecognized history header")
+            rows = []
+            for row in reader:
+                if None in row or None in row.values():
+                    raise ValueError(f"wrong number of fields on line {reader.line_num}")
+                rows.append(dict(row, run_id=row.get("run_id") or row["timestamp"]))
+            return rows
+    except (OSError, ValueError, csv.Error) as e:
+        print(f"Historical comparisons unavailable for {path}: {e}", file=sys.stderr)
+        return None
 
 
 def load_run(run: Path) -> dict:
@@ -176,19 +192,74 @@ def load_run(run: Path) -> dict:
         if (run / "run.log").exists() else ""
     outdir = run.parent.parent
     if "started" not in meta:
-        m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})", run.name)
+        m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})", run.name.partition("-")[0])
         meta["started"] = "{}-{}-{} {}:{}:{}".format(*m.groups()) if m else run.name
     block_names = meta.get("blocks") or list(counts)
     backends = meta.get("backends") or sorted({b for c in counts.values() for b in c})
     for r in uniq:
         r.setdefault("found_by", [r.get("backend", "?")])
-    return {"run": run, "stamp": meta.get("stamp") or run.name, "meta": meta,
+    return {"run": run, "stamp": meta.get("run_id") or meta.get("stamp") or run.name, "meta": meta,
             "counts": counts, "errors": errors, "queries": queries, "blocks": blocks,
             "block_names": block_names, "backends": backends,
             "unique": uniq, "raw": raw, "junk": junk, "prisma": prisma,
             "log": log, "history": _history(outdir), "project": None, "members": [],
             "journals": _journals.load_store(outdir) if _journals else {},
             "prisma_file": run / "prisma.json", "outdir": outdir, "filters": {}}
+
+
+def _import_batches(member, records, linked_searches):
+    """Associate rows with their original file only for researcher-linked searches."""
+    search_id = member.get("source", {}).get("search_id") or member["id"]
+    if search_id in linked_searches:
+        inputs = _project.manual_inputs(member)
+        if inputs and sum(item["n_records"] for item in inputs) == len(records):
+            batches, offset = [], 0
+            for item in inputs:
+                end = offset + item["n_records"]
+                batches.append(((search_id, item["sha256"], item["kind"]), records[offset:end]))
+                offset = end
+            return batches
+    # Legacy files without corroborating evidence remain independent.
+    return [(None, records)]
+
+
+def _add_manual_rows(member, batches, seen, counts, raw, backends=None, blocks=None):
+    backend = _manual_backend(member)
+    by_block = Counter()
+    counted = []
+    for export, rows in batches:
+        for index, row in enumerate(rows):
+            block = row.get("block") or "MANUAL"
+            if (backends and backend not in backends) or (blocks and block not in blocks):
+                continue
+            if export is not None:
+                key = (export, index)
+                if key in seen:
+                    continue
+                seen.add(key)
+            counted.append(row)
+            by_block[block] += 1
+            raw.setdefault(f"{member['id']}/{block}_{backend}", []).append(row)
+    for block, n in by_block.items():
+        col = counts.setdefault(block, {})
+        col[backend] = col.get(backend, 0) + n
+    member["identified_by_block"] = by_block
+    member["n_records"] = len(counted)
+    return counted
+
+
+def _manual_backend(member):
+    return "manual:" + (member.get("source", {}).get("name") or member["id"])
+
+
+def _project_unique(records, provenance):
+    """Merge the selected copies, then attach their archived discovery evidence."""
+    unique = _project.merge(records)
+    for r in unique:
+        evidence = provenance[_project.rec_key(r)]
+        r["found_by"] = list(evidence["found_by"])
+        r["first_seen"] = evidence["first_seen"]
+    return unique
 
 
 def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = False,
@@ -199,73 +270,105 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
         raise RuntimeError("project.py is needed for --project")
     outdir = Path(outdir)
     p = _project.load_project(outdir)
-    ms = _project.members(outdir, p)
+    # An exclusion or narrower report view changes retrievals, but an archived
+    # occurrence still establishes when the project first encountered a paper.
+    archive = _project.members(outdir, dict(p, exclude=[]))
+    if until:
+        archive = [m for m in archive if m["date"][:10] <= until]
+    ms = [m for m in archive if m["id"] not in p["exclude"]]
     if sources != "all":
         ms = [m for m in ms if m["kind"] == ("run" if sources == "auto" else "manual")]
     if since:
         ms = [m for m in ms if m["date"][:10] >= since]
-    if until:
-        ms = [m for m in ms if m["date"][:10] <= until]
     if latest and ms:
         ms = ms[-1:]
     for f in extra_records or []:
         f = Path(f)
+        date = time.strftime("%Y-%m-%d %H:%M:%S")
+        if (since and date[:10] < since) or (until and date[:10] > until):
+            continue
         recs = _project.parse_records(f)
         for r in recs:
             r["block"] = r.get("block") or "MANUAL"
             r["backend"] = f"manual:{f.stem}"
-        ms.append({"id": f.stem, "kind": "manual", "path": f, "date": time.strftime("%Y-%m-%d %H:%M:%S"),
-                   "label": "given on the command line (not stored)", "method": "other",
-                   "source": {"origin": str(f), "method": "other"}, "_records": recs})
+            r["member"], r["member_date"] = f.stem, date
+        extra = {"id": f.stem, "kind": "manual", "path": f, "date": date,
+                 "label": "given on the command line (not stored)", "method": "other",
+                 "source": {"origin": str(f), "method": "other"}, "_records": recs}
+        ms.append(extra)
+        archive.append(extra)
     aliases = p["block_aliases"]
     raw, junk, counts, queries, blocks = {}, [], defaultdict(dict), {}, {}
     errors: dict = defaultdict(dict)
     all_recs, backends, cfg = [], [], {}
     limit, keep_junk, pdfs = 0, False, False
-    for m in ms:
-        recs = m.get("_records") or _project.member_records(m, aliases)
+    selected_paths = {m["path"] for m in ms}
+    linked_searches = {m["source"]["search_id"] for m in ms if m.get("source", {}).get("search_id")
+                       and m["source"]["search_id"] != m["id"]}
+    seen_inputs = set()
+    linked_imports = []
+    provenance = {}
+    for m in archive:
+        recs = m["_records"] if "_records" in m else _project.member_records(m, aliases)
+        dropped = _json(m["path"] / "junk.json", []) if m["kind"] == "run" else []
+        for r in chain(recs, dropped):
+            key = _project.rec_key(r)
+            if not key:
+                continue
+            evidence = provenance.get(key)
+            if evidence is None:
+                evidence = {"first_seen": m["date"], "first_member": (m["kind"], m["id"]),
+                            "found_by": {}}
+                provenance[key] = evidence
+            tags = r.get("found_by") or [f"{r.get('backend', '?')}@{m['id']}"]
+            evidence["found_by"].update(dict.fromkeys(tags))
+        if m["path"] not in selected_paths:
+            continue
+        if m["kind"] == "manual":
+            backend = _manual_backend(m)
+            if backend not in backends:
+                backends.append(backend)
+            for block in dict.fromkeys(r.get("block") or "MANUAL" for r in recs):
+                blocks.setdefault(block, {"title": "records from manual sources", "note": "", "groups": []})
+            batches = _import_batches(m, recs, linked_searches)
+            if any(export is not None for export, rows in batches):
+                linked_imports.append((m, batches))
+            all_recs.extend(_add_manual_rows(m, batches, seen_inputs, counts, raw))
+            continue
         m["n_records"] = len(recs)
         all_recs.extend(recs)
         for r in recs:
             raw.setdefault(f"{m['id']}/{r.get('block', '')}_{r.get('backend', '')}", []).append(r)
-        if m["kind"] == "run":
-            meta = m.get("meta", {})
-            limit = max(limit, meta.get("limit") or 0)
-            keep_junk = keep_junk or bool(meta.get("keep_junk"))
-            pdfs = pdfs or bool(meta.get("pdfs"))
-            cfg.update(meta.get("backend_config", {}))
-            run_counts = _json(m["path"] / "counts.json", {})
-            declared = meta.get("backends") or sorted({b for c in run_counts.values() for b in c})
-            for b in declared:                 # pre-3.1 runs have no meta.json: infer from counts
-                if b not in backends:
-                    backends.append(b)
-            for n, c in run_counts.items():
-                n = aliases.get(n, n)
-                for b, v in c.items():
-                    if _int(v) is not None:       # an earlier "ERR" is superseded by a number
-                        counts[n][b] = (_int(counts[n].get(b)) or 0) + _int(v)
-                    elif b not in counts[n]:
-                        counts[n][b] = v
-            for n, c in _json(m["path"] / "errors.json", {}).items():
-                for b, e in c.items():      # the latest run's reason wins, as its count does
-                    errors[aliases.get(n, n)][b] = e
-            m["queries"] = _json(m["path"] / "queries.json", {})
-            for n, q in m["queries"].items():
-                queries[aliases.get(n, n)] = q          # latest run wins (members are sorted)
-            for n, b in _json(m["path"] / "blocks.json", {}).items():
-                blocks[aliases.get(n, n)] = b
-            for r in _json(m["path"] / "junk.json", []):
-                r["member"] = m["id"]
-                junk.append(r)
-        else:
-            b = f"manual:{m['id']}"
+        meta = m.get("meta", {})
+        limit = max(limit, meta.get("limit") or 0)
+        keep_junk = keep_junk or bool(meta.get("keep_junk"))
+        pdfs = pdfs or bool(meta.get("pdfs"))
+        cfg.update(meta.get("backend_config", {}))
+        run_counts = _json(m["path"] / "counts.json", {})
+        declared = meta.get("backends") or sorted({b for c in run_counts.values() for b in c})
+        for b in declared:                 # pre-3.1 runs have no meta.json: infer from counts
             if b not in backends:
                 backends.append(b)
-            for r in recs:
-                blk = r.get("block") or "MANUAL"
-                counts[blk][b] = counts[blk].get(b, 0) + 1
-                blocks.setdefault(blk, {"title": "records from manual sources", "note": "", "groups": []})
-    uniq = _project.merge(all_recs)
+        for n, c in run_counts.items():
+            n = aliases.get(n, n)
+            for b, v in c.items():
+                if _int(v) is not None:       # an earlier "ERR" is superseded by a number
+                    counts[n][b] = (_int(counts[n].get(b)) or 0) + _int(v)
+                elif b not in counts[n]:
+                    counts[n][b] = v
+        for n, c in _json(m["path"] / "errors.json", {}).items():
+            for b, e in c.items():      # the latest run's reason wins, as its count does
+                errors[aliases.get(n, n)][b] = e
+        m["queries"] = _json(m["path"] / "queries.json", {})
+        for n, q in m["queries"].items():
+            queries[aliases.get(n, n)] = q          # latest run wins (members are sorted)
+        for n, b in _json(m["path"] / "blocks.json", {}).items():
+            blocks[aliases.get(n, n)] = b
+        for r in dropped:
+            r["member"] = m["id"]
+            r["block"] = aliases.get(r.get("block"), r.get("block"))
+            junk.append(r)
+    uniq = _project_unique(all_recs, provenance)
     # a later run that answered supersedes an earlier one's failure
     errors = {n: {b: e for b, e in c.items() if counts.get(n, {}).get(b) == "ERR"}
               for n, c in errors.items()}
@@ -281,6 +384,7 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
             "backends": backends, "unique": uniq, "raw": raw, "junk": junk,
             "prisma": _json(outdir / "screening.json", {}), "log": "",
             "history": _history(outdir), "project": p, "members": ms,
+            "provenance": provenance, "linked_imports": linked_imports,
             "journals": _journals.load_store(outdir) if _journals else {},
             "prisma_file": outdir / "screening.json", "outdir": outdir,
             "filters": {k: v for k, v in (("since", since), ("until", until),
@@ -294,8 +398,9 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
 def _metric_of(d: dict, r: dict, metric: str):
     if not d.get("journals") or not _journals:
         return None, None
-    idx = d.setdefault("_jidx", _journals.alias_index(d["journals"]))
-    return _journals.metric_value(_journals.lookup(d["journals"], r, idx), metric)
+    if "_jidx" not in d:
+        d["_jidx"] = _journals.alias_index(d["journals"])
+    return _journals.metric_value(_journals.lookup(d["journals"], r, d["_jidx"]), metric)
 
 
 def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=None,
@@ -303,6 +408,11 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
                   diff=False, since="", until="") -> dict:
     """Restrict d['unique'] and d['raw'] in place; records the filters used."""
     f = d["filters"]
+    project = bool(d.get("project"))
+
+    def selected_occurrence(r):
+        return ((not backends or r.get("backend") in backends)
+                and (not blocks or r.get("block") in blocks))
 
     def keep(r):
         if backends and r.get("backend") not in backends and not (
@@ -323,7 +433,7 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
             v, _ = _metric_of(d, r, metric or "openalex_2yr")
             if v is None or v < min_metric:
                 return False
-        if diff:
+        if diff and not project:
             fs = (r.get("first_seen") or "")[:10]
             if since and fs < since:
                 return False
@@ -331,8 +441,37 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
                 return False
         return True
 
+    if project and (backends or blocks):
+        # Credit the first matching copy of a repeated file in this view.
+        # A linked action can have a different source label or block.
+        seen = set()
+        for member, batches in d.get("linked_imports", ()):
+            backend = _manual_backend(member)
+            for block, n in member["identified_by_block"].items():
+                d["counts"][block][backend] -= n
+                d["raw"].pop(f"{member['id']}/{block}_{backend}", None)
+            _add_manual_rows(member, batches, seen, d["counts"], d["raw"], backends, blocks)
+        d["raw"] = {k: [r for r in rs if selected_occurrence(r)] for k, rs in d["raw"].items()}
+        d["junk"] = [r for r in d["junk"] if selected_occurrence(r)]
+        d["unique"] = _project_unique(chain.from_iterable(d["raw"].values()), d["provenance"])
     d["unique"] = [r for r in d["unique"] if keep(r)]
-    d["raw"] = {k: [r for r in v if keep(r)] for k, v in d["raw"].items()}
+    if project:
+        if year_from or year_to or min_citations or oa_only or min_metric is not None:
+            keys = {_project.rec_key(r) for r in d["unique"]}
+            d["raw"] = {k: [r for r in rs if _project.rec_key(r) in keys] for k, rs in d["raw"].items()}
+        if diff:
+            # The bibliography shows discoveries. Retrieval and deduplication
+            # totals continue to describe every selected occurrence.
+            d["retrieved_unique"] = d["unique"]
+            if since or until:
+                d["unique"] = [r for r in d["unique"] if (r["first_seen"] and
+                               (not since or since <= r["first_seen"][:10]) and
+                               (not until or r["first_seen"][:10] <= until))]
+            else:
+                first = _first_in_selection(d)
+                d["unique"] = [r for r in d["unique"] if _project.rec_key(r) in first]
+    else:
+        d["raw"] = {k: [r for r in v if keep(r)] for k, v in d["raw"].items()}
     d["raw"] = {k: v for k, v in d["raw"].items() if v}
     if backends:
         d["backends"] = [b for b in d["backends"] if b in backends]
@@ -355,6 +494,21 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
 
 def _key(r: dict) -> str:
     return (r.get("doi") or "").lower() or (r.get("title") or "").lower()[:90]
+
+
+def _occurrence_member(r):
+    return ("manual" if r.get("backend", "").startswith("manual:") else "run", r.get("member"))
+
+
+def _first_in_selection(d):
+    """Selected records that can be credited to the project member that first found them."""
+    first = {}
+    for r in chain.from_iterable(d["raw"].values()):
+        key = _project.rec_key(r)
+        member = _occurrence_member(r)
+        if key and d["provenance"][key]["first_member"] == member:
+            first[key] = member
+    return first
 
 
 def stats(d: dict) -> dict:
@@ -380,7 +534,7 @@ def stats(d: dict) -> dict:
     junk_pair = Counter((r.get("block", "?"), r.get("backend", "?")) for r in d["junk"])
     n_fetched = sum(retrieved.values())
     uniq = d["unique"]
-    n_unique = len(uniq)
+    n_unique = len(d.get("retrieved_unique", uniq))
     found_by = defaultdict(set)
     for recs in d["raw"].values():
         for r in recs:
@@ -404,13 +558,25 @@ def stats(d: dict) -> dict:
                 capped.append((n, b, tot))
     # identification via other methods: manual members whose method is not "database"
     other_by = Counter()
+    db_identified = identified.copy()
+    manual_db = set()
+    manual_other = set()
     for m in d.get("members") or []:
-        if m["kind"] == "manual" and m.get("method") != "database":
-            other_by[m.get("method", "other")] += m.get("n_records", 0)
-    other_sources = {f"manual:{m['id']}" for m in d.get("members") or []
-                     if m["kind"] == "manual" and m.get("method") != "database"}
-    db_backends = [b for b in backends if b not in other_sources]
-    return {"identified": identified, "n_identified": sum(identified[b] for b in db_backends),
+        if m["kind"] != "manual":
+            continue
+        b = _manual_backend(m)
+        if b not in identified:
+            continue
+        if m.get("method") == "database":
+            manual_db.add(b)
+        else:
+            n = sum(v for k, v in m["identified_by_block"].items() if k in blocks)
+            other_by[m.get("method", "other")] += n
+            db_identified[b] -= n
+            manual_other.add(b)
+    db_backends = [b for b in backends if b not in manual_other or b in manual_db]
+    return {"identified": identified, "db_identified": db_identified,
+            "n_identified": sum(db_identified[b] for b in db_backends),
             "db_backends": db_backends, "other_by": other_by, "n_other": sum(other_by.values()),
             "retrieved": retrieved, "retrieved_block": dict(retrieved_block),
             "n_fetched": n_fetched, "junk_by": junk_by, "n_junk": len(d["junk"]),
@@ -424,7 +590,7 @@ def prisma_numbers(d: dict, s: dict) -> dict:
     p = d["prisma"]
     g = lambda k: _int(p.get(k))  # noqa: E731
     return {
-        "identified_by": {b: s["identified"][b] for b in s["db_backends"]},
+        "identified_by": {b: s["db_identified"][b] for b in s["db_backends"]},
         "identified": s["n_identified"],
         "other_by": dict(s["other_by"]), "other": s["n_other"],
         "retrieved": s["n_fetched"] + s["n_junk"],
@@ -491,8 +657,7 @@ def suggest(d: dict, s: dict, lang: str = "en") -> list[str]:
     if s["capped"]:
         worst = max(t for _x, _y, t in s["capped"])
         out.append(_("{n} block/backend pair(s) hit the `--limit` cap ({limit}); raise it "
-                     "(largest total {worst}) if you need the complete record set rather than "
-                     "the most-cited slice.", n=len(s["capped"]), limit=meta.get("limit"),
+                     "(largest total {worst}) if you need more records.", n=len(s["capped"]), limit=meta.get("limit"),
                      worst=_.num(worst)))
     for b, k in s["junk_by"].items():
         r = s["retrieved"].get(b, 0)
@@ -567,7 +732,7 @@ def _findings(d: dict) -> list[dict]:
         d["_findings"] = ([] if _lib is None or not hasattr(_lib, "diagnose") else
                           _lib.diagnose(d["counts"], d.get("errors") or {}, d["backends"],
                                         d["block_names"], getattr(_lib, "BACKENDS_CFG", {}),
-                                        d["history"], d["stamp"]))
+                                        [] if d.get("project") else d["history"], d["stamp"]))
     return d["_findings"]
 
 
@@ -615,18 +780,35 @@ def diagnostics(d: dict, lang: str = "en") -> list[str]:
     return out
 
 
+def _complete_total(provider_counts):
+    """A total needs one known count for each participating provider."""
+    seen = set()
+    total = 0
+    for backend, value in provider_counts:
+        count = _int(value)
+        if count is None or backend in seen:
+            return None
+        seen.add(backend)
+        total += count
+    return total if seen else None
+
+
 def _drift(d: dict) -> list[tuple]:
     out = []
     hist = d["history"]
     if not hist or d.get("project"):
         return out
     for n in d["block_names"]:
-        rows = [r for r in hist if r.get("block") == n and r.get("timestamp") != d["stamp"]]
+        rows = [r for r in hist if r["block"] == n and r["timestamp"] < d["stamp"].partition("-")[0]]
         if not rows:
             continue
-        last = max(r["timestamp"] for r in rows)
-        prev = sum(_int(r["count"]) or 0 for r in rows if r["timestamp"] == last)
-        now = sum(_int(v) or 0 for v in d["counts"].get(n, {}).values())
+        last = max(r["run_id"] for r in rows)
+        prior = [(r["backend"], r["count"]) for r in rows if r["run_id"] == last]
+        current = d["counts"].get(n, {})
+        if {b for b, _ in prior} != set(current) or set(current) != set(d["backends"]):
+            continue
+        prev = _complete_total(prior)
+        now = _complete_total(current.items())
         if prev and now and (max(prev, now) / max(min(prev, now), 1)) > 1.5:
             out.append((n, prev, now, last))
     return out
@@ -747,19 +929,19 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
         N.append(("h", 2, _("Sources")))
         N.append(("p", _("Every search that feeds this report, oldest first. 'New here' counts "
                          "unique records that no earlier source had found -- what each search added.")))
-        first = Counter()
-        dates = {m["id"]: m["date"] for m in d["members"]}
-        for r in d["unique"]:
-            fb = [x.split("@", 1)[1] for x in r.get("found_by", []) if "@" in x]
-            if fb:
-                first[min(fb, key=lambda i: dates.get(i, ""))] += 1
+        first = Counter(_first_in_selection(d).values())
+        retrieved_by_member = Counter(_occurrence_member(r) for r in chain.from_iterable(d["raw"].values()))
         rows = []
         for m in d["members"]:
             desc = (m.get("meta", {}).get("query_file", "") if m["kind"] == "run"
                     else m.get("source", {}).get("origin", ""))
+            label = m.get("label") or desc
+            source_name = m.get("source", {}).get("name")
+            if source_name and source_name != m["id"] and source_name != label:
+                label = f"{source_name} ({label})" if label else source_name
+            member = (m["kind"], m["id"])
             rows.append([m["id"], m["kind"], m["date"][:16], m.get("method", ""),
-                         str(m.get("n_records", 0)), str(first.get(m["id"], 0)),
-                         m.get("label") or desc])
+                         str(retrieved_by_member[member]), str(first[member]), label])
         N.append(("table", [_("Source"), _("Kind"), _("Date"), _("Method"), _("Records"),
                             _("New here"), _("Label / origin")], rows))
 
@@ -788,17 +970,25 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
     N.append(("h", 2, _("Results summary")))
     hdr = [_("Block")] + backends + [_("Identified"), _("Retrieved"), _("Unique")]
     rows = []
-    uniq_block = Counter()
-    for r in d["unique"]:
-        for bn in (r.get("blocks") or [r.get("block")]):
-            uniq_block[bn] += 1
+    def by_block(records):
+        return Counter(b for r in records for b in (r.get("blocks") or [r.get("block")]))
+
+    update = "retrieved_unique" in d
+    uniq_block = by_block(d.get("retrieved_unique", d["unique"]))
+    if update:
+        hdr.append(_("New to project"))
+        new_block = by_block(d["unique"])
     for n in blocks:
         c = d["counts"].get(n, {})
-        ident = sum(_int(v) or 0 for v in c.values())
+        ident = sum(_int(c.get(bk)) or 0 for bk in backends)
         rows.append([n] + [str(c.get(bk, "-")) for bk in backends]
                     + [_.num(ident), str(s["retrieved_block"].get(n, 0)), str(uniq_block.get(n, 0))])
+        if update:
+            rows[-1].append(str(new_block[n]))
     rows.append([_("Total")] + [_.num(s["identified"][bk]) for bk in backends]
                 + [_.num(s["n_identified"] + s["n_other"]), str(s["n_fetched"]), str(s["n_unique"])])
+    if update:
+        rows[-1].append(str(len(d["unique"])))
     N.append(("table", hdr, rows))
     N.append(("p", _("Identified = database hit counts (not comparable across backends: "
                      "proximity operators are dropped and stemming differs){proj}. Retrieved = "
@@ -806,6 +996,9 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                      "Unique = after DOI/title deduplication across all sources.",
                      proj=_("; summed over runs, and for manual sources the number of records "
                             "ingested") if proj else "")))
+    if update:
+        N.append(("p", _("The reference list shows project discoveries in this update. "
+                         "Retrieval and PRISMA totals cover all selected records.")))
     if s["errors"]:
         N.append(("p", _("Failed calls: {calls}.",
                          calls=", ".join(f"{n}/{b}" for n, b in s["errors"]))))
@@ -827,7 +1020,8 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                 row = [n]
                 for m in runs:
                     vals = [v for k, v in _run_counts[m["id"]].items() if al.get(k, k) == n]
-                    row.append(_.num(sum(_int(x) or 0 for c_ in vals for x in c_.values())) if vals else "-")
+                    row.append(_.num(sum(_int(c_.get(bk)) or 0 for c_ in vals for bk in backends))
+                               if vals else "-")
                 rows.append(row)
             N.append(("table", hdr, rows))
         fs = Counter((r.get("first_seen") or "")[:7] for r in d["unique"] if r.get("first_seen"))
@@ -879,9 +1073,10 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
     # --- 7. records ----------------------------------------------------------
     if d["unique"]:
         top_n = top if top is not None else (10 if lvl == 0 else None)
-        N.append(("h", 2, _("Records") if not top_n else _("Top {n} records per block", n=top_n)))
+        heading = _("New project references") if update else _("Records")
+        N.append(("h", 2, _("Top {n} records per block", n=top_n) if top_n else heading))
         N.append(("p", _("Deduplicated across sources, sorted by {sort}.{tail}", sort=sort,
-                         tail="" if not top_n else
+                         tail="" if not top_n or update else
                          (_(" The complete set is in all_records.csv / .ris of each run.") if proj
                           else _(" The complete set is in all_records.csv / .ris.")))))
         for n in blocks:
@@ -899,6 +1094,8 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                            + _("Cited by {k}.", k=r.get("cited_by", 0))
                     found = r.get("found_by") or sorted(s["found_by"].get(_key(r), {r.get('backend', '?')}))
                     line += _(" Found by: {who}.", who=", ".join(found))
+                    if proj and r.get("first_seen"):
+                        line += _(" First seen in project on {date}.", date=r["first_seen"][:10])
                     if have_metrics:
                         v, y = _metric_of(d, r, metric)
                         if v is not None:
@@ -957,20 +1154,21 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
             vc = Counter((r.get("journal") or "?").split("(")[0].strip() for r in d["junk"])
             N.append(("table", [_("Venue"), _("Records removed")],
                       [[v, str(k)] for v, k in vc.most_common(20)]))
-        if d["history"] and not proj:
-            N.append(("h", 2, _("Count history")))
-            N.append(("p", _("Per-block totals across archived runs (counts_history.csv); "
-                             "drift shows how the indexes -- or your queries -- changed.")))
-            rows = []
-            stamps = sorted({r["timestamp"] for r in d["history"]})[-6:]
-            for n in blocks:
-                row = [n]
-                for st in stamps:
-                    tot = [_int(r["count"]) for r in d["history"]
-                           if r["timestamp"] == st and r["block"] == n]
-                    row.append(_.num(sum(t for t in tot if t is not None)) if tot else "-")
-                rows.append(row)
-            N.append(("table", [_("Block")] + stamps, rows))
+    if lvl >= 1 and d["history"] and not proj:
+        N.append(("h", 2, _("Count history")))
+        N.append(("p", _("Per-block totals across archived runs (counts_history.csv); "
+                         "drift shows how the indexes -- or your queries -- changed.")))
+        groups = defaultdict(list)
+        for entry in d["history"]:
+            groups[entry["run_id"], entry["block"]].append((entry["backend"], entry["count"]))
+        totals = {}
+        for key, pairs in groups.items():
+            total = _complete_total(pairs)
+            totals[key] = _("Incomplete") if total is None else _.num(total)
+        rows = [[ident] + [totals.get((ident, n), "-") for n in blocks]
+                for ident in sorted({r["run_id"] for r in d["history"]})[-6:]]
+        N.append(("table", [_("Source")] + blocks, rows))
+    if lvl >= 1:
         errs = [ln for ln in d["log"].splitlines() if "ERROR" in ln]
         if errs:
             N.append(("h", 2, _("Errors")))
@@ -985,7 +1183,15 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                 if not recs:
                     continue
                 N.append(("h", 3, _("{stem} ({n} records)", stem=stem, n=len(recs))))
-                N.append(("table", raw_hdr, _rec_rows(d, recs, full=True)))
+                rows = _rec_rows(d, recs, full=True)
+                if update:
+                    for row, r in zip(rows, recs):
+                        evidence = d["provenance"].get(_key(r), {})
+                        row.extend([evidence.get("first_seen", "")[:10],
+                                    ", ".join(evidence.get("found_by", []))])
+                    N.append(("table", raw_hdr + [_("First seen in project"), _("Project sources")], rows))
+                else:
+                    N.append(("table", raw_hdr, rows))
         if d["junk"]:
             N.append(("h", 2, _("Filtered records")))
             N.append(("table", raw_hdr + [_("Source")],
@@ -1068,14 +1274,22 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
     limit = meta.get("limit")
     filt = _("off") if meta.get("keep_junk") else \
         _("on: records from non-curated repositories (Zenodo, Figshare, SSRN...) removed")
-    prev = sorted({r["timestamp"] for r in d["history"] if r["timestamp"] != d["stamp"]})
     p = d["prisma"]
-    manual = [m for m in d.get("members") or [] if m["kind"] == "manual"]
+    manual = [m for m in d.get("members") or [] if m["kind"] == "manual" and _manual_backend(m) in backends]
     by_method = defaultdict(list)
     for m in manual:
         by_method[m.get("method", "other")].append(m["id"])
     dbs = [b for b in backends if not b.startswith("manual:")]
     n_runs = sum(1 for m in d.get("members") or [] if m["kind"] == "run")
+    if d.get("project"):
+        updates = _("{n} run(s) combined; see Timeline", n=n_runs)
+    elif d["history"] is None:
+        updates = _("Count history unavailable")
+    else:
+        cutoff = d["stamp"].partition("-")[0]
+        previous = {r["run_id"] for r in d["history"] if r["timestamp"] < cutoff}
+        updates = (_("{n} earlier run(s) archived; counts tracked in counts_history.csv", n=len(previous))
+                   if previous else _("No strictly earlier start is recorded in the count history"))
     auto = {
         "1": _("{dbs} (documented public APIs)", dbs=", ".join(dbs))
              + (_("; manual database exports: {names}", names=", ".join(by_method["database"]))
@@ -1091,16 +1305,13 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
         "8": _("reported verbatim per backend under Search strategy; archived in queries.json{tail}",
                tail=_(" of each run") if d.get("project") else ""),
         "9": (_("counts only, no records") if meta.get("counts_only") else
-              _("record download capped at {limit} per block and backend, most-cited first",
+              _("record download capped at {limit} per block and backend, in provider order",
                 limit=limit or _("n/a"))) + _("; no date, language or document-type limits applied")
              + (_("; report filters: {filters}",
                   filters=", ".join(f"{k}={v}" for k, v in d["filters"].items())) if d["filters"] else ""),
         "10": _("venue filter {filt}", filt=filt),
         "11": p.get("prior_work") or _("none"),
-        "12": (_("{n} earlier run(s) archived; counts tracked in counts_history.csv", n=len(prev))
-               if prev and not d.get("project") else
-               _("{n} run(s) combined; see Timeline", n=n_runs)
-               if d.get("project") else _("first run of these blocks")),
+        "12": updates,
         "13": _("searched on {date}", date=started),
         "14": p.get("peer_review") or _("none"),
         "15": _("{n} identified from databases", n=_.num(s["n_identified"]))
@@ -1223,7 +1434,7 @@ def write_reports(run: Path | None = None, level: str = "simple", formats=("md",
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("run", nargs="?", help="run directory (lit/runs/<stamp>)")
+    ap.add_argument("run", nargs="?", help="run directory (lit/runs/<run-id>)")
     ap.add_argument("--version", action="version", version=f"scitech-librarian {VERSION}")
     ap.add_argument("--project", action="store_true",
                     help="merge every run and manual source in the research directory")
@@ -1278,7 +1489,10 @@ def main() -> int:
         out_dir = Path(args.out) if args.out else outdir / "reports" / f"{stamp}-{level}"
     else:
         if args.latest:
-            runs = sorted((outdir / "runs").glob("*"))
+            if _project:
+                runs = [m["path"] for m in _project.run_members(outdir)]
+            else:
+                runs = sorted(p.parent for p in (outdir / "runs").glob("*/counts.json"))
             if not runs:
                 print("no runs found", file=sys.stderr)
                 return 2

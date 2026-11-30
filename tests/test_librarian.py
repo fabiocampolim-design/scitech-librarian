@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import shutil
 import sys
 import tempfile
+from unittest.mock import patch
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -235,7 +238,7 @@ try:
     check("core key is optional (backend usable with no CORE_API_KEY)",
           "core" in lib.NOKEY)
 
-    CANNED["export.arxiv.org"] = (
+    ARXIV_RESPONSE = (
         b'<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom" '
         b'xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" '
         b'xmlns:arxiv="http://arxiv.org/schemas/atom">'
@@ -243,6 +246,7 @@ try:
         b'<entry><title>ArXiv paper</title><published>2022-01-01</published>'
         b'<id>http://arxiv.org/abs/2201.00001</id><summary>S</summary>'
         b'<author><name>B. Author</name></author></entry></feed>')
+    CANNED["export.arxiv.org"] = ARXIV_RESPONSE
     total, recs = lib.bk_arxiv("q", 10)
     check("arxiv total parsed from Atom", total == 1)
     check("arxiv preprint journal label", recs[0]["journal"] == "arXiv preprint")
@@ -808,15 +812,23 @@ with tempfile.TemporaryDirectory() as td:
     ris.write_text("TY  - JOUR\nTI  - Shared paper\nDO  - 10.1/shared\nPY  - 2020\nER  -\n"
                    "TY  - JOUR\nTI  - Reference-list find\nJO  - Nature\nPY  - 2015\nER  -\n", encoding="utf-8")
     import logging as _lg
-    src = project.ingest(od, [ris], "colleague", block="CD", method="citation", who="a colleague",
-                         origin="reference list", log=_lg.getLogger("t"))
+    from datetime import datetime
+    with patch.object(project, "datetime") as import_clock:
+        import_clock.now.return_value = datetime(2026, 9, 1)
+        src = project.ingest(od, [ris], "colleague", block="CD", method="citation", who="a colleague",
+                             origin="reference list", log=_lg.getLogger("t"))
+    colleague = src["import_id"]
+    archive = od / "manual" / colleague
     check("ingest: source.json provenance and records tagged manual:<name>",
           src["n_records"] == 2 and src["method"] == "citation"
-          and json.loads((od / "manual" / "colleague" / "records.json").read_text())[0]["backend"] == "manual:colleague")
-    check("ingest: original file kept beside records.json", (od / "manual" / "colleague" / "colleague.ris").exists())
+          and json.loads((archive / "records.json").read_text())[0]["backend"] == "manual:colleague")
+    check("ingest: original file kept in the archive", (archive / src["inputs"][0]["path"]).read_bytes() == ris.read_bytes())
     (od / "inbox").mkdir()
     (od / "inbox" / "dropped.bib").write_text(BIB, encoding="utf-8")
-    done = project.ingest_inbox(od, _lg.getLogger("t"), method="expert")
+    with patch.object(project, "datetime") as import_clock:
+        import_clock.now.return_value = datetime(2026, 9, 2)
+        done = project.ingest_inbox(od, _lg.getLogger("t"), method="expert")
+    dropped = done[0]["import_id"]
     check("inbox: file becomes a source named after it and is removed from inbox",
           [s["name"] for s in done] == ["dropped"] and not (od / "inbox" / "dropped.bib").exists())
 
@@ -826,18 +838,18 @@ with tempfile.TemporaryDirectory() as td:
     project.save_project(od, p)
     ms = project.members(od)
     check("members: runs and manual sources discovered oldest first, labels applied",
-          [m["id"] for m in ms] == ["20260601T000000", "20260801T000000", "colleague", "dropped"]
+          [m["id"] for m in ms] == ["20260601T000000", "20260801T000000", colleague, dropped]
           and ms[0]["label"] == "first pass")
-    p["exclude"] = ["dropped"]
+    p["exclude"] = [dropped]
     project.save_project(od, p)
     ms = project.members(od)
-    check("members: exclusions honoured", "dropped" not in [m["id"] for m in ms])
+    check("members: exclusions honoured", dropped not in [m["id"] for m in ms])
     recs = [r for m in ms for r in project.member_records(m, p["block_aliases"])]
     check("member_records: block alias X -> CD applied", all(r["block"] == "CD" for r in recs if r["member"] == "20260601T000000"))
     merged = project.merge(recs)
     shared = next(r for r in merged if r["doi"] == "10.1/shared")
     check("merge: provenance across runs and manual source",
-          set(shared["found_by"]) == {"openalex@20260601T000000", "ads@20260801T000000", "manual:colleague@colleague"}
+          set(shared["found_by"]) == {"openalex@20260601T000000", "ads@20260801T000000", f"manual:colleague@{colleague}"}
           and shared["first_seen"].startswith("2026-06-01"))
     check("merge: richest copy kept (longest abstract, highest citations)",
           shared["abstract"] == "a longer abstract" and shared["cited_by"] == 9)
@@ -879,7 +891,10 @@ with tempfile.TemporaryDirectory() as td:
           and "| first pass" in _pt and "citation: 2" in _pt)
     # filters
     d = report.load_project(od, since="2026-07-01")
-    check("filter --since drops the June run", [m["id"] for m in d["members"]] == ["20260801T000000", "colleague"])
+    check("filter --since drops the June run", [m["id"] for m in d["members"]] == ["20260801T000000", colleague])
+    md = report.render_md(*report.build(d, "simple"))
+    check("the sources table credits the August run with only its first project discovery",
+          "| 20260801T000000 | run | 2026-08-01 00:00 | database | 2 | 1 |" in md)
     d = report.load_project(od)
     report.apply_filters(d, diff=True, since="2026-07-01")
     check("filter --diff keeps only records first seen in the window",
@@ -892,7 +907,7 @@ with tempfile.TemporaryDirectory() as td:
     d = report.load_project(od, sources="manual")
     check("filter --sources manual", all(m["kind"] == "manual" for m in d["members"]) and d["members"])
     d = report.load_project(od, latest=True)
-    check("filter --latest keeps the most recent member only", [m["id"] for m in d["members"]] == ["colleague"])
+    check("filter --latest keeps the most recent member only", [m["id"] for m in d["members"]] == [colleague])
     d = report.load_project(od, extra_records=[str(ris)])
     check("--records adds a transient manual source", any(m["id"] == "colleague" and "not stored" in m["label"]
                                                         for m in d["members"]))
@@ -938,9 +953,11 @@ with tempfile.TemporaryDirectory() as td:
     check("fetch: Scopus history parsed (CiteScore, SJR, SNIP by year)",
           jp["metrics"].get("scopus_citescore") == {"2023": 6.0} and jp["metrics"].get("sjr") == {"2023": 1.5})
     d = report.load_project(od)
-    report.apply_filters(d, metric="openalex_2yr", min_metric=4.0)
-    check("--min-metric keeps only records in journals above the threshold",
-          {r["journal"] for r in d["unique"]} == {"J. Phys."})
+    with patch.object(journals, "alias_index", wraps=journals.alias_index) as builds:
+        report.apply_filters(d, metric="openalex_2yr", min_metric=4.0)
+    check("--min-metric filters the records using one venue index per report",
+          {r["journal"] for r in d["unique"]} == {"J. Phys."} and builds.call_count == 1,
+          f"built the venue index {builds.call_count} times")
     title, nodes = report.build(d, "intermediate")
     md = report.render_md(title, nodes)
     check("report: metric column and journal-metrics section present",
@@ -1010,6 +1027,7 @@ with tempfile.TemporaryDirectory() as td:
     (od / "inbox" / "bad.json").write_text("{not json", encoding="utf-8")
     import logging as _lg2
     done = project.ingest_inbox(od, _lg2.getLogger("t2"))
+    good_records = od / "manual" / done[0]["import_id"] / "records.json"
     check("inbox: malformed file left in place, good file ingested",
           [s["name"] for s in done] == ["good"] and (od / "inbox" / "bad.json").exists()
           and not (od / "inbox" / "good.ris").exists())
@@ -1017,13 +1035,13 @@ with tempfile.TemporaryDirectory() as td:
     # post-hoc OA pass with canned Unpaywall
     CANNED.clear()
     CANNED["api.unpaywall.org"] = json.dumps({"is_oa": True, "best_oa_location": {"url_for_pdf": "http://pdf", "url": "http://u", "version": "publishedVersion"}}).encode()
-    (od / "manual" / "good" / "records.json").write_text(json.dumps([dict(_rec("Good", 2020, "10.1/oa", "J", [], ""), block="X", backend="manual:good")]), encoding="utf-8")
+    good_records.write_text(json.dumps([dict(_rec("Good", 2020, "10.1/oa", "J", [], ""), block="X", backend="manual:good")]), encoding="utf-8")
     lib._get = fake_get
     try:
         st = project.oa_pass(od, log=_lg2.getLogger("t2"))
     finally:
         lib._get = real_get
-    got = json.loads((od / "manual" / "good" / "records.json").read_text(encoding="utf-8"))[0]
+    got = json.loads(good_records.read_text(encoding="utf-8"))[0]
     check("oa pass: manual records enriched and cached",
           st["oa"] == 1 and got.get("is_oa") is True and got.get("oa_pdf") == "http://pdf"
           and (od / "unpaywall_cache.json").exists())
@@ -1033,7 +1051,7 @@ with tempfile.TemporaryDirectory() as td:
     # a failed lookup is not cached, so it is retried on the next pass
     def failing_get(url, headers=None, tries=3, timeout=None):
         raise RuntimeError("Unpaywall down")
-    (od / "manual" / "good" / "records.json").write_text(json.dumps([dict(_rec("Later", 2020, "10.1/later", "J", [], ""), block="X", backend="manual:good")]), encoding="utf-8")
+    good_records.write_text(json.dumps([dict(_rec("Later", 2020, "10.1/later", "J", [], ""), block="X", backend="manual:good")]), encoding="utf-8")
     lib._get = failing_get
     try:
         project.oa_pass(od, log=_lg2.getLogger("t2"))
@@ -1046,8 +1064,8 @@ with tempfile.TemporaryDirectory() as td:
                          {"title": "M", "doi": "10.1/m", "backend": "manual:c", "member": "c", "member_date": "2026-02-01"}])
     check("merge: pre-merged record keeps and extends its found_by",
           pre[0]["found_by"] == ["openalex@s", "ads@s", "manual:c@c"] and pre[0]["first_seen"] == "2026-01-01")
-    check("inbox: no empty manual/<name> directory is left for a malformed file",
-          not (od / "manual" / "bad").exists())
+    check("inbox: no import directory is left for a malformed file",
+          list((od / "manual").iterdir()) == [good_records.parent])
     check("lazy blocks: membership and get() trigger the load",
           ("NOV" in wos_manual.BLOCKS) == ("NOV" in dict(wos_manual.BLOCKS)) and wos_manual.BLOCKS.get("__none__") is None)
 
@@ -1145,7 +1163,7 @@ _d = {"counts": {"A": {"openalex": 500}, "B": {"openalex": 500}}, "backends": ["
 check("capped heuristic counts junk per block/backend (B is not capped by A's junk)",
       sorted(n for n, _, _ in report.stats(_d)["capped"]) == ["A"])
 
-# docs guard: every CLI flag of every script (and subcommand) is in the manual and AGENTS.md
+# Every CLI flag belongs in the command reference linked by the researcher’s manual.
 import re as _re
 _MAN = (HERE.parent / "docs" / "USER_MANUAL.md").read_text(encoding="utf-8")
 _AG = (HERE.parent / "AGENTS.md").read_text(encoding="utf-8")
@@ -1161,10 +1179,10 @@ for script in ("librarian.py", "project.py", "report.py", "journals.py", "wos_ma
         for fl in sorted(set(_re.findall(r"(?<![\w-])--[a-z][a-z-]+", h))):
             if fl in ("--help", "--version"):
                 continue
-            for doc, name in ((_MAN, "manual"), (_AG, "AGENTS")):
-                if fl not in doc:
-                    _missing.append(f"{name}:{script}{' ' + sub[0] if sub else ''} {fl}")
-check("docs guard: every CLI flag appears in USER_MANUAL.md and AGENTS.md", not _missing, "; ".join(_missing))
+            if fl not in _AG:
+                _missing.append(f"{script}{' ' + sub[0] if sub else ''} {fl}")
+check("manual links to a command reference covering every CLI flag",
+      "](../AGENTS.md)" in _MAN and not _missing, "; ".join(_missing))
 
 # roadmap guard: the README's Roadmap and docs/FUTURE_BACKENDS.md are one list.
 # 3.4.3 came from these two drifting -- the roadmap advertised DBLP as a
@@ -1249,19 +1267,17 @@ _nospdx = [f for f in ("librarian.py", "project.py", "report.py", "render.py", "
            if "SPDX-License-Identifier: Apache-2.0" not in (HERE.parent / f).read_text(encoding="utf-8")[:300]]
 check("every tracked .py carries the SPDX header", not _nospdx, f"missing: {_nospdx}")
 
-# githubify rule 19: CI covers Linux + Windows + macOS -- and the README says
-# so honestly (the sister project's badge read "Windows | Linux" three
-# releases after macOS joined its matrix).
+# The CI matrix must exercise all three supported operating systems.
 _ci = (HERE.parent / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
-_no_os = [o for o in ("ubuntu-latest", "windows-latest", "macos-latest") if o not in _ci]
-check("CI matrix covers Linux, Windows and macOS", not _no_os, f"missing: {_no_os}")
-_pos = _re.compile(r"Linux,\s+Windows\s+and\s+macOS")          # any hard-wrap
-_neg = _re.compile(r"Linux and\s+Windows")                       # nowhere, in any prose
-_need = {"README": 2, "manual": 1, "AGENTS": 1}                    # README says it twice
-_stale = [n for n, d in (("README", _readme), ("manual", _MAN), ("AGENTS", _AG))
-          if len(_pos.findall(d)) < _need[n] or _neg.search(d)]
-check("README (x2), manual and AGENTS.md state the CI platforms as Linux, Windows and macOS",
-      not _stale, f"stale platform wording in: {_stale}")
+_os_matrix = _re.search(r"(?m)^\s*os:\s*\[([^\]]+)\]", _ci)
+_runners = _os_matrix.group(1).split(",") if _os_matrix else []
+_platforms = {runner.strip().split("-")[0] for runner in _runners}
+check("CI matrix covers Linux, Windows and macOS",
+      {"ubuntu", "windows", "macos"}.issubset(_platforms), str(_runners))
+_contributing = (HERE.parent / "CONTRIBUTING.md").read_text(encoding="utf-8")
+check("contributors can find the CI platforms and researchers can reach the actual workflow",
+      "Linux, Windows and macOS" in _contributing
+      and "/actions/workflows/tests.yml)" in _readme)
 
 # the vendored checker must stay byte-identical to the canonical copy on every
 # platform: a Windows checkout with core.autocrlf=true would turn it CRLF
@@ -1288,18 +1304,49 @@ check("vendored checker files are pinned to LF in this checkout (git check-attr 
 
 # ---------------------------------------------------------------------------
 print("\n3.3.3: shipped Claude Code skill, reproducible manual PDF")
-# The literature-search skill ships in the repo (SKILL.md, portable: no machine
-# paths) and the copy a user installs under ~/.claude/skills must not drift
-# from it -- judged only where a copy is installed; CI has none.
 _skill = HERE.parent / "SKILL.md"
 _skill_txt = _skill.read_text(encoding="utf-8") if _skill.exists() else ""
 check("repo ships SKILL.md with the literature-search front matter",
       _skill_txt.startswith("---\nname: literature-search\n"))
-_inst = Path.home() / ".claude" / "skills" / "literature-search" / "SKILL.md"
-check("installed ~/.claude/skills/literature-search/SKILL.md is byte-identical to the repo's"
-      " (skipped when none is installed)",
-      not _inst.exists() or (_skill.exists() and _inst.read_bytes() == _skill.read_bytes()),
-      f"installed copy at {_inst} differs -- copy the repo SKILL.md over it")
+# Run the offline project examples exactly as written in the shipped instructions.
+with tempfile.TemporaryDirectory() as _td:
+    (Path(_td) / "references.ris").write_text(RIS, encoding="utf-8")
+    _examples = [ln.split() for ln in _skill_txt.splitlines()
+                 if ln.startswith(("python project.py ", "python report.py "))]
+    _results = [_sp.run([sys.executable, str(HERE.parent / script), *argv], cwd=_td,
+                        capture_output=True, text=True) for _, script, *argv in _examples]
+    check("shipped agent examples initialize, ingest and generate a project report",
+          len(_results) >= 3 and all(r.returncode == 0 for r in _results)
+          and any((Path(_td) / "study/lit/reports").glob("*/report.md")),
+          str([r.stderr for r in _results if r.returncode]))
+# Exercise the README's first search in an isolated installation, including its
+# default output layout. Use the same Atom response as the backend parser test.
+with tempfile.TemporaryDirectory() as _td:
+    _root = Path(_td)
+    for _src in [*(HERE.parent.glob("*.py")), HERE.parent / "queries.example.json"]:
+        shutil.copyfile(_src, _root / _src.name)
+    (_root / "response.xml").write_bytes(ARXIV_RESPONSE)
+    _offline_search = (
+        "import io, runpy, sys, urllib.request; from pathlib import Path; "
+        "data = Path('response.xml').read_bytes(); "
+        "urllib.request.urlopen = lambda *args, **kwargs: io.BytesIO(data); "
+        "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+    )
+    _commands = [shlex.split(ln)[1:] for ln in _readme.splitlines() if ln.startswith("python ")]
+    _results = []
+    for _script, *_args in _commands:
+        _cmd = [sys.executable]
+        if _script == "librarian.py":
+            _cmd.extend(["-c", _offline_search])
+        _results.append(_sp.run([*_cmd, _script, *_args], cwd=_root, capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", timeout=30))
+    _html = list((_root / "lit/reports").glob("*/report.html"))
+    _archived = list((_root / "lit/runs").glob("*/counts.json"))
+    check("README quick start retrieves the example block and renders the project report",
+          all(r.returncode == 0 for r in _results) and len(_archived) == len(_html) == 1
+          and json.loads(_archived[0].read_text(encoding="utf-8")) == {"PSC": {"arxiv": 1}}
+          and "ArXiv paper" in _html[0].read_text(encoding="utf-8"),
+          str([r.stderr for r in _results if r.returncode]) or str(_archived))
 # The manual PDF must be reproducible: pandoc + xelatex stamp CreationDate,
 # ModDate and the trailer /ID from SOURCE_DATE_EPOCH when it is set, so
 # build_manual.py derives it from the manual's own front-matter date and an
@@ -1372,7 +1419,10 @@ def _flags(text):
 def _targets(text):
     # in-page anchors are language-specific (GitHub derives them from the
     # heading text), so they are not held to parity
-    return {t for t in _re.findall(r"\]\(([^)\s]+)\)", text)
+    # Each language links its own rendered manual. Check the common target here
+    # and the existence of each translated artifact in the checks below.
+    return {_re.sub(r"USER_MANUAL\.(?:pt-BR|es|de|fr)\.(html|pdf)$", r"USER_MANUAL.\1", t)
+            for t in _re.findall(r"\]\(([^)\s]+)\)", text)
             if not t.startswith("#")
             and not _re.search(r"(README|USER_MANUAL)(\.[a-zA-Z-]+)?\.md$", t)}
 
@@ -1452,7 +1502,8 @@ for _lang in ("pt-BR", "es", "de", "fr"):
     _pp = HERE.parent / "docs" / f"USER_MANUAL.{_lang}.pdf"
     check(f"[{_lang}] built USER_MANUAL.{_lang}.html carries librarian.VERSION and the .pdf exists",
           _hp.exists() and lib.VERSION in _hp.read_text(encoding="utf-8", errors="replace")
-          and _pp.exists() and _pp.stat().st_size > 10000)
+          and _pp.exists() and _pp.stat().st_size > 10000
+          and all(f"](docs/{p.name})" in _rt for p in (_hp, _pp)))
 
 # ---------------------------------------------------------------------------
 print("\n3.5.1: the review of 3.5.0 (line-by-line read of every module)")
@@ -1775,9 +1826,6 @@ check("journals.py asks 'no subcommand?' once, not twice",
 _rpt_src = (HERE.parent / "report.py").read_text(encoding="utf-8")
 check("the timeline reads each run's counts.json once, not once per block",
       '_run_counts = {m["id"]: _json(m["path"] / "counts.json", {}) for m in runs}' in _rpt_src, "")
-check("the sources table builds the member-date map once, not once per record",
-      _re2.search(r'dates = \{m\["id"\]: m\["date"\] for m in d\["members"\]\}\s*\n\s*for r in d\["unique"\]',
-                  _rpt_src) is not None, "")
 
 
 def test_offline_suite():
@@ -1786,21 +1834,19 @@ def test_offline_suite():
 
 # ---------------------------------------------------------------------------
 # check-count guard -- deliberately NOT a check(): it runs when the total is
-# final, so there is no "keep this last" fragility and no +1. Every doc that
-# quotes the count (build_manual.py syncs the first three; the HTML is built
-# from the manual) must say exactly CHECKS, at least once each.
+# final. A document that quotes the suite size must use the actual count.
 _counted = [("README.md", _readme), ("USER_MANUAL.md", _MAN),
             ("AGENTS.md", _AG), ("USER_MANUAL.html", _HTMLDOC)]
 for _lang in ("pt-BR", "es", "de", "fr"):          # translations quote it too
     for _rel in (f"README.{_lang}.md", f"docs/USER_MANUAL.{_lang}.md"):
         if (HERE.parent / _rel).exists():
             _counted.append((_rel, (HERE.parent / _rel).read_text(encoding="utf-8")))
-_badcnt = [n for n, d in _counted if set(_bm.count_mentions(d)) != {CHECKS}]
+_badcnt = [n for n, d in _counted if any(n != CHECKS for n in _bm.count_mentions(d))]
 if _badcnt:
     FAILED.append("docs quote the actual check count")
 print("\nsummary")
 if _badcnt:
-    print(f"  count guard: {', '.join(_badcnt)} do not quote exactly {CHECKS}"
+    print(f"  count guard: {', '.join(_badcnt)} quote a stale suite size (current count {CHECKS})"
           " (run docs/build_manual.py, restage README/manual/AGENTS/HTML)")
 if FAILED:
     print(f"  {len(FAILED)} FAILED: {', '.join(FAILED)}")

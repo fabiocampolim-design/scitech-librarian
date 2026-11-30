@@ -9,7 +9,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Python 3.9 has a hosted build for Ubuntu 24.04.
+        os: [ubuntu-24.04, windows-latest, macos-latest]
         python: ["3.9", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
@@ -25,6 +26,10 @@ jobs:
           python -m pyflakes .
       - name: Run offline test suite (stdlib only, no network, no keys)
         run: python tests/test_librarian.py
+      - name: Check archive identity and concurrent history publication
+        run: python tests/test_run_archives.py -v
+      - name: Check project imports and update reports
+        run: python -m unittest discover -s tests -p "test_project*.py" -v
       # the vendored-checker wiring test: its byte-identity half skips without
       # the private rules file, but the half that runs the checker works
       # anywhere -- and was never run in CI until 3.6.0
