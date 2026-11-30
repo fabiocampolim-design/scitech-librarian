@@ -371,8 +371,20 @@ def save_project(outdir: Path, p: dict) -> None:
 
 
 def _stamp_to_date(stamp: str) -> str:
-    m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})", stamp)
+    m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})", stamp.partition("-")[0])
     return "{}-{}-{} {}:{}:{}".format(*m.groups()) if m else stamp
+
+
+def run_members(outdir: Path) -> list[dict]:
+    """Automated archives with saved counts, ordered by start time and ID."""
+    runs = []
+    for path in (outdir / "runs").glob("*"):
+        if (path / "counts.json").is_file():
+            meta = _json(path / "meta.json", {})
+            runs.append({"id": path.name, "kind": "run", "path": path, "meta": meta,
+                         "date": meta.get("started") or _stamp_to_date(path.name),
+                         "method": "database"})
+    return sorted(runs, key=lambda m: (m["date"], m["id"]))
 
 
 def members(outdir: Path, project: dict | None = None) -> list[dict]:
@@ -380,15 +392,9 @@ def members(outdir: Path, project: dict | None = None) -> list[dict]:
     project.json's exclusions."""
     outdir = Path(outdir)
     p = project or load_project(outdir)
-    out = []
-    for d in sorted((outdir / "runs").glob("*")) if (outdir / "runs").exists() else []:
-        if not (d / "counts.json").exists() or d.name in p["exclude"]:
-            continue
-        meta = _json(d / "meta.json", {})
-        out.append({"id": d.name, "kind": "run", "path": d,
-                    "date": meta.get("started") or _stamp_to_date(d.name),
-                    "label": p["labels"].get(d.name, ""), "meta": meta,
-                    "method": "database"})
+    out = [m for m in run_members(outdir) if m["id"] not in p["exclude"]]
+    for m in out:
+        m["label"] = p["labels"].get(m["id"], "")
     for d in sorted((outdir / "manual").glob("*")) if (outdir / "manual").exists() else []:
         if not (d / "records.json").exists() or d.name in p["exclude"]:
             continue

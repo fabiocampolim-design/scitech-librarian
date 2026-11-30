@@ -151,9 +151,15 @@ def _int(v) -> int | None:
 
 def _history(outdir: Path) -> list:
     hfile = Path(outdir) / "counts_history.csv"
+    if hasattr(_lib, "read_history"):
+        try:
+            return _lib.read_history(hfile)
+        except (OSError, ValueError) as e:
+            print(f"Historical comparisons unavailable: {e}", file=sys.stderr)
+            return []
     if hfile.exists():
         with hfile.open(encoding="utf-8", newline="") as f:
-            return list(csv.DictReader(f))
+            return [dict(r, run_id=r.get("run_id") or r["timestamp"]) for r in csv.DictReader(f)]
     return []
 
 
@@ -176,13 +182,13 @@ def load_run(run: Path) -> dict:
         if (run / "run.log").exists() else ""
     outdir = run.parent.parent
     if "started" not in meta:
-        m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})", run.name)
+        m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})", run.name.partition("-")[0])
         meta["started"] = "{}-{}-{} {}:{}:{}".format(*m.groups()) if m else run.name
     block_names = meta.get("blocks") or list(counts)
     backends = meta.get("backends") or sorted({b for c in counts.values() for b in c})
     for r in uniq:
         r.setdefault("found_by", [r.get("backend", "?")])
-    return {"run": run, "stamp": meta.get("stamp") or run.name, "meta": meta,
+    return {"run": run, "stamp": meta.get("run_id") or meta.get("stamp") or run.name, "meta": meta,
             "counts": counts, "errors": errors, "queries": queries, "blocks": blocks,
             "block_names": block_names, "backends": backends,
             "unique": uniq, "raw": raw, "junk": junk, "prisma": prisma,
@@ -567,7 +573,7 @@ def _findings(d: dict) -> list[dict]:
         d["_findings"] = ([] if _lib is None or not hasattr(_lib, "diagnose") else
                           _lib.diagnose(d["counts"], d.get("errors") or {}, d["backends"],
                                         d["block_names"], getattr(_lib, "BACKENDS_CFG", {}),
-                                        d["history"], d["stamp"]))
+                                        [] if d.get("project") else d["history"], d["stamp"]))
     return d["_findings"]
 
 
@@ -621,11 +627,11 @@ def _drift(d: dict) -> list[tuple]:
     if not hist or d.get("project"):
         return out
     for n in d["block_names"]:
-        rows = [r for r in hist if r.get("block") == n and r.get("timestamp") != d["stamp"]]
+        rows = [r for r in hist if r["block"] == n and r["timestamp"] < d["stamp"].partition("-")[0]]
         if not rows:
             continue
-        last = max(r["timestamp"] for r in rows)
-        prev = sum(_int(r["count"]) or 0 for r in rows if r["timestamp"] == last)
+        last = max(r["run_id"] for r in rows)
+        prev = sum(_int(r["count"]) or 0 for r in rows if r["run_id"] == last)
         now = sum(_int(v) or 0 for v in d["counts"].get(n, {}).values())
         if prev and now and (max(prev, now) / max(min(prev, now), 1)) > 1.5:
             out.append((n, prev, now, last))
@@ -957,20 +963,21 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
             vc = Counter((r.get("journal") or "?").split("(")[0].strip() for r in d["junk"])
             N.append(("table", [_("Venue"), _("Records removed")],
                       [[v, str(k)] for v, k in vc.most_common(20)]))
-        if d["history"] and not proj:
-            N.append(("h", 2, _("Count history")))
-            N.append(("p", _("Per-block totals across archived runs (counts_history.csv); "
-                             "drift shows how the indexes -- or your queries -- changed.")))
-            rows = []
-            stamps = sorted({r["timestamp"] for r in d["history"]})[-6:]
-            for n in blocks:
-                row = [n]
-                for st in stamps:
-                    tot = [_int(r["count"]) for r in d["history"]
-                           if r["timestamp"] == st and r["block"] == n]
-                    row.append(_.num(sum(t for t in tot if t is not None)) if tot else "-")
-                rows.append(row)
-            N.append(("table", [_("Block")] + stamps, rows))
+    if lvl >= 1 and d["history"] and not proj:
+        N.append(("h", 2, _("Count history")))
+        N.append(("p", _("Per-block totals across archived runs (counts_history.csv); "
+                         "drift shows how the indexes -- or your queries -- changed.")))
+        totals = defaultdict(list)
+        for entry in d["history"]:
+            value = _int(entry["count"])
+            if value is not None:
+                totals[entry["run_id"], entry["block"]].append(value)
+        rows = []
+        for ident in sorted({r["run_id"] for r in d["history"]})[-6:]:
+            rows.append([ident] + [_.num(sum(totals[ident, n])) if (ident, n) in totals else "-"
+                                   for n in blocks])
+        N.append(("table", [_("Source")] + blocks, rows))
+    if lvl >= 1:
         errs = [ln for ln in d["log"].splitlines() if "ERROR" in ln]
         if errs:
             N.append(("h", 2, _("Errors")))
@@ -1068,7 +1075,7 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
     limit = meta.get("limit")
     filt = _("off") if meta.get("keep_junk") else \
         _("on: records from non-curated repositories (Zenodo, Figshare, SSRN...) removed")
-    prev = sorted({r["timestamp"] for r in d["history"] if r["timestamp"] != d["stamp"]})
+    prev = {r["run_id"] for r in d["history"] if r["timestamp"] < d["stamp"].partition("-")[0]}
     p = d["prisma"]
     manual = [m for m in d.get("members") or [] if m["kind"] == "manual"]
     by_method = defaultdict(list)
@@ -1223,7 +1230,7 @@ def write_reports(run: Path | None = None, level: str = "simple", formats=("md",
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("run", nargs="?", help="run directory (lit/runs/<stamp>)")
+    ap.add_argument("run", nargs="?", help="run directory (lit/runs/<run-id>)")
     ap.add_argument("--version", action="version", version=f"scitech-librarian {VERSION}")
     ap.add_argument("--project", action="store_true",
                     help="merge every run and manual source in the research directory")
@@ -1278,7 +1285,10 @@ def main() -> int:
         out_dir = Path(args.out) if args.out else outdir / "reports" / f"{stamp}-{level}"
     else:
         if args.latest:
-            runs = sorted((outdir / "runs").glob("*"))
+            if _project:
+                runs = [m["path"] for m in _project.run_members(outdir)]
+            else:
+                runs = sorted(p.parent for p in (outdir / "runs").glob("*/counts.json"))
             if not runs:
                 print("no runs found", file=sys.stderr)
                 return 2

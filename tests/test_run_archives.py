@@ -93,6 +93,62 @@ class RunIdentityTests(Fixture):
         self.assertEqual(saved["first_seen"], meta["started"])
 
 
+class ArchiveReaderTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.legacy = "20251130T143205"
+        for ident in [self.legacy] + IDS:
+            run = self.out / "runs" / ident
+            run.mkdir(parents=True)
+            dump(run / "counts.json", {"A": {"x": 99}})
+            if ident != self.legacy:
+                dump(run / "meta.json", {"run_id": ident, "stamp": STAMP})
+        (self.out / "runs" / "20990101T000000").mkdir()
+        self.table = self.out / "counts_history.csv"
+        with self.table.open("w", encoding="utf-8", newline="") as f:
+            csv.writer(f).writerows([["timestamp", "block", "backend", "count", "run_id"],
+                                     [self.legacy, "A", "x", 1, self.legacy]] +
+                                    [[STAMP, "A", "x", i + 3, ident] for i, ident in enumerate(IDS)])
+
+    def test_full_identity_dates_and_both_latest_modes(self):
+        legacy = self.out / "runs" / self.legacy
+        self.assertEqual(report.load_run(legacy)["meta"]["started"], "2025-11-30 14:32:05")
+        data = report.load_run(self.out / "runs" / IDS[0])
+        self.assertEqual(data["stamp"], IDS[0])
+        self.assertEqual(data["meta"]["started"], DATE)
+        self.assertEqual([m["id"] for m in project.members(self.out)], [self.legacy] + IDS)
+        manual = self.out / "manual" / "expert"
+        manual.mkdir(parents=True)
+        dump(manual / "records.json", [])
+        dump(manual / "source.json", {"ingested": DATE})
+        self.assertEqual(report.load_project(self.out, latest=True)["members"][0]["id"], "expert")
+        self.assertEqual(report.load_project(self.out, latest=True, sources="auto")["members"][0]["id"], IDS[-1])
+        proc = subprocess.run([sys.executable, str(ROOT / "report.py"), "--latest", "--outdir", str(self.out)],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(IDS[-1], (self.out / "runs" / IDS[-1] / "report.md").read_text(encoding="utf-8"))
+
+    def test_history_only_compares_strictly_earlier_and_separates_peers(self):
+        data = report.load_run(self.out / "runs" / IDS[0])
+        self.assertEqual(lib._prev_counts(data["history"], IDS[0]), ({"x": 1}, self.legacy))
+        self.assertEqual(lib._prev_counts(data["history"], "20270101T000000"), ({"x": 5}, IDS[-1]))
+        self.assertEqual(report._drift(data), [("A", 1, 99, self.legacy)])
+        report.write_reports(data["run"], "full", ["md"])
+        md = (data["run"] / "report.md").read_text(encoding="utf-8")
+        self.assertIn("1 earlier run(s)", md)
+        for ident, value in zip([self.legacy] + IDS, [1, 3, 4, 5]):
+            self.assertIn(f"| {ident} | {value} |", md)
+        self.assertFalse(report._drift(report.load_run(self.out / "runs" / self.legacy)))
+
+    def test_legacy_inspection_only_normalizes_in_memory(self):
+        self.table.write_bytes(b"timestamp,block,backend,count\r\n20251130T143205,A,x,1\r\n")
+        before = self.table.read_bytes()
+        data = report.load_run(self.out / "runs" / self.legacy)
+        self.assertEqual(data["history"][0]["run_id"], self.legacy)
+        self.assertEqual(self.table.read_bytes(), before)
+        self.assertFalse((data["run"] / "meta.json").exists())
+
+
 class HistoryPublicationTests(Fixture):
     def archive(self, ident, counts=None):
         run = self.out / "runs" / ident

@@ -1120,13 +1120,14 @@ DIAG_CAUSE_TEXT = {
 def _prev_counts(history: list, stamp: str) -> tuple:
     """({backend: hits}, stamp) of the most recent earlier run in
     counts_history.csv, or ({}, "") when there is no earlier run."""
-    rows = [r for r in (history or []) if r.get("timestamp") and r.get("timestamp") != stamp]
+    cutoff = stamp.partition("-")[0]
+    rows = [r for r in history if r.get("timestamp") and (not cutoff or r["timestamp"] < cutoff)]
     if not rows:
         return {}, ""
-    last = max(r["timestamp"] for r in rows)
+    last = max(r.get("run_id") or r["timestamp"] for r in rows)
     prev: dict = {}
     for r in rows:
-        if r["timestamp"] != last:
+        if (r.get("run_id") or r["timestamp"]) != last:
             continue
         try:
             n = int(r.get("count") or 0)
