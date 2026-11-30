@@ -85,7 +85,7 @@ AND, each group a list of synonyms combined with OR. A block has a name
 (`A`, `CD`, `NOV`…), a title and a note. Blocks live in `queries.json`.
 
 **Run.** One execution of `librarian.py`: every selected block against every
-selected backend, archived under `lit/runs/<timestamp>/`.
+selected backend, archived under `lit/runs/<run-id>/`.
 
 **Research directory.** A folder (default `lit/`, choose another with
 `--outdir`) holding all the runs of one project, the records ingested from
@@ -148,30 +148,31 @@ Rules of thumb:
 # 5. Running a search
 
 ```
-python librarian.py                        # all blocks, every configured backend
-python librarian.py --counts-only          # hit counts only (seconds)
-python librarian.py --blocks NOV CD        # selected blocks
+python librarian.py
+python librarian.py --counts-only
+python librarian.py --blocks NOV CD
 python librarian.py --backends openalex ads
-python librarian.py --skip arxiv           # drop a misbehaving backend
-python librarian.py --limit 500            # records per block and backend (default 300)
-python librarian.py --pdfs --pdf-blocks NOV  # legal OA-PDF links via Unpaywall
-python librarian.py --keep-junk            # keep non-curated venues (Zenodo, SSRN…)
-python librarian.py --outdir lit_topomat   # another research directory
+python librarian.py --skip arxiv
+python librarian.py --limit 500
+python librarian.py --pdfs --pdf-blocks NOV
+python librarian.py --keep-junk
+python librarian.py --outdir lit_topomat
 python librarian.py --report-level intermediate --report-format md html pdf
-python librarian.py --report-lang pt-BR    # report in Portuguese (en, pt-BR, es, de, fr; §7.9)
+python librarian.py --report-lang pt-BR
 python librarian.py --no-report
-python librarian.py --queries other.json      # another query file (default ./queries.json)
-python librarian.py --backends-file b.json    # another backends config; --init-backends writes the defaults
-python librarian.py --timeout 60              # per-request timeout in seconds (default 45)
-python librarian.py --list                    # blocks and backend readiness, then exit
-python librarian.py --selftest                # ping every backend, then exit
+python librarian.py --queries other.json
+python librarian.py --init-backends
+python librarian.py --backends-file b.json
+python librarian.py --timeout 60
+python librarian.py --list
+python librarian.py --selftest
 ```
 
 Complete parameter list: `python librarian.py --help`. Every option has a
 default; `--outdir`, `--verbose`, `--quiet` and `--log-dir` exist on every
 script.
 
-What a run writes (`lit/runs/<stamp>/`):
+What a run writes (`lit/runs/<run-id>/`):
 
 | File | Content |
 |---|---|
@@ -188,12 +189,11 @@ What a run writes (`lit/runs/<stamp>/`):
 | `run.log` | everything printed |
 | `report.*` | the report (see §7) |
 
-Plus `lit/counts_history.csv` (one row per block/backend/run, for drift)
-and `lit/logs/librarian_<stamp>_<pid>.log` (audit log: invocation, versions,
-every message).
+The invocation log is under `lit/logs/`.
 
-Counts are checkpointed after every API call and Ctrl-C is safe: a hang
-late in a long run loses nothing.
+In the development version, the full directory name is the run ID. New IDs combine local start time and a UUIDv4. Older timestamp-only IDs still work. History uses `lit/counts_history.csv` (`timestamp,block,backend,count,run_id`). Group by `run_id` to distinguish searches started in the same second. At the first new write, each legacy row keeps its timestamp as its ID.
+
+If publication fails, fix the reported history-file error and run `python librarian.py --publish-history RUN_DIR` with the printed archive path. This reads the saved counts offline. You can repeat it safely.
 
 # 6. The research directory
 
@@ -534,9 +534,7 @@ Limitations, all by design or by the world:
 - Scopus results require institutional entitlement (network/VPN). Web of
   Science's API is rarely licensed; use the manual path.
 - arXiv receives at most two groups per block.
-- `--limit` caps records per block and backend (most-cited first); large
-  blocks are a slice, not the complete set. Raise it when you need
-  completeness.
+- Each provider returns records in its own order. `--limit` caps retrieval per block and provider. Check the saved count against the reported total before claiming complete retrieval.
 - OpenAlex indexes non-curated repositories (~15 % of its records);
   filtered by default, kept in `junk.json`.
 - No download of PDFs (Unpaywall links only), no snowballing, no citation

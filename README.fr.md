@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 731934619c710d06 -->
+<!-- source-digest: e0e3c0c1c20af34a -->
 
 [![Tests](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml/badge.svg)](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
@@ -376,7 +376,7 @@ fonctionnalité et chaque limitation connue en un seul endroit.)
 
 ## Sortie
 
-Chaque exécution écrit `lit/runs/<timestamp>/` :
+Chaque exécution écrit `lit/runs/<run-id>/` :
 
 ```
 report.md (html, tex, pdf, txt)  the literature-search report, see below
@@ -393,13 +393,17 @@ prisma.json                      manual PRISMA screening stages -- fill in, re-r
 run.log                          everything printed, including errors
 ```
 
-plus `lit/counts_history.csv`, complété à chaque exécution, et le répertoire
-de recherche autour :
+Dans la version de développement, le nom complet du répertoire identifie l’exécution. Les nouveaux identifiants associent l’heure locale de début à un UUIDv4. Les anciens identifiants composés uniquement de l’horodatage restent valides. L’historique utilise `timestamp,block,backend,count,run_id`. Regroupez les lignes par `run_id` pour distinguer les recherches lancées à la même seconde. Lors de la première nouvelle écriture, chaque ancienne ligne conserve son horodatage comme identifiant.
+
+Si la publication échoue, corrigez l’erreur signalée dans l’historique et lancez `python librarian.py --publish-history RUN_DIR` avec le chemin de l’archive affiché. La commande lit les décomptes enregistrés hors ligne et peut être répétée.
+
+Le répertoire de recherche contient les fichiers suivants.
 
 ```
 lit/
+  counts_history.csv            timestamp, block, backend, count, run_id
   project.json                  index: name, labels, exclusions, block aliases, defaults
-  runs/<stamp>/                 automated searches (above)
+  runs/<run-id>/                 automated searches (above)
   manual/<name>/                ingested sources: source.json (provenance), records.json, the original file
   inbox/                        drop RIS/BibTeX/CSV/JSON here; `project.py ingest --inbox`
   journals/metrics.json         venue metrics per year (journals.py)
@@ -682,16 +686,9 @@ de rendu. La CI l'exécute sur Linux, Windows et macOS sous Python 3.9 et 3.13.
 
 ## Skill Claude Code
 
-`SKILL.md` à la racine du dépôt est un skill
-[Claude Code](https://claude.com/claude-code) qui apprend à un agent à
-exécuter scitech-librarian depuis votre clone — quel script fait quoi, le flux
-des clés et des requêtes, et les pièges que tend chaque base de données.
-Installez-le en copiant le fichier vers
-`~/.claude/skills/literature-search/SKILL.md` ; l'agent trouve alors le clone
-via `SCITECH_LIBRARIAN_HOME` (si définie) ou en cherchant `librarian.py`, et
-ne copie jamais les scripts dans un projet. La suite de tests vérifie qu'une
-copie installée est identique octet pour octet au fichier fourni, de sorte
-que le skill ne peut pas dériver de la version qu'il décrit.
+Pour [Claude Code](https://claude.com/claude-code), copiez `SKILL.md` vers
+`~/.claude/skills/literature-search/SKILL.md`. Indiquez à l’agent où se trouvent Librarian
+et le répertoire de recherche. Actualisez la copie à chaque mise à jour de Librarian.
 
 ## Comment il a été construit
 

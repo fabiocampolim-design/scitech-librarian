@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 731934619c710d06 -->
+<!-- source-digest: e0e3c0c1c20af34a -->
 
 [![Tests](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml/badge.svg)](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
@@ -359,7 +359,7 @@ todas as limitações conhecidas em um só lugar.)
 
 ## Saída
 
-Cada rodada grava `lit/runs/<timestamp>/`:
+Cada rodada grava `lit/runs/<run-id>/`:
 
 ```
 report.md (html, tex, pdf, txt)  the literature-search report, see below
@@ -376,13 +376,17 @@ prisma.json                      manual PRISMA screening stages -- fill in, re-r
 run.log                          everything printed, including errors
 ```
 
-mais `lit/counts_history.csv`, anexado a cada rodada, e o diretório de
-pesquisa ao redor:
+Na versão em desenvolvimento, o nome completo do diretório identifica a rodada. Os novos IDs combinam a hora local de início e um UUIDv4. IDs antigos compostos apenas pela data e hora continuam válidos. O histórico usa `timestamp,block,backend,count,run_id`. Agrupe por `run_id` para distinguir buscas iniciadas no mesmo segundo. Na primeira nova gravação, cada linha antiga mantém a data e hora como ID.
+
+Se a publicação falhar, corrija o erro indicado no histórico e execute `python librarian.py --publish-history RUN_DIR` com o caminho do arquivo da rodada. O comando lê as contagens salvas sem acessar a rede e pode ser repetido.
+
+O diretório de pesquisa contém os seguintes arquivos.
 
 ```
 lit/
+  counts_history.csv            timestamp, block, backend, count, run_id
   project.json                  index: name, labels, exclusions, block aliases, defaults
-  runs/<stamp>/                 automated searches (above)
+  runs/<run-id>/                 automated searches (above)
   manual/<name>/                ingested sources: source.json (provenance), records.json, the original file
   inbox/                        drop RIS/BibTeX/CSV/JSON here; `project.py ingest --inbox`
   journals/metrics.json         venue metrics per year (journals.py)
@@ -656,15 +660,9 @@ Windows e macOS sob Python 3.9 e 3.13.
 
 ## Skill para o Claude Code
 
-`SKILL.md` na raiz do repositório é uma skill do
-[Claude Code](https://claude.com/claude-code) que ensina um agente a rodar o
-scitech-librarian a partir do seu clone — qual script faz o quê, o fluxo de
-chaves e consultas, e as armadilhas que cada base arma. Instale copiando o
-arquivo para `~/.claude/skills/literature-search/SKILL.md`; o agente então
-localiza o clone por `SCITECH_LIBRARIAN_HOME` (se definida) ou procurando por
-`librarian.py`, e nunca copia os scripts para dentro de um projeto. A suíte de
-testes verifica que uma cópia instalada é byte a byte idêntica ao arquivo
-distribuído, de modo que a skill não pode se afastar da versão que descreve.
+Para usar com o [Claude Code](https://claude.com/claude-code), copie `SKILL.md` para
+`~/.claude/skills/literature-search/SKILL.md`. Informe ao agente onde ficam o
+Librarian e o diretório de pesquisa. Atualize a cópia ao atualizar o Librarian.
 
 ## Como foi construído
 

@@ -25,8 +25,8 @@ A reproducible literature-search instrument for science and engineering:
 4. `journals.py` keeps journal metrics (OpenAlex 2-year mean citedness,
    Scopus CiteScore/SJR/SNIP, SCImago SJR/quartile, imported JCR IF) per
    year, so reports can show and filter by venue quality and its evolution.
-5. `wos_manual.py` handles Web of Science, which has no usable free API, as
-   a paste-and-export routine, and registers the exports as manual sources.
+5. `wos_manual.py` prepares Web of Science queries and registers manual exports.
+   The `wos` backend uses the Web of Science Starter API with an entitled key.
 
 Standard library only. Python 3.9+. No install step: copy the seven `.py`
 files (five scripts plus `render.py` and `i18n.py`, which `report.py`
@@ -36,8 +36,7 @@ imports) or clone, and run.
 
 - **Never scrape a web interface.** The tool queries documented APIs only.
   Do not write code that fetches Web of Science, Scopus, Google Scholar or
-  any publisher page as HTML. Web of Science is a manual job via
-  `wos_manual.py`. This is a legal and ethical constraint, not a preference.
+  any publisher page as HTML. Use `wos_manual.py` for exports from the Web of Science UI.
 - **Never commit `queries.json`, `.env`, or `lit/`** (or any research
   directory) to a public repository. They contain the researcher's actual
   research direction, credentials, and downloaded records. `.gitignore`
@@ -47,6 +46,8 @@ imports) or clone, and run.
   write.
 - **Do not fetch PDFs from publishers.** `--pdfs` looks up legal open-access
   copies via Unpaywall only.
+- **Respect the requested databases.** Pass the agreed list with `--backends`.
+  Ask the researcher before expanding it.
 - **Respect rate limits.** The backends sleep between calls on purpose; do
   not remove the sleeps or parallelise calls to one provider.
 - **Report counts honestly.** Counts are not comparable across databases
@@ -66,9 +67,7 @@ imports) or clone, and run.
 4. `python project.py init --name "<project name>"` — optional but
    recommended; writes `lit/project.json`.
 5. Claude Code users: copy the repository's `SKILL.md` to
-   `~/.claude/skills/literature-search/SKILL.md` (the suite checks an
-   installed copy is byte-identical; it locates the clone via
-   `SCITECH_LIBRARIAN_HOME` or by searching for `librarian.py`).
+   `~/.claude/skills/literature-search/SKILL.md`. Give the agent the path to the installation.
 
 ## Writing queries (`queries.json`)
 
@@ -101,21 +100,26 @@ python librarian.py                               all blocks, all configured bac
 python librarian.py --counts-only                 hit counts only, fast
 python librarian.py --blocks A CD --backends openalex ads
 python librarian.py --skip arxiv                  exclude a misbehaving backend
-python librarian.py --limit 500                   max records per block AND backend (default 300, most-cited first)
+python librarian.py --limit 500                   max records per block AND backend (default 300, provider retrieval order)
 python librarian.py --pdfs [--pdf-blocks A]       legal OA-PDF lookup via Unpaywall (one call per DOI; cache kept)
 python librarian.py --keep-junk                   do not filter non-curated venues (Zenodo, SSRN, Figshare…)
 python librarian.py --queries other.json --backends-file b.json --timeout 60
 python librarian.py --report-level simple|intermediate|full --report-format md html tex pdf txt
 python librarian.py --report-lang en|pt-BR|es|de|fr   report wording only; logs and console stay English
 python librarian.py --no-report
+python librarian.py --publish-history RUN_DIR     republish finalized archive counts offline
 python librarian.py --list | --selftest | --init-backends
 ```
 
-Output: `lit/runs/<stamp>/` with `counts.json|md`, `queries.json` (exact
+Output: `lit/runs/<run-id>/` with `counts.json|md`, `queries.json` (exact
 strings sent), `blocks.json`, `meta.json`, `records/<block>_<backend>.json`,
 `ris/`, `all_records.{json,csv,ris,bib,csl.json}` (deduplicated), `junk.json`,
 `prisma.json` (template), `run.log`, `report.*`; and `lit/counts_history.csv`,
 `lit/logs/librarian_<stamp>_<pid>.log`.
+
+A new `run_id` combines the local timestamp and a UUIDv4. Pass the full directory
+name to `project.py label` or `exclude`. History stores `timestamp,block,backend,count,run_id`.
+Legacy archives keep their timestamp IDs. Recovery reads the finalized run in place.
 
 ### project.py — research directory
 
@@ -139,7 +143,7 @@ goes to "identification via other methods".
 ### report.py — reports
 
 ```
-python report.py lit/runs/<stamp> [--level L] [--format F...]      one run
+python report.py lit/runs/<run-id> [--level L] [--format F...]      one run
 python report.py --latest                                            newest run
 python report.py --project [--outdir lit]                            everything merged
 filters:  --since YYYY-MM-DD --until YYYY-MM-DD --latest --diff
@@ -235,15 +239,11 @@ merge (by design: different questions, different blocks).
 
 - Counts differ across databases and are not comparable; proximity
   operators are dropped.
-- Scopus needs institutional entitlement (campus network/VPN); a 401/403
-  is a network problem before it is a key problem.
-- Web of Science API is rarely licensed; the manual path is the norm.
+- For access errors, verify the key, the institutional entitlement and any campus-network requirements.
 - arXiv receives at most two groups per block; it is paged 100 records at a
   time with a 3 s pause, so large `--limit` values are slow there.
-- `--limit` caps records per block and backend; large blocks are the
-  most-cited slice, not the complete set.
-- OpenAlex indexes non-curated repositories; ~15 % of its records are
-  filtered by default (`junk.json` keeps them).
+- `--limit` caps records per block and backend in provider retrieval order.
+- The venue filter stores the records it removed in `junk.json`.
 - Journal metrics: OpenAlex values are snapshots (one per fetch year);
   JCR IF is not available without a licence.
 - No PDF download, no snowballing, no citation graph, no Zotero API push

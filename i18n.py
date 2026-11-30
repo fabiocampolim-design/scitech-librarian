@@ -451,11 +451,11 @@ _C = {
     " of each run": (" de cada execução", " de cada ejecución", " jedes Laufs", " de chaque exécution"),
     "counts only, no records": ("apenas contagens, sem registros", "solo recuentos, sin registros",
                                 "nur Trefferzahlen, keine Datensätze", "décomptes seulement, aucune référence"),
-    "record download capped at {limit} per block and backend, most-cited first": (
-        "download de registros limitado a {limit} por bloco e backend, mais citados primeiro",
-        "descarga de registros limitada a {limit} por bloque y backend, los más citados primero",
-        "Datensatzabruf auf {limit} je Block und Backend begrenzt, meistzitierte zuerst",
-        "téléchargement des références plafonné à {limit} par bloc et backend, les plus citées d'abord"),
+    "record download capped at {limit} per block and backend, in provider order": (
+        "download de registros limitado a {limit} por bloco e backend, na ordem do provedor",
+        "descarga de registros limitada a {limit} por bloque y backend, en el orden del proveedor",
+        "Datensatzabruf auf {limit} je Block und Backend begrenzt, in der Reihenfolge des Anbieters",
+        "téléchargement des références plafonné à {limit} par bloc et backend, dans l’ordre du fournisseur"),
     "; no date, language or document-type limits applied": (
         "; sem limites de data, idioma ou tipo de documento",
         "; sin límites de fecha, idioma ni tipo de documento",
@@ -683,15 +683,15 @@ _C = {
         "références et l'ensemble dédoublonné sont donc vides. Relancez sans `--counts-only` pour les "
         "références, le RIS et les nombres PRISMA."),
     "{n} block/backend pair(s) hit the `--limit` cap ({limit}); raise it (largest total {worst}) if "
-    "you need the complete record set rather than the most-cited slice.": (
+    "you need more records.": (
         "{n} par(es) bloco/backend atingiram o limite `--limit` ({limit}); aumente-o (maior total "
-        "{worst}) se precisar do conjunto completo de registros em vez da fatia mais citada.",
+        "{worst}) se precisar de mais registros.",
         "{n} par(es) bloque/backend alcanzaron el tope `--limit` ({limit}); auméntelo (mayor total "
-        "{worst}) si necesita el conjunto completo de registros y no solo los más citados.",
+        "{worst}) si necesita más registros.",
         "{n} Block/Backend-Paar(e) haben die `--limit`-Grenze ({limit}) erreicht; erhöhen (größte "
-        "Summe {worst}), wenn Sie den vollständigen Datensatz statt der meistzitierten Auswahl brauchen.",
+        "Summe {worst}), wenn Sie mehr Datensätze benötigen.",
         "{n} paire(s) bloc/backend ont atteint le plafond `--limit` ({limit}) ; augmentez-le (plus "
-        "grand total {worst}) s'il vous faut l'ensemble complet plutôt que la tranche la plus citée."),
+        "grand total {worst}) si vous avez besoin de plus de notices."),
     "{b}: {k} of {tot} records ({pct}%) came from non-curated venues and were filtered; its raw count "
     "overstates the curated literature by about that much.": (
         "{b}: {k} de {tot} registros ({pct}%) vieram de veículos não curados e foram filtrados; sua "

@@ -3,7 +3,7 @@ title: "scitech-librarian — Manual do Usuário"
 subtitle: "versão 3.6.1"
 date: "2026-09-07"
 lang: "pt-BR"
-source-digest: "807a8e5918a310c8"
+source-digest: "8832db10f4bf9f1d"
 ---
 
 [English](USER_MANUAL.md) · **Português (Brasil)** · [Español](USER_MANUAL.es.md) · [Deutsch](USER_MANUAL.de.md) · [Français](USER_MANUAL.fr.md)
@@ -94,7 +94,7 @@ bloco tem um nome (`A`, `CD`, `NOV`…), um título e uma nota. Os blocos vivem
 em `queries.json`.
 
 **Rodada.** Uma execução de `librarian.py`: cada bloco selecionado contra
-cada backend selecionado, arquivada em `lit/runs/<timestamp>/`.
+cada backend selecionado, arquivada em `lit/runs/<run-id>/`.
 
 **Diretório de pesquisa.** Uma pasta (padrão `lit/`, escolha outra com
 `--outdir`) que contém todas as rodadas de um projeto, os registros ingeridos
@@ -160,30 +160,31 @@ Regras práticas:
 # 5. Executando uma busca
 
 ```
-python librarian.py                        # all blocks, every configured backend
-python librarian.py --counts-only          # hit counts only (seconds)
-python librarian.py --blocks NOV CD        # selected blocks
+python librarian.py
+python librarian.py --counts-only
+python librarian.py --blocks NOV CD
 python librarian.py --backends openalex ads
-python librarian.py --skip arxiv           # drop a misbehaving backend
-python librarian.py --limit 500            # records per block and backend (default 300)
-python librarian.py --pdfs --pdf-blocks NOV  # legal OA-PDF links via Unpaywall
-python librarian.py --keep-junk            # keep non-curated venues (Zenodo, SSRN…)
-python librarian.py --outdir lit_topomat   # another research directory
+python librarian.py --skip arxiv
+python librarian.py --limit 500
+python librarian.py --pdfs --pdf-blocks NOV
+python librarian.py --keep-junk
+python librarian.py --outdir lit_topomat
 python librarian.py --report-level intermediate --report-format md html pdf
-python librarian.py --report-lang pt-BR    # report in Portuguese (en, pt-BR, es, de, fr; §7.9)
+python librarian.py --report-lang pt-BR
 python librarian.py --no-report
-python librarian.py --queries other.json      # another query file (default ./queries.json)
-python librarian.py --backends-file b.json    # another backends config; --init-backends writes the defaults
-python librarian.py --timeout 60              # per-request timeout in seconds (default 45)
-python librarian.py --list                    # blocks and backend readiness, then exit
-python librarian.py --selftest                # ping every backend, then exit
+python librarian.py --queries other.json
+python librarian.py --init-backends
+python librarian.py --backends-file b.json
+python librarian.py --timeout 60
+python librarian.py --list
+python librarian.py --selftest
 ```
 
 Lista completa de parâmetros: `python librarian.py --help`. Toda opção tem um
 padrão; `--outdir`, `--verbose`, `--quiet` e `--log-dir` existem em todos os
 scripts.
 
-O que uma rodada grava (`lit/runs/<stamp>/`):
+O que uma rodada grava (`lit/runs/<run-id>/`):
 
 | Arquivo | Conteúdo |
 |---|---|
@@ -200,12 +201,11 @@ O que uma rodada grava (`lit/runs/<stamp>/`):
 | `run.log` | tudo o que foi impresso |
 | `report.*` | o relatório (veja §7) |
 
-Mais `lit/counts_history.csv` (uma linha por bloco/backend/rodada, para a
-deriva) e `lit/logs/librarian_<stamp>_<pid>.log` (log de auditoria:
-invocação, versões, cada mensagem).
+O log da chamada fica em `lit/logs/`.
 
-As contagens são salvas em checkpoint após cada chamada de API e Ctrl-C é
-seguro: um travamento no fim de uma rodada longa não perde nada.
+Na versão em desenvolvimento, o nome completo do diretório identifica a rodada. Os novos IDs combinam a hora local de início e um UUIDv4. IDs antigos compostos apenas pela data e hora continuam válidos. O histórico usa `lit/counts_history.csv` (`timestamp,block,backend,count,run_id`). Agrupe por `run_id` para distinguir buscas iniciadas no mesmo segundo. Na primeira nova gravação, cada linha antiga mantém a data e hora como ID.
+
+Se a publicação falhar, corrija o erro indicado no histórico e execute `python librarian.py --publish-history RUN_DIR` com o caminho do arquivo da rodada. O comando lê as contagens salvas sem acessar a rede e pode ser repetido.
 
 # 6. O diretório de pesquisa
 
@@ -562,9 +562,7 @@ Limitações, todas por projeto ou pelo mundo:
 - Os resultados da Scopus exigem direito institucional (rede/VPN). A API da
   Web of Science raramente é licenciada; use o caminho manual.
 - O arXiv recebe no máximo dois grupos por bloco.
-- `--limit` limita os registros por bloco e backend (mais citados primeiro);
-  blocos grandes são uma fatia, não o conjunto completo. Aumente-o quando
-  precisar de completude.
+- Cada provedor retorna registros em sua própria ordem. `--limit` limita a recuperação por bloco e provedor. Compare a quantidade salva com o total informado antes de declarar a recuperação completa.
 - O OpenAlex indexa repositórios não curados (~15 % dos seus registros);
   filtrados por padrão, mantidos em `junk.json`.
 - Sem download de PDFs (só links do Unpaywall), sem snowballing, sem grafo de

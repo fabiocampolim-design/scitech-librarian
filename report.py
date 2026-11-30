@@ -300,8 +300,9 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
 def _metric_of(d: dict, r: dict, metric: str):
     if not d.get("journals") or not _journals:
         return None, None
-    idx = d.setdefault("_jidx", _journals.alias_index(d["journals"]))
-    return _journals.metric_value(_journals.lookup(d["journals"], r, idx), metric)
+    if "_jidx" not in d:
+        d["_jidx"] = _journals.alias_index(d["journals"])
+    return _journals.metric_value(_journals.lookup(d["journals"], r, d["_jidx"]), metric)
 
 
 def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=None,
@@ -497,8 +498,7 @@ def suggest(d: dict, s: dict, lang: str = "en") -> list[str]:
     if s["capped"]:
         worst = max(t for _x, _y, t in s["capped"])
         out.append(_("{n} block/backend pair(s) hit the `--limit` cap ({limit}); raise it "
-                     "(largest total {worst}) if you need the complete record set rather than "
-                     "the most-cited slice.", n=len(s["capped"]), limit=meta.get("limit"),
+                     "(largest total {worst}) if you need more records.", n=len(s["capped"]), limit=meta.get("limit"),
                      worst=_.num(worst)))
     for b, k in s["junk_by"].items():
         r = s["retrieved"].get(b, 0)
@@ -1098,7 +1098,7 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
         "8": _("reported verbatim per backend under Search strategy; archived in queries.json{tail}",
                tail=_(" of each run") if d.get("project") else ""),
         "9": (_("counts only, no records") if meta.get("counts_only") else
-              _("record download capped at {limit} per block and backend, most-cited first",
+              _("record download capped at {limit} per block and backend, in provider order",
                 limit=limit or _("n/a"))) + _("; no date, language or document-type limits applied")
              + (_("; report filters: {filters}",
                   filters=", ".join(f"{k}={v}" for k, v in d["filters"].items())) if d["filters"] else ""),

@@ -333,7 +333,7 @@ known limitation in one place.)
 
 ## Output
 
-Every run writes `lit/runs/<timestamp>/`:
+Every run writes `lit/runs/<run-id>/`:
 
 ```
 report.md (html, tex, pdf, txt)  the literature-search report, see below
@@ -350,13 +350,17 @@ prisma.json                      manual PRISMA screening stages -- fill in, re-r
 run.log                          everything printed, including errors
 ```
 
-plus `lit/counts_history.csv`, appended every run, and the research
-directory around it:
+In the development version, the full directory name is the run ID. New IDs combine local start time and a UUIDv4. Older timestamp-only IDs still work. History uses `timestamp,block,backend,count,run_id`. Group by `run_id` to distinguish searches started in the same second. At the first new write, each legacy row keeps its timestamp as its ID.
+
+If publication fails, fix the reported history-file error and run `python librarian.py --publish-history RUN_DIR` with the printed archive path. This reads the saved counts offline. You can repeat it safely.
+
+The research directory contains the following files.
 
 ```
 lit/
+  counts_history.csv            timestamp, block, backend, count, run_id
   project.json                  index: name, labels, exclusions, block aliases, defaults
-  runs/<stamp>/                 automated searches (above)
+  runs/<run-id>/                 automated searches (above)
   manual/<name>/                ingested sources: source.json (provenance), records.json, the original file
   inbox/                        drop RIS/BibTeX/CSV/JSON here; `project.py ingest --inbox`
   journals/metrics.json         venue metrics per year (journals.py)
@@ -618,15 +622,9 @@ on Linux, Windows and macOS under Python 3.9 and 3.13.
 
 ## Claude Code skill
 
-`SKILL.md` at the repository root is a [Claude Code](https://claude.com/claude-code)
-skill that teaches an agent to run scitech-librarian from your clone — which
-script does what, the key and query workflow, and the traps each database
-sets. Install it by copying the file to
-`~/.claude/skills/literature-search/SKILL.md`; the agent then finds the
-clone through `SCITECH_LIBRARIAN_HOME` (if set) or by searching for
-`librarian.py`, and never copies the scripts into a project. The test suite
-checks that an installed copy is byte-identical to the shipped file, so the
-skill cannot drift from the release it describes.
+For [Claude Code](https://claude.com/claude-code), copy `SKILL.md` to
+`~/.claude/skills/literature-search/SKILL.md`. Tell the agent where you keep
+Librarian and the research directory. Refresh the copy when updating Librarian.
 
 ## How it was built
 

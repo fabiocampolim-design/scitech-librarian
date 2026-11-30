@@ -53,9 +53,10 @@ Consequences the tool acts on:
   only**, because those three publish their metadata under CC0 and can
   therefore be redistributed in this repository. Reports built on Scopus,
   ADS, Web of Science or Semantic Scholar are for you, not for a public repo.
-- `.gitignore` excludes every research directory (`lit/`, `lit*/`,
-  `manual_wos/`) and licensed exports (`JCR_*.csv`, `scimagojr*.csv`,
-  `*.ris`, `*.bib`), so a harvest cannot be committed by accident.
+- The repository ignores directories matching `lit*/` or `manual_wos/`, root-level
+  RIS and BibTeX exports, and files matching `JCR_*.csv` or `scimagojr*.csv`.
+  If you use a different research directory inside a Git checkout, add its path
+  to that checkout's ignore rules.
 - `wos_manual.py` automates *your* clipboard, never Clarivate's website.
   Pointing a scraper at the Web of Science or Scopus web interface breaches
   their terms and can get an institution's access suspended.

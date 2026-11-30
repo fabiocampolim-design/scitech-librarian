@@ -52,7 +52,6 @@ import os
 import re
 import sys
 import time
-import tempfile
 import uuid
 import urllib.error
 import urllib.parse
@@ -314,8 +313,7 @@ def _get(url: str, headers: dict | None = None, tries: int = 3,
             last_kind, last_code = _http_kind(e.code), e.code
             if e.code in (401, 403):
                 raise BackendError(
-                    f"{last}\n      -> auth/entitlement. Scopus: are you on your institution's "
-                    f"VPN and is the key valid? WoS: Starter keys reject complex queries.",
+                    f"{last}\n      -> Check the API key, provider entitlement and any institutional network requirements.",
                     kind="auth", code=e.code) from None
             if e.code == 429 and "budget" in body.lower():
                 raise BackendError(
@@ -961,6 +959,7 @@ def read_history(path: Path) -> list:
             if header not in (HISTORY_FIELDS[:4], HISTORY_FIELDS):
                 raise ValueError(f"{path}: unrecognized history header")
             rows = []
+            keys = set()
             for values in reader:
                 if len(values) != len(header):
                     raise ValueError(f"{path}:{reader.line_num}: wrong number of fields")
@@ -972,6 +971,11 @@ def read_history(path: Path) -> list:
                         or not re.fullmatch(r"(?:[0-9]+|ERR)?", row["count"])
                         or ident != stamp and not (RUN_ID.fullmatch(ident) and ident[:15] == stamp)):
                     raise ValueError(f"{path}:{reader.line_num}: invalid history row")
+                if ident != stamp:
+                    key = ident, row["block"], row["backend"]
+                    if key in keys:
+                        raise ValueError(f"{path}:{reader.line_num}: duplicate history key {key}")
+                    keys.add(key)
                 rows.append(row)
         except (csv.Error, UnicodeError) as e:
             raise ValueError(f"{path}:{reader.line_num}: {e}") from e
@@ -1028,11 +1032,12 @@ def publish_run_history(run: Path) -> None:
                     raise ValueError(f"{path}: conflicting count for {run.name}/{key[0]}/{key[1]}")
         if not pending and any(row["run_id"] == run.name for row in rows):
             return
-        tmp = None
+        tmp = path.with_name(f".counts_history-{uuid.uuid4()}.tmp")
+        f = tmp.open("x", encoding="utf-8", newline="")
         try:
-            with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".counts_history-",
-                                             newline="", encoding="utf-8", delete=False) as f:
-                tmp = Path(f.name)
+            with f:
+                if path.exists():
+                    tmp.chmod(path.stat().st_mode & 0o777)
                 writer = csv.DictWriter(f, fieldnames=HISTORY_FIELDS)
                 writer.writeheader()
                 writer.writerows(rows)
@@ -1041,8 +1046,7 @@ def publish_run_history(run: Path) -> None:
                                          count=count, run_id=run.name))
             os.replace(tmp, path)
         finally:
-            if tmp is not None:
-                tmp.unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)
 
 
 def _publish_or_report(run: Path) -> int:
@@ -1296,9 +1300,7 @@ def main() -> int:
                     help="restrict the Unpaywall pass to these blocks (default: all). "
                          "One HTTP call per DOI, so restrict it for big runs.")
     ap.add_argument("--keep-junk", action="store_true",
-                    help="do not filter out non-scholarly venues (Zenodo, Figshare, SSRN...). "
-                         "OpenAlex indexes these uncurated; they were 15%% of its records "
-                         "on 2026-08-15 and are why its counts exceeded Scopus's.")
+                    help="retain records from venues normally filtered out (e.g. Zenodo, Figshare, SSRN)")
     ap.add_argument("--report-level", choices=("simple", "intermediate", "full"),
                     default="simple",
                     help="detail of the generated report (default: simple)")

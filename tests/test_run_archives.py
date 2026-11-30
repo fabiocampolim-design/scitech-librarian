@@ -2,7 +2,9 @@
 import csv
 import io
 import json
+import shutil
 import subprocess
+import time
 import sys
 import tempfile
 import unittest
@@ -149,6 +151,92 @@ class ArchiveReaderTests(Fixture):
         self.assertFalse((data["run"] / "meta.json").exists())
 
 
+# Execute the script as __main__; only the clock and HTTP transport are replaced.
+SEARCH_CHILD = """
+import io, json, runpy, sys, time, urllib.request
+from pathlib import Path
+from unittest.mock import patch
+
+script, block, root = sys.argv[1:4]
+sys.argv = [script] + sys.argv[4:]
+root = Path(root)
+clock = time.mktime(time.strptime("20261130T143205", "%Y%m%dT%H%M%S"))
+
+def response(req, **kwargs):
+    (root / ("ready-" + block)).touch()
+    if block == "A":
+        deadline = time.monotonic() + 12
+        while not (root / "release-A").exists():
+            if time.monotonic() > deadline:
+                raise SystemExit("timed out waiting for B")
+            time.sleep(.02)
+    data = {"meta": {"count": 1 if block == "A" else 9},
+            "results": [{"display_name": "paper " + block, "publication_year": 2020}]}
+    return io.BytesIO(json.dumps(data).encode())
+
+with patch.object(time, "time", return_value=clock), patch.object(urllib.request, "urlopen", response):
+    runpy.run_path(script, run_name="__main__")
+"""
+
+
+class ConcurrentCliTests(Fixture):
+    def launch(self, block):
+        args = [sys.executable, "-c", SEARCH_CHILD, str(ROOT / "librarian.py"), block,
+                str(self.out), "--outdir", str(self.out), "--queries", str(self.queries),
+                "--backends", "openalex", "--blocks", block]
+        if block == "B":
+            args.append("--counts-only")
+        child = subprocess.Popen(args, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def close():
+            if child.poll() is None:
+                child.kill()
+            child.communicate()
+        self.addCleanup(close)
+        return child
+
+    def finish(self, child):
+        stdout, stderr = child.communicate(timeout=20)
+        self.assertEqual(child.returncode, 0, stdout + stderr)
+
+    def test_simultaneous_starts_reverse_completion_and_project_move(self):
+        first = self.launch("A")
+        deadline = time.monotonic() + 10
+        while not (self.out / "ready-A").exists():
+            if first.poll() is not None or time.monotonic() > deadline:
+                self.fail("A never reached the provider: " + str(first.poll()))
+            time.sleep(.02)
+        self.finish(self.launch("B"))
+        (self.out / "release-A").touch()
+        self.finish(first)
+        runs = sorted((self.out / "runs").iterdir())
+        self.assertEqual(len(runs), 2)
+        by_block = {read(run / "meta.json")["blocks"][0]: run for run in runs}
+        a, b = by_block["A"], by_block["B"]
+        for block, run, total in (("A", a, 1), ("B", b, 9)):
+            self.assertEqual(run.name[:15], STAMP)
+            self.assertEqual(read(run / "counts.json"), {block: {"openalex": total}})
+            self.assertEqual(list(read(run / "queries.json")), [block])
+            self.assertIn(run.name, (run / "report.md").read_text(encoding="utf-8"))
+        self.assertEqual(read(a / "records" / "A_openalex.json")[0]["member"], a.name)
+        self.assertEqual(list((b / "records").iterdir()), [])
+        with (self.out / "counts_history.csv").open(encoding="utf-8", newline="") as f:
+            self.assertEqual([row["run_id"] for row in csv.DictReader(f)], [b.name, a.name])
+
+        legacy = self.out / "runs" / "20200101T000000"
+        legacy.mkdir()
+        dump(legacy / "counts.json", {"A": {"openalex": 0}})
+        dump(self.out / "project.json", {"labels": {legacy.name: "Original search"}, "exclude": [b.name]})
+        with tempfile.TemporaryDirectory() as moved:
+            copy = shutil.copytree(self.out, Path(moved) / "relocated")
+            for root in (self.out, copy):
+                data = report.load_project(root)
+                self.assertEqual([m["id"] for m in data["members"]], [legacy.name, a.name])
+                self.assertEqual(data["members"][0]["label"], "Original search")
+                self.assertEqual(data["unique"][0]["found_by"], ["openalex@" + a.name])
+                self.assertEqual(report.load_project(root, latest=True)["members"][0]["id"], a.name)
+
+
 class HistoryPublicationTests(Fixture):
     def archive(self, ident, counts=None):
         run = self.out / "runs" / ident
@@ -205,6 +293,23 @@ class HistoryPublicationTests(Fixture):
         with self.assertRaisesRegex(ValueError, "conflict"):
             lib.publish_run_history(run)
         self.assertEqual(self.hist.read_bytes(), before)
+
+    def test_other_run_conflicts_block_publication(self):
+        first, second = [self.archive(ident) for ident in IDS[:2]]
+        lib.publish_run_history(first)
+        with self.hist.open("a", encoding="utf-8", newline="") as f:
+            csv.writer(f).writerow([STAMP, "A", "x", "99", first.name])
+        before = self.hist.read_bytes()
+        with self.assertRaisesRegex(ValueError, "conflict|duplicate"):
+            lib.publish_run_history(second)
+        self.assertEqual(self.hist.read_bytes(), before)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX file permissions")
+    def test_migration_preserves_existing_history_permissions(self):
+        self.hist.write_bytes(b"timestamp,block,backend,count\n")
+        self.hist.chmod(0o640)
+        lib.publish_run_history(self.archive(IDS[0]))
+        self.assertEqual(self.hist.stat().st_mode & 0o777, 0o640)
 
     def test_concurrent_first_publications_after_writer_termination(self):
         runs = [self.archive(ident) for ident in IDS]

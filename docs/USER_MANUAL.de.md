@@ -3,7 +3,7 @@ title: "scitech-librarian — Benutzerhandbuch"
 subtitle: "Version 3.6.1"
 date: "2026-09-07"
 lang: "de"
-source-digest: "807a8e5918a310c8"
+source-digest: "8832db10f4bf9f1d"
 ---
 
 [English](USER_MANUAL.md) · [Português (Brasil)](USER_MANUAL.pt-BR.md) · [Español](USER_MANUAL.es.md) · **Deutsch** · [Français](USER_MANUAL.fr.md)
@@ -95,7 +95,7 @@ hat einen Namen (`A`, `CD`, `NOV`…), einen Titel und eine Notiz. Blöcke leben
 in `queries.json`.
 
 **Lauf.** Eine Ausführung von `librarian.py`: jeder gewählte Block gegen
-jedes gewählte Backend, archiviert unter `lit/runs/<timestamp>/`.
+jedes gewählte Backend, archiviert unter `lit/runs/<run-id>/`.
 
 **Forschungsverzeichnis.** Ein Ordner (Standard `lit/`, ein anderer mit
 `--outdir`), der alle Läufe eines Projekts enthält, die von außen
@@ -163,30 +163,31 @@ Faustregeln:
 # 5. Eine Suche ausführen
 
 ```
-python librarian.py                        # all blocks, every configured backend
-python librarian.py --counts-only          # hit counts only (seconds)
-python librarian.py --blocks NOV CD        # selected blocks
+python librarian.py
+python librarian.py --counts-only
+python librarian.py --blocks NOV CD
 python librarian.py --backends openalex ads
-python librarian.py --skip arxiv           # drop a misbehaving backend
-python librarian.py --limit 500            # records per block and backend (default 300)
-python librarian.py --pdfs --pdf-blocks NOV  # legal OA-PDF links via Unpaywall
-python librarian.py --keep-junk            # keep non-curated venues (Zenodo, SSRN…)
-python librarian.py --outdir lit_topomat   # another research directory
+python librarian.py --skip arxiv
+python librarian.py --limit 500
+python librarian.py --pdfs --pdf-blocks NOV
+python librarian.py --keep-junk
+python librarian.py --outdir lit_topomat
 python librarian.py --report-level intermediate --report-format md html pdf
-python librarian.py --report-lang pt-BR    # report in Portuguese (en, pt-BR, es, de, fr; §7.9)
+python librarian.py --report-lang pt-BR
 python librarian.py --no-report
-python librarian.py --queries other.json      # another query file (default ./queries.json)
-python librarian.py --backends-file b.json    # another backends config; --init-backends writes the defaults
-python librarian.py --timeout 60              # per-request timeout in seconds (default 45)
-python librarian.py --list                    # blocks and backend readiness, then exit
-python librarian.py --selftest                # ping every backend, then exit
+python librarian.py --queries other.json
+python librarian.py --init-backends
+python librarian.py --backends-file b.json
+python librarian.py --timeout 60
+python librarian.py --list
+python librarian.py --selftest
 ```
 
 Vollständige Parameterliste: `python librarian.py --help`. Jede Option hat
 eine Voreinstellung; `--outdir`, `--verbose`, `--quiet` und `--log-dir` gibt
 es bei jedem Skript.
 
-Was ein Lauf schreibt (`lit/runs/<stamp>/`):
+Was ein Lauf schreibt (`lit/runs/<run-id>/`):
 
 | Datei | Inhalt |
 |---|---|
@@ -203,12 +204,11 @@ Was ein Lauf schreibt (`lit/runs/<stamp>/`):
 | `run.log` | alles, was ausgegeben wurde |
 | `report.*` | der Bericht (siehe §7) |
 
-Plus `lit/counts_history.csv` (eine Zeile pro Block/Backend/Lauf, für die
-Drift) und `lit/logs/librarian_<stamp>_<pid>.log` (Audit-Log: Aufruf,
-Versionen, jede Meldung).
+Das Aufrufprotokoll liegt unter `lit/logs/`.
 
-Trefferzahlen werden nach jedem API-Aufruf per Checkpoint gesichert, und
-Strg-C ist sicher: ein Hänger spät in einem langen Lauf verliert nichts.
+In der Entwicklungsversion ist der vollständige Verzeichnisname die Lauf-ID. Neue IDs bestehen aus der lokalen Startzeit und einer UUIDv4. Ältere Zeitstempel bleiben als IDs gültig. Der Verlauf verwendet `lit/counts_history.csv` (`timestamp,block,backend,count,run_id`). Gruppieren Sie nach `run_id`, um Läufe mit derselben Startsekunde zu unterscheiden. Beim ersten neuen Schreibvorgang erhält jede ältere Zeile ihren bisherigen Zeitstempel als ID.
+
+Falls das Speichern im Verlauf fehlschlägt, beheben Sie den gemeldeten Fehler und führen Sie `python librarian.py --publish-history RUN_DIR` mit dem angezeigten Archivpfad aus. Der Befehl liest die gespeicherten Trefferzahlen offline und kann erneut ausgeführt werden.
 
 # 6. Das Forschungsverzeichnis
 
@@ -570,9 +570,7 @@ Einschränkungen, alle konstruktionsbedingt oder durch die Welt:
 - Scopus-Ergebnisse erfordern institutionelle Berechtigung (Netz/VPN). Die
   API von Web of Science ist selten lizenziert; nutzen Sie den manuellen Weg.
 - arXiv erhält höchstens zwei Gruppen pro Block.
-- `--limit` begrenzt Datensätze pro Block und Backend (meistzitierte zuerst);
-  große Blöcke sind ein Ausschnitt, nicht der vollständige Bestand. Erhöhen
-  Sie es, wenn Sie Vollständigkeit brauchen.
+- Jeder Anbieter liefert Datensätze in seiner eigenen Reihenfolge. `--limit` begrenzt den Abruf pro Block und Anbieter. Vergleichen Sie die Zahl der gespeicherten Datensätze mit der gemeldeten Trefferzahl, bevor Sie von einem vollständigen Abruf sprechen.
 - OpenAlex indexiert nicht kuratierte Repositorien (~15 % seiner
   Datensätze); standardmäßig gefiltert, in `junk.json` aufbewahrt.
 - Kein PDF-Download (nur Unpaywall-Links), keine Schneeballsuche, kein

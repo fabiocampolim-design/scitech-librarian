@@ -80,28 +80,17 @@ absence so the `pdf` option never fails, only degrades.
 
 *Fabio's constraint from day one.*
 
-### 2.4 Documented APIs only; Web of Science by hand
+### 2.4 Documented APIs and manual exports
 
-No scraping of any web interface, no Google Scholar, PDFs only through
-Unpaywall, Scopus entitlement honoured rather than worked around. Web of
-Science, whose usable grammar sits in a rarely licensed API, is a manual
-round-trip made small: `wos_manual.py` prepares the queries in WoS grammar,
-walks the user through pasting them, and ingests the RIS exports into the
-same schema.
-
-- *Gain:* the tool cannot get an institution's access suspended; results
-  carry their licence terms honestly (CC0 samples only in the repository).
-- *Cost:* WoS is slower than the automated backends; Google Scholar's
-  breadth is unavailable.
-- *Rejected:* scraping (paperscraper's approach to Google Scholar), and
-  "just for counts" scraping of the WoS UI, which violates its terms the
-  same way.
-
-*Fabio's decision, non-negotiable; the manual round-trip mechanism by Claude.*
+The automated Web of Science backend uses the Starter API with an entitled key.
+For a manual search, `wos_manual.py` prepares the queries and ingests exported
+references with their provenance. Scopus uses institutional entitlements.
+Unpaywall supplies legal open-access links. The tool uses documented APIs and
+researcher-supplied exports.
 
 ### 2.5 Everything is archived, and counts are checkpointed
 
-Every run writes a timestamped directory: raw records per block and
+Every new automated run reserves a timestamp-plus-UUID directory for its evidence: raw records per block and
 backend, deduplicated combined sets in five formats, the exact query per
 backend, counts as JSON and as a paste-ready table, metadata, a full log.
 Counts append to a history file. Counts are saved after every API call and
@@ -256,15 +245,10 @@ leaves the tree clean.
 
 ### 2.15 The AI-agent skill ships with the tool
 
-`SKILL.md` teaches a coding agent to run the tool from the user's clone —
-which script does what, the key and query workflow, each database's traps —
-without a hard-coded path (the clone is found through an environment
-variable or by searching for the entry script). An installed copy must be
-byte-identical to the shipped file, checked by the suite, because a skill
-kept only in the agent's configuration once lagged a release by a whole
-feature.
+`SKILL.md` gives agents the project workflow. The offline suite executes its
+project initialization, manual import and reporting examples in a temporary
+research directory.
 
-*Pattern by Fabio's portfolio rules; implementation by Claude.*
 
 ## 3. What the tool is not
 

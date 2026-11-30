@@ -2,19 +2,16 @@
 <html xmlns="http://www.w3.org/1999/xhtml" lang="pt-BR" xml:lang="pt-BR">
 <head>
   <meta charset="utf-8" />
-  <meta name="generator" content="pandoc 3.10.2" />
+  <meta name="generator" content="pandoc" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
   <meta name="dcterms.date" content="2026-09-07" />
   <title>scitech-librarian — Manual do Usuário</title>
   <style>
 
+code{white-space: pre-wrap;}
 span.smallcaps{font-variant: small-caps;}
-div.columns{display: flex; gap: 1.5em;}
-div.column{flex: auto;}
-@media screen {
-div.columns{gap: min(4vw, 1.5em);}
-div.column{overflow-x: auto;}
-}
+div.columns{display: flex; gap: min(4vw, 1.5em);}
+div.column{flex: auto; overflow-x: auto;}
 div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
 
 ul.task-list[class]{list-style: none;}
@@ -91,7 +88,13 @@ code span.va { color: #19177c; }
 code span.vs { color: #4070a0; } 
 code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } 
 </style>
-  <style type="text/css">body{font:15px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#1b1b1b;background:#fff}h1{font-size:1.6rem;border-bottom:1px solid #999;padding-bottom:.2rem;margin-top:2rem}h2{font-size:1.25rem;margin-top:1.6rem}table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{border:1px solid #bbb;padding:.3rem .5rem;text-align:left;vertical-align:top}th{background:#f3f3f3}pre,code{font-family:ui-monospace,Consolas,monospace;font-size:.86rem}pre{background:#f6f6f6;padding:.6rem;overflow-x:auto}@media(prefers-color-scheme:dark){body{color:#e6e6e6;background:#151515}th{background:#222}pre{background:#222}}</style>
+  <style type="text/css">body{font:15px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:860px;
+margin:2rem auto;padding:0 1rem;color:#1b1b1b;background:#fff}
+h1{font-size:1.6rem;border-bottom:1px solid #999;padding-bottom:.2rem;margin-top:2rem}
+h2{font-size:1.25rem;margin-top:1.6rem}table{border-collapse:collapse;width:100%;font-size:.9rem}
+th,td{border:1px solid #bbb;padding:.3rem .5rem;text-align:left;vertical-align:top}th{background:#f3f3f3}
+pre,code{font-family:ui-monospace,Consolas,monospace;font-size:.86rem}pre{background:#f6f6f6;padding:.6rem;overflow-x:auto}
+@media(prefers-color-scheme:dark){body{color:#e6e6e6;background:#151515}th{background:#222}pre{background:#222}}</style>
 </head>
 <body>
 <header id="title-block-header">
@@ -305,7 +308,7 @@ combinados com OR. Um bloco tem um nome (<code>A</code>,
 vivem em <code>queries.json</code>.</p>
 <p><strong>Rodada.</strong> Uma execução de <code>librarian.py</code>:
 cada bloco selecionado contra cada backend selecionado, arquivada em
-<code>lit/runs/&lt;timestamp&gt;/</code>.</p>
+<code>lit/runs/&lt;run-id&gt;/</code>.</p>
 <p><strong>Diretório de pesquisa.</strong> Uma pasta (padrão
 <code>lit/</code>, escolha outra com <code>--outdir</code>) que contém
 todas as rodadas de um projeto, os registros ingeridos de fora, o índice
@@ -364,28 +367,29 @@ não são expressáveis; se o seu artigo precisa deles, mantenha ao lado
 strings escritas à mão para a Web of Science / Scopus e cite essas.</li>
 </ul>
 <h1 id="executando-uma-busca">5. Executando uma busca</h1>
-<pre><code>python librarian.py                        # all blocks, every configured backend
-python librarian.py --counts-only          # hit counts only (seconds)
-python librarian.py --blocks NOV CD        # selected blocks
+<pre><code>python librarian.py
+python librarian.py --counts-only
+python librarian.py --blocks NOV CD
 python librarian.py --backends openalex ads
-python librarian.py --skip arxiv           # drop a misbehaving backend
-python librarian.py --limit 500            # records per block and backend (default 300)
-python librarian.py --pdfs --pdf-blocks NOV  # legal OA-PDF links via Unpaywall
-python librarian.py --keep-junk            # keep non-curated venues (Zenodo, SSRN…)
-python librarian.py --outdir lit_topomat   # another research directory
+python librarian.py --skip arxiv
+python librarian.py --limit 500
+python librarian.py --pdfs --pdf-blocks NOV
+python librarian.py --keep-junk
+python librarian.py --outdir lit_topomat
 python librarian.py --report-level intermediate --report-format md html pdf
-python librarian.py --report-lang pt-BR    # report in Portuguese (en, pt-BR, es, de, fr; §7.9)
+python librarian.py --report-lang pt-BR
 python librarian.py --no-report
-python librarian.py --queries other.json      # another query file (default ./queries.json)
-python librarian.py --backends-file b.json    # another backends config; --init-backends writes the defaults
-python librarian.py --timeout 60              # per-request timeout in seconds (default 45)
-python librarian.py --list                    # blocks and backend readiness, then exit
-python librarian.py --selftest                # ping every backend, then exit</code></pre>
+python librarian.py --queries other.json
+python librarian.py --init-backends
+python librarian.py --backends-file b.json
+python librarian.py --timeout 60
+python librarian.py --list
+python librarian.py --selftest</code></pre>
 <p>Lista completa de parâmetros:
 <code>python librarian.py --help</code>. Toda opção tem um padrão;
 <code>--outdir</code>, <code>--verbose</code>, <code>--quiet</code> e
 <code>--log-dir</code> existem em todos os scripts.</p>
-<p>O que uma rodada grava (<code>lit/runs/&lt;stamp&gt;/</code>):</p>
+<p>O que uma rodada grava (<code>lit/runs/&lt;run-id&gt;/</code>):</p>
 <table>
 <colgroup>
 <col style="width: 50%" />
@@ -449,13 +453,19 @@ colar</td>
 </tr>
 </tbody>
 </table>
-<p>Mais <code>lit/counts_history.csv</code> (uma linha por
-bloco/backend/rodada, para a deriva) e
-<code>lit/logs/librarian_&lt;stamp&gt;_&lt;pid&gt;.log</code> (log de
-auditoria: invocação, versões, cada mensagem).</p>
-<p>As contagens são salvas em checkpoint após cada chamada de API e
-Ctrl-C é seguro: um travamento no fim de uma rodada longa não perde
-nada.</p>
+<p>O log da chamada fica em <code>lit/logs/</code>.</p>
+<p>Na versão em desenvolvimento, o nome completo do diretório identifica
+a rodada. Os novos IDs combinam a hora local de início e um UUIDv4. IDs
+antigos compostos apenas pela data e hora continuam válidos. O histórico
+usa <code>lit/counts_history.csv</code>
+(<code>timestamp,block,backend,count,run_id</code>). Agrupe por
+<code>run_id</code> para distinguir buscas iniciadas no mesmo segundo.
+Na primeira nova gravação, cada linha antiga mantém a data e hora como
+ID.</p>
+<p>Se a publicação falhar, corrija o erro indicado no histórico e
+execute <code>python librarian.py --publish-history RUN_DIR</code> com o
+caminho do arquivo da rodada. O comando lê as contagens salvas sem
+acessar a rede e pode ser repetido.</p>
 <h1 id="o-diretório-de-pesquisa">6. O diretório de pesquisa</h1>
 <h2 id="índice">6.1 Índice</h2>
 <pre><code>python project.py init --name &quot;Topological materials review&quot; --description &quot;…&quot;
@@ -939,9 +949,10 @@ artigo.</li>
 <li>Os resultados da Scopus exigem direito institucional (rede/VPN). A
 API da Web of Science raramente é licenciada; use o caminho manual.</li>
 <li>O arXiv recebe no máximo dois grupos por bloco.</li>
-<li><code>--limit</code> limita os registros por bloco e backend (mais
-citados primeiro); blocos grandes são uma fatia, não o conjunto
-completo. Aumente-o quando precisar de completude.</li>
+<li>Cada provedor retorna registros em sua própria ordem.
+<code>--limit</code> limita a recuperação por bloco e provedor. Compare
+a quantidade salva com o total informado antes de declarar a recuperação
+completa.</li>
 <li>O OpenAlex indexa repositórios não curados (~15 % dos seus
 registros); filtrados por padrão, mantidos em
 <code>junk.json</code>.</li>

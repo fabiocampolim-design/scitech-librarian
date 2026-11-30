@@ -2,19 +2,16 @@
 <html xmlns="http://www.w3.org/1999/xhtml" lang="de" xml:lang="de">
 <head>
   <meta charset="utf-8" />
-  <meta name="generator" content="pandoc 3.10.2" />
+  <meta name="generator" content="pandoc" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
   <meta name="dcterms.date" content="2026-09-07" />
   <title>scitech-librarian — Benutzerhandbuch</title>
   <style>
 
+code{white-space: pre-wrap;}
 span.smallcaps{font-variant: small-caps;}
-div.columns{display: flex; gap: 1.5em;}
-div.column{flex: auto;}
-@media screen {
-div.columns{gap: min(4vw, 1.5em);}
-div.column{overflow-x: auto;}
-}
+div.columns{display: flex; gap: min(4vw, 1.5em);}
+div.column{flex: auto; overflow-x: auto;}
 div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
 
 ul.task-list[class]{list-style: none;}
@@ -91,7 +88,13 @@ code span.va { color: #19177c; }
 code span.vs { color: #4070a0; } 
 code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } 
 </style>
-  <style type="text/css">body{font:15px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#1b1b1b;background:#fff}h1{font-size:1.6rem;border-bottom:1px solid #999;padding-bottom:.2rem;margin-top:2rem}h2{font-size:1.25rem;margin-top:1.6rem}table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{border:1px solid #bbb;padding:.3rem .5rem;text-align:left;vertical-align:top}th{background:#f3f3f3}pre,code{font-family:ui-monospace,Consolas,monospace;font-size:.86rem}pre{background:#f6f6f6;padding:.6rem;overflow-x:auto}@media(prefers-color-scheme:dark){body{color:#e6e6e6;background:#151515}th{background:#222}pre{background:#222}}</style>
+  <style type="text/css">body{font:15px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:860px;
+margin:2rem auto;padding:0 1rem;color:#1b1b1b;background:#fff}
+h1{font-size:1.6rem;border-bottom:1px solid #999;padding-bottom:.2rem;margin-top:2rem}
+h2{font-size:1.25rem;margin-top:1.6rem}table{border-collapse:collapse;width:100%;font-size:.9rem}
+th,td{border:1px solid #bbb;padding:.3rem .5rem;text-align:left;vertical-align:top}th{background:#f3f3f3}
+pre,code{font-family:ui-monospace,Consolas,monospace;font-size:.86rem}pre{background:#f6f6f6;padding:.6rem;overflow-x:auto}
+@media(prefers-color-scheme:dark){body{color:#e6e6e6;background:#151515}th{background:#222}pre{background:#222}}</style>
 </head>
 <body>
 <header id="title-block-header">
@@ -308,7 +311,7 @@ mit OR verknüpft. Ein Block hat einen Namen (<code>A</code>,
 leben in <code>queries.json</code>.</p>
 <p><strong>Lauf.</strong> Eine Ausführung von <code>librarian.py</code>:
 jeder gewählte Block gegen jedes gewählte Backend, archiviert unter
-<code>lit/runs/&lt;timestamp&gt;/</code>.</p>
+<code>lit/runs/&lt;run-id&gt;/</code>.</p>
 <p><strong>Forschungsverzeichnis.</strong> Ein Ordner (Standard
 <code>lit/</code>, ein anderer mit <code>--outdir</code>), der alle
 Läufe eines Projekts enthält, die von außen importierten Datensätze, den
@@ -370,28 +373,29 @@ handgeschriebene Web-of-Science- / Scopus-Strings daneben und zitieren
 diese.</li>
 </ul>
 <h1 id="eine-suche-ausführen">5. Eine Suche ausführen</h1>
-<pre><code>python librarian.py                        # all blocks, every configured backend
-python librarian.py --counts-only          # hit counts only (seconds)
-python librarian.py --blocks NOV CD        # selected blocks
+<pre><code>python librarian.py
+python librarian.py --counts-only
+python librarian.py --blocks NOV CD
 python librarian.py --backends openalex ads
-python librarian.py --skip arxiv           # drop a misbehaving backend
-python librarian.py --limit 500            # records per block and backend (default 300)
-python librarian.py --pdfs --pdf-blocks NOV  # legal OA-PDF links via Unpaywall
-python librarian.py --keep-junk            # keep non-curated venues (Zenodo, SSRN…)
-python librarian.py --outdir lit_topomat   # another research directory
+python librarian.py --skip arxiv
+python librarian.py --limit 500
+python librarian.py --pdfs --pdf-blocks NOV
+python librarian.py --keep-junk
+python librarian.py --outdir lit_topomat
 python librarian.py --report-level intermediate --report-format md html pdf
-python librarian.py --report-lang pt-BR    # report in Portuguese (en, pt-BR, es, de, fr; §7.9)
+python librarian.py --report-lang pt-BR
 python librarian.py --no-report
-python librarian.py --queries other.json      # another query file (default ./queries.json)
-python librarian.py --backends-file b.json    # another backends config; --init-backends writes the defaults
-python librarian.py --timeout 60              # per-request timeout in seconds (default 45)
-python librarian.py --list                    # blocks and backend readiness, then exit
-python librarian.py --selftest                # ping every backend, then exit</code></pre>
+python librarian.py --queries other.json
+python librarian.py --init-backends
+python librarian.py --backends-file b.json
+python librarian.py --timeout 60
+python librarian.py --list
+python librarian.py --selftest</code></pre>
 <p>Vollständige Parameterliste: <code>python librarian.py --help</code>.
 Jede Option hat eine Voreinstellung; <code>--outdir</code>,
 <code>--verbose</code>, <code>--quiet</code> und <code>--log-dir</code>
 gibt es bei jedem Skript.</p>
-<p>Was ein Lauf schreibt (<code>lit/runs/&lt;stamp&gt;/</code>):</p>
+<p>Was ein Lauf schreibt (<code>lit/runs/&lt;run-id&gt;/</code>):</p>
 <table>
 <colgroup>
 <col style="width: 50%" />
@@ -455,13 +459,20 @@ Zeitschriften</td>
 </tr>
 </tbody>
 </table>
-<p>Plus <code>lit/counts_history.csv</code> (eine Zeile pro
-Block/Backend/Lauf, für die Drift) und
-<code>lit/logs/librarian_&lt;stamp&gt;_&lt;pid&gt;.log</code>
-(Audit-Log: Aufruf, Versionen, jede Meldung).</p>
-<p>Trefferzahlen werden nach jedem API-Aufruf per Checkpoint gesichert,
-und Strg-C ist sicher: ein Hänger spät in einem langen Lauf verliert
-nichts.</p>
+<p>Das Aufrufprotokoll liegt unter <code>lit/logs/</code>.</p>
+<p>In der Entwicklungsversion ist der vollständige Verzeichnisname die
+Lauf-ID. Neue IDs bestehen aus der lokalen Startzeit und einer UUIDv4.
+Ältere Zeitstempel bleiben als IDs gültig. Der Verlauf verwendet
+<code>lit/counts_history.csv</code>
+(<code>timestamp,block,backend,count,run_id</code>). Gruppieren Sie nach
+<code>run_id</code>, um Läufe mit derselben Startsekunde zu
+unterscheiden. Beim ersten neuen Schreibvorgang erhält jede ältere Zeile
+ihren bisherigen Zeitstempel als ID.</p>
+<p>Falls das Speichern im Verlauf fehlschlägt, beheben Sie den
+gemeldeten Fehler und führen Sie
+<code>python librarian.py --publish-history RUN_DIR</code> mit dem
+angezeigten Archivpfad aus. Der Befehl liest die gespeicherten
+Trefferzahlen offline und kann erneut ausgeführt werden.</p>
 <h1 id="das-forschungsverzeichnis">6. Das Forschungsverzeichnis</h1>
 <h2 id="index">6.1 Index</h2>
 <pre><code>python project.py init --name &quot;Topological materials review&quot; --description &quot;…&quot;
@@ -961,10 +972,10 @@ Datenbank im Aufsatz zitieren.</li>
 Die API von Web of Science ist selten lizenziert; nutzen Sie den
 manuellen Weg.</li>
 <li>arXiv erhält höchstens zwei Gruppen pro Block.</li>
-<li><code>--limit</code> begrenzt Datensätze pro Block und Backend
-(meistzitierte zuerst); große Blöcke sind ein Ausschnitt, nicht der
-vollständige Bestand. Erhöhen Sie es, wenn Sie Vollständigkeit
-brauchen.</li>
+<li>Jeder Anbieter liefert Datensätze in seiner eigenen Reihenfolge.
+<code>--limit</code> begrenzt den Abruf pro Block und Anbieter.
+Vergleichen Sie die Zahl der gespeicherten Datensätze mit der gemeldeten
+Trefferzahl, bevor Sie von einem vollständigen Abruf sprechen.</li>
 <li>OpenAlex indexiert nicht kuratierte Repositorien (~15 % seiner
 Datensätze); standardmäßig gefiltert, in <code>junk.json</code>
 aufbewahrt.</li>

@@ -7,7 +7,7 @@
 queries*.json
 !queries.example.json
 
-# All run output -- every research directory, whatever it is called
+# Default research directories and manual WoS output
 lit/
 lit*/
 manual_wos/

@@ -15,6 +15,7 @@ import json
 import os
 import sys
 import tempfile
+from unittest.mock import patch
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -938,9 +939,11 @@ with tempfile.TemporaryDirectory() as td:
     check("fetch: Scopus history parsed (CiteScore, SJR, SNIP by year)",
           jp["metrics"].get("scopus_citescore") == {"2023": 6.0} and jp["metrics"].get("sjr") == {"2023": 1.5})
     d = report.load_project(od)
-    report.apply_filters(d, metric="openalex_2yr", min_metric=4.0)
-    check("--min-metric keeps only records in journals above the threshold",
-          {r["journal"] for r in d["unique"]} == {"J. Phys."})
+    with patch.object(journals, "alias_index", wraps=journals.alias_index) as builds:
+        report.apply_filters(d, metric="openalex_2yr", min_metric=4.0)
+    check("--min-metric filters the records using one venue index per report",
+          {r["journal"] for r in d["unique"]} == {"J. Phys."} and builds.call_count == 1,
+          f"built the venue index {builds.call_count} times")
     title, nodes = report.build(d, "intermediate")
     md = report.render_md(title, nodes)
     check("report: metric column and journal-metrics section present",
@@ -1288,18 +1291,21 @@ check("vendored checker files are pinned to LF in this checkout (git check-attr 
 
 # ---------------------------------------------------------------------------
 print("\n3.3.3: shipped Claude Code skill, reproducible manual PDF")
-# The literature-search skill ships in the repo (SKILL.md, portable: no machine
-# paths) and the copy a user installs under ~/.claude/skills must not drift
-# from it -- judged only where a copy is installed; CI has none.
 _skill = HERE.parent / "SKILL.md"
 _skill_txt = _skill.read_text(encoding="utf-8") if _skill.exists() else ""
 check("repo ships SKILL.md with the literature-search front matter",
       _skill_txt.startswith("---\nname: literature-search\n"))
-_inst = Path.home() / ".claude" / "skills" / "literature-search" / "SKILL.md"
-check("installed ~/.claude/skills/literature-search/SKILL.md is byte-identical to the repo's"
-      " (skipped when none is installed)",
-      not _inst.exists() or (_skill.exists() and _inst.read_bytes() == _skill.read_bytes()),
-      f"installed copy at {_inst} differs -- copy the repo SKILL.md over it")
+# Run the offline project examples exactly as written in the shipped instructions.
+with tempfile.TemporaryDirectory() as _td:
+    (Path(_td) / "references.ris").write_text(RIS, encoding="utf-8")
+    _examples = [ln.split() for ln in _skill_txt.splitlines()
+                 if ln.startswith(("python project.py ", "python report.py "))]
+    _results = [_sp.run([sys.executable, str(HERE.parent / script), *argv], cwd=_td,
+                        capture_output=True, text=True) for _, script, *argv in _examples]
+    check("shipped agent examples initialize, ingest and generate a project report",
+          len(_results) >= 3 and all(r.returncode == 0 for r in _results)
+          and any((Path(_td) / "study/lit/reports").glob("*/report.md")),
+          str([r.stderr for r in _results if r.returncode]))
 # The manual PDF must be reproducible: pandoc + xelatex stamp CreationDate,
 # ModDate and the trailer /ID from SOURCE_DATE_EPOCH when it is set, so
 # build_manual.py derives it from the manual's own front-matter date and an
