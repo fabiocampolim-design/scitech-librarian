@@ -2,6 +2,7 @@
 import csv
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -90,6 +91,101 @@ class RunIdentityTests(Fixture):
             self.assertEqual(saved["member_date"], meta["started"])
         self.assertEqual(saved["found_by"], ["openalex@" + run.name])
         self.assertEqual(saved["first_seen"], meta["started"])
+
+
+class HistoryPublicationTests(Fixture):
+    def archive(self, ident, counts=None):
+        run = self.out / "runs" / ident
+        run.mkdir(parents=True)
+        dump(run / "meta.json", {"run_id": ident, "stamp": ident[:15],
+                                 "blocks": ["A", "B"], "backends": ["x", "y"]})
+        dump(run / "counts.json", {"A": {"x": 42}} if counts is None else counts)
+        return run
+
+    @property
+    def hist(self):
+        return self.out / "counts_history.csv"
+
+    def rows(self):
+        with self.hist.open(encoding="utf-8", newline="") as f:
+            return list(csv.reader(f))
+
+    def test_migrate_losslessly_and_recover_twice_offline(self):
+        old = [["20250101T100000", "B", "x", val] for val in ("ERR", "", "42")]
+        with self.hist.open("w", encoding="utf-8", newline="") as f:
+            csv.writer(f).writerows([["timestamp", "block", "backend", "count"]] + old)
+        run = self.archive(IDS[1])
+        files = {p.name: p.read_bytes() for p in run.iterdir()}
+        for _ in range(2):
+            cli = subprocess.run([sys.executable, str(ROOT / "librarian.py"), "--publish-history",
+                                  str(run), "--queries", "missing-file"], capture_output=True, text=True)
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertEqual(self.rows(), [["timestamp", "block", "backend", "count", "run_id"]] +
+                         [r + [r[0]] for r in old] +
+                         [[STAMP, "A", "x", "42", IDS[1]], [STAMP, "A", "y", "", IDS[1]]])
+        self.assertEqual({p.name: p.read_bytes() for p in run.iterdir()}, files)
+        self.assertEqual(list(run.parent.iterdir()), [run])
+
+    def test_failed_replace_malformed_history_and_conflicts_preserve_evidence(self):
+        run = self.archive(IDS[1])
+        for data in (b"", b"unrelated,header\n", b"timestamp,block,backend,count\nx,A\n",
+                     b'timestamp,block,backend,count\n"unfinished\n'):
+            self.hist.write_bytes(data)
+            with self.assertRaises(ValueError):
+                lib.publish_run_history(run)
+            self.assertEqual(self.hist.read_bytes(), data)
+        self.hist.unlink()
+        lib.publish_run_history(run)
+        before = self.hist.read_bytes()
+        second = self.archive(IDS[2])
+        with patch.object(lib.os, "replace", side_effect=OSError("injected")):
+            with self.assertRaises(OSError):
+                lib.publish_run_history(second)
+        self.assertEqual(self.hist.read_bytes(), before)
+        lib.publish_run_history(second)
+        self.assertEqual(len(self.rows()), 5)
+        before = self.hist.read_bytes()
+        dump(run / "counts.json", {"A": {"x": 43}})
+        with self.assertRaisesRegex(ValueError, "conflict"):
+            lib.publish_run_history(run)
+        self.assertEqual(self.hist.read_bytes(), before)
+
+    def test_concurrent_first_publications_after_writer_termination(self):
+        runs = [self.archive(ident) for ident in IDS]
+        lock_code = ("import librarian, sys; from pathlib import Path; "
+                     "with_lock = librarian._history_lock(Path(sys.argv[1])); "
+                     "with_lock.__enter__(); print('locked', flush=True); input()")
+        with subprocess.Popen([sys.executable, "-c", lock_code, str(self.hist)], cwd=ROOT,
+                              stdout=subprocess.PIPE, stdin=subprocess.PIPE, text=True) as holder:
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), "locked")
+            finally:
+                holder.kill()
+        writers = [subprocess.Popen([sys.executable, str(ROOT / "librarian.py"), "--publish-history",
+                                     str(run)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                   for run in runs]
+        try:
+            for writer in writers:
+                _, err = writer.communicate(timeout=20)
+                self.assertEqual(writer.returncode, 0, err)
+        finally:
+            for writer in writers:
+                if writer.poll() is None:
+                    writer.kill()
+                writer.communicate()
+        rows = self.rows()
+        self.assertEqual(len(rows), 7)
+        self.assertEqual(sorted(r[-1] for r in rows[1:]), sorted(IDS * 2))
+
+    def test_search_finalized_when_publication_fails(self):
+        self.hist.write_bytes(b"malformed\n")
+        code, err = self.search(lambda q, n: (1, [record("retrieved")]))
+        self.assertNotEqual(code, 0)
+        self.assertIn("--publish-history", err)
+        run, = (self.out / "runs").iterdir()
+        for file in ("run.log", "meta.json", "queries.json", "counts.json", "all_records.json"):
+            self.assertTrue((run / file).is_file(), file)
+        self.assertEqual(self.hist.read_bytes(), b"malformed\n")
 
 
 if __name__ == "__main__":

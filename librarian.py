@@ -52,11 +52,13 @@ import os
 import re
 import sys
 import time
+import tempfile
 import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from pathlib import Path
 
 VERSION = "3.6.1"
@@ -805,7 +807,9 @@ def compile_backends(cfg: dict[str, dict]) -> dict:
     return out
 
 
-BACKENDS_CFG = load_backends()
+# Library callers can use their local overlay directly. The CLI loads it after
+# parsing, so offline history recovery also works with a broken overlay.
+BACKENDS_CFG = DEFAULT_BACKENDS if __name__ == "__main__" else load_backends()
 BACKENDS = compile_backends(BACKENDS_CFG)
 NOKEY = [b for b, (_, _, k) in BACKENDS.items() if k is None]
 DEFAULT_EXCLUDE = {b for b, e in BACKENDS_CFG.items() if e.get("default_exclude")}
@@ -939,6 +943,117 @@ def write_csv(recs, path: Path):
         for r in recs:
             w.writerow([r.get("block", ""), r.get("backend", ""), r["year"], r["cited_by"],
                         r["title"], r["journal"], r["doi"], r["url"]])
+
+
+HISTORY_FIELDS = ["timestamp", "block", "backend", "count", "run_id"]
+RUN_ID = re.compile(r"(\d{8}T\d{6})-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
+def read_history(path: Path) -> list:
+    try:
+        f = path.open(encoding="utf-8", newline="")
+    except FileNotFoundError:
+        return []
+    with f:
+        reader = csv.reader(f, strict=True)
+        try:
+            header = next(reader, None)
+            if header not in (HISTORY_FIELDS[:4], HISTORY_FIELDS):
+                raise ValueError(f"{path}: unrecognized history header")
+            rows = []
+            for values in reader:
+                if len(values) != len(header):
+                    raise ValueError(f"{path}:{reader.line_num}: wrong number of fields")
+                row = dict(zip(header, values))
+                stamp = row["timestamp"]
+                ident = row.setdefault("run_id", stamp)
+                if (not re.fullmatch(r"\d{8}T\d{6}", stamp)
+                        or not row["block"] or not row["backend"]
+                        or not re.fullmatch(r"(?:[0-9]+|ERR)?", row["count"])
+                        or ident != stamp and not (RUN_ID.fullmatch(ident) and ident[:15] == stamp)):
+                    raise ValueError(f"{path}:{reader.line_num}: invalid history row")
+                rows.append(row)
+        except (csv.Error, UnicodeError) as e:
+            raise ValueError(f"{path}:{reader.line_num}: {e}") from e
+    return rows
+
+
+@contextmanager
+def _history_lock(path: Path):
+    # A permanent sibling keeps all writers on the same inode across replacements.
+    # Closing the handle releases the OS lock, including when a writer exits.
+    with path.with_suffix(".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def publish_run_history(run: Path) -> None:
+    """Publish the final archive's counts without modifying or rerunning the search."""
+    match = RUN_ID.fullmatch(run.name)
+    if run.parent.name != "runs" or not match:
+        raise ValueError(f"{run}: expected a timestamp-plus-UUID archive under runs/")
+    stamp = match[1]
+    meta = json.loads((run / "meta.json").read_text(encoding="utf-8"))
+    counts = json.loads((run / "counts.json").read_text(encoding="utf-8"))
+    if (not isinstance(meta, dict) or meta.get("run_id") != run.name or meta.get("stamp") != stamp
+            or not isinstance(counts, dict)):
+        raise ValueError(f"{run}: archive identity or counts do not match")
+    for field in ("blocks", "backends"):
+        if not isinstance(meta.get(field), list) or not all(isinstance(n, str) and n for n in meta[field]):
+            raise ValueError(f"{run}: invalid metadata field {field}")
+    pending = {}
+    for block, backend_counts in counts.items():
+        if (block not in meta["blocks"] or not isinstance(backend_counts, dict)
+                or backend_counts.keys() - set(meta["backends"])):
+            raise ValueError(f"{run}: unexpected counts for {block}")
+        for backend in meta["backends"]:
+            value = backend_counts.get(backend, "")
+            if value not in ("", "ERR") and not (type(value) is int and value >= 0):
+                raise ValueError(f"{run}: invalid count for {block}/{backend}")
+            pending[block, backend] = str(value)
+
+    path = run.parent.parent / "counts_history.csv"
+    with _history_lock(path):
+        rows = read_history(path)
+        for row in rows:
+            if row["run_id"] == run.name:
+                key = row["block"], row["backend"]
+                if pending.pop(key, None) != row["count"]:
+                    raise ValueError(f"{path}: conflicting count for {run.name}/{key[0]}/{key[1]}")
+        if not pending and any(row["run_id"] == run.name for row in rows):
+            return
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".counts_history-",
+                                             newline="", encoding="utf-8", delete=False) as f:
+                tmp = Path(f.name)
+                writer = csv.DictWriter(f, fieldnames=HISTORY_FIELDS)
+                writer.writeheader()
+                writer.writerows(rows)
+                for (block, backend), count in pending.items():
+                    writer.writerow(dict(timestamp=stamp, block=block, backend=backend,
+                                         count=count, run_id=run.name))
+            os.replace(tmp, path)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+
+
+def _publish_or_report(run: Path) -> int:
+    try:
+        publish_run_history(run)
+    except (OSError, ValueError) as e:
+        print(f"Could not publish {run.parent.parent / 'counts_history.csv'} from {run}: {e}\n"
+              f'Retry with: python librarian.py --publish-history "{run}"', file=sys.stderr)
+        return 1
+    print(f"Counts history saved to: {run.parent.parent / 'counts_history.csv'}")
+    return 0
 
 
 def reserve_run(outdir: Path, stamp: str) -> Path:
@@ -1153,6 +1268,8 @@ def main() -> int:
     global TIMEOUT, BLOCKS, BACKENDS_CFG, BACKENDS, NOKEY, DEFAULT_EXCLUDE, OUTDIR
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--publish-history", type=Path, metavar="RUN_DIR",
+                    help="publish saved counts from a completed run to its project's history and exit")
     ap.add_argument("--queries", default=None,
                     help="path to the query JSON (default: ./queries.json)")
     ap.add_argument("--backends-file", default=None,
@@ -1163,7 +1280,7 @@ def main() -> int:
                          "(next to .env / queries.json) for editing, then exit")
     ap.add_argument("--blocks", nargs="+", default=None)
     ap.add_argument("--backends", nargs="+", default=None,
-                    help=f"default: every configured backend. choices: {list(BACKENDS)}")
+                    help="backends to search (default: all eligible configured backends; see --list)")
     ap.add_argument("--skip", nargs="+", default=[],
                     help="backends to exclude (e.g. --skip arxiv when it is misbehaving)")
     ap.add_argument("--counts-only", action="store_true", help="skip record fetch")
@@ -1201,6 +1318,9 @@ def main() -> int:
         ap.add_argument("--outdir", default=None, help="research directory (default ./lit)")
     args = ap.parse_args()
 
+    if args.publish_history is not None:
+        return _publish_or_report(args.publish_history.resolve())
+
     TIMEOUT = args.timeout
     if args.outdir:
         OUTDIR = Path(args.outdir).resolve()
@@ -1218,7 +1338,7 @@ def main() -> int:
               f"overlaid on the embedded defaults at startup.")
         return 0
 
-    if args.backends_file:
+    if args.backends_file or __name__ == "__main__":
         BACKENDS_CFG = load_backends(args.backends_file)
         BACKENDS = compile_backends(BACKENDS_CFG)
         NOKEY = [b for b, (_, _, k) in BACKENDS.items() if k is None]
@@ -1438,13 +1558,11 @@ def main() -> int:
     log("\n\n" + table)
 
     # ---- diagnosis: say what went wrong while the numbers are on screen ----
-    # counts_history.csv still holds only EARLIER runs here (this run is
-    # appended below), which is what the regression check needs.
-    hist_rows = []
-    hfile = OUTDIR / "counts_history.csv"
-    if hfile.exists():
-        with hfile.open(encoding="utf-8", newline="") as f:
-            hist_rows = list(csv.DictReader(f))
+    try:
+        hist_rows = read_history(OUTDIR / "counts_history.csv")
+    except (OSError, ValueError) as e:
+        log(f"Historical comparisons unavailable: {e}")
+        hist_rows = []
     findings = diagnose(counts, errors, backends, args.blocks, BACKENDS_CFG, hist_rows, stamp)
     if findings:
         log("\nDIAGNOSIS -- read this before the counts")
@@ -1472,19 +1590,10 @@ def main() -> int:
             json.dumps(uniq, indent=1, ensure_ascii=False), encoding="utf-8")
         log(f"\n{len(everything)} records fetched, {len(uniq)} unique after DOI/title dedup")
 
-    hist = OUTDIR / "counts_history.csv"
-    new = not hist.exists()
-    with hist.open("a", encoding="utf-8", newline="") as f:
-        w = csv.writer(f)
-        if new:
-            w.writerow(["timestamp", "block", "backend", "count"])
-        for n in done:
-            for b in backends:
-                w.writerow([stamp, n, b, counts[n].get(b, "")])
-
     (run / "run.log").write_text("\n".join(log_lines), encoding="utf-8")
     (run / "meta.json").write_text(json.dumps(run_meta(
         stamp, args, backends, t_start, interrupted, run.name), indent=2), encoding="utf-8")
+    status = _publish_or_report(run)
     if interrupted:
         print(f"\nPARTIAL RUN: {len(done)}/{len(args.blocks)} blocks completed.")
     if not args.no_report:
@@ -1497,12 +1606,11 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             print(f"report generation failed: {e}")
     print(f"\nAll output saved to: {run}")
-    print(f"Counts history appended to: {hist}")
     print("\nNOTE: proximity operators are dropped in the generated queries, so counts")
     print("are NOT comparable across backends. Discovery here; WoS/Scopus in the paper.")
     if _project:
         _project.close_logging(logging.getLogger("librarian"))
-    return 0
+    return status
 
 
 if __name__ == "__main__":
