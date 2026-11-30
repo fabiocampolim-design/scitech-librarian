@@ -25,6 +25,8 @@ jobs:
           python -m pyflakes .
       - name: Run offline test suite (stdlib only, no network, no keys)
         run: python tests/test_librarian.py
+      - name: Check archive identity and concurrent history publication
+        run: python tests/test_run_archives.py -v
       # the vendored-checker wiring test: its byte-identity half skips without
       # the private rules file, but the half that runs the checker works
       # anywhere -- and was never run in CI until 3.6.0

@@ -52,6 +52,7 @@ import os
 import re
 import sys
 import time
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -940,7 +941,20 @@ def write_csv(recs, path: Path):
                         r["title"], r["journal"], r["doi"], r["url"]])
 
 
-def run_meta(stamp: str, args, backends: list, t_start: float, interrupted: bool) -> dict:
+def reserve_run(outdir: Path, stamp: str) -> Path:
+    parent = outdir / "runs"
+    parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        run = parent / f"{stamp}-{uuid.uuid4()}"
+        try:
+            run.mkdir()
+        except FileExistsError:
+            continue
+        return run
+
+
+def run_meta(stamp: str, args, backends: list, t_start: float, interrupted: bool,
+             run_id: str = "") -> dict:
     """Everything report.py needs to describe the run that is not in the
     counts/records themselves."""
     cfg = {}
@@ -950,7 +964,7 @@ def run_meta(stamp: str, args, backends: list, t_start: float, interrupted: bool
         cfg[b] = {"url": e.get("request", {}).get("url", "(driver: %s)" % e.get("driver", "?")),
                   "auth": auth.get("env", "none"),
                   "paging": e.get("request", {}).get("paging", {}).get("style", "-")}
-    return {"version": VERSION, "stamp": stamp,
+    return {"version": VERSION, "stamp": stamp, "run_id": run_id or stamp,
             "started": time.strftime("%Y-%m-%d %H:%M:%S", time.strptime(stamp, "%Y%m%dT%H%M%S")),
             "duration_s": round(time.time() - t_start, 1),
             "query_file": query_file_label(),
@@ -1293,13 +1307,21 @@ def main() -> int:
         return 2
 
     want = 0 if args.counts_only else args.limit
-    stamp = time.strftime("%Y%m%dT%H%M%S")
-    run = OUTDIR / "runs" / stamp
-    (run / "records").mkdir(parents=True, exist_ok=True)
-    (run / "ris").mkdir(exist_ok=True)
+    t_start = time.time()
+    start = time.localtime(t_start)
+    stamp = time.strftime("%Y%m%dT%H%M%S", start)
+    started = time.strftime("%Y-%m-%d %H:%M:%S", start)
+    try:
+        run = reserve_run(OUTDIR, stamp)
+        (run / "records").mkdir()
+        (run / "ris").mkdir()
+    except OSError as e:
+        print(f"Cannot create run under {OUTDIR / 'runs'}: {e}", file=sys.stderr)
+        if _project:
+            _project.close_logging(logging.getLogger("librarian"))
+        return 1
     log_lines, counts, queries, everything, junk_all = [], {}, {}, [], []
     errors: dict = {}                 # block -> backend -> {kind, code, message}
-    t_start = time.time()
 
     _audit = logging.getLogger("librarian")
 
@@ -1310,7 +1332,7 @@ def main() -> int:
             if isinstance(h, logging.FileHandler):
                 h.emit(logging.LogRecord("librarian", logging.INFO, "", 0, s, None, None))
 
-    log(f"scitech-librarian run {stamp}")
+    log(f"scitech-librarian run {run.name}")
     log(f"blocks:   {' '.join(args.blocks)}")
     log(f"backends: {' '.join(backends)}")
     log(f"mode:     {'counts only' if args.counts_only else f'full fetch (limit {args.limit})'}")
@@ -1347,6 +1369,7 @@ def main() -> int:
                     if recs:
                         for r in recs:
                             r["block"], r["backend"] = name, bk
+                            r["member"], r["member_date"] = run.name, started
                         (run / "records" / f"{name}_{bk}.json").write_text(
                             json.dumps(recs, indent=1, ensure_ascii=False), encoding="utf-8")
                         write_ris(recs, run / "ris" / f"{name}_{bk}.ris")
@@ -1433,10 +1456,6 @@ def main() -> int:
     uniq = []
     if everything:
         if _project:                                  # one dedup rule for runs and projects
-            started = time.strftime("%Y-%m-%d %H:%M:%S", time.strptime(stamp, "%Y%m%dT%H%M%S"))
-            for r in everything:
-                r.setdefault("member", stamp)
-                r.setdefault("member_date", started)
             uniq = _project.merge(everything)
         else:
             seen = set()
@@ -1465,7 +1484,7 @@ def main() -> int:
 
     (run / "run.log").write_text("\n".join(log_lines), encoding="utf-8")
     (run / "meta.json").write_text(json.dumps(run_meta(
-        stamp, args, backends, t_start, interrupted), indent=2), encoding="utf-8")
+        stamp, args, backends, t_start, interrupted, run.name), indent=2), encoding="utf-8")
     if interrupted:
         print(f"\nPARTIAL RUN: {len(done)}/{len(args.blocks)} blocks completed.")
     if not args.no_report:
