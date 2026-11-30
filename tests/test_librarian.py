@@ -812,15 +812,23 @@ with tempfile.TemporaryDirectory() as td:
     ris.write_text("TY  - JOUR\nTI  - Shared paper\nDO  - 10.1/shared\nPY  - 2020\nER  -\n"
                    "TY  - JOUR\nTI  - Reference-list find\nJO  - Nature\nPY  - 2015\nER  -\n", encoding="utf-8")
     import logging as _lg
-    src = project.ingest(od, [ris], "colleague", block="CD", method="citation", who="a colleague",
-                         origin="reference list", log=_lg.getLogger("t"))
+    from datetime import datetime
+    with patch.object(project, "datetime") as import_clock:
+        import_clock.now.return_value = datetime(2026, 9, 1)
+        src = project.ingest(od, [ris], "colleague", block="CD", method="citation", who="a colleague",
+                             origin="reference list", log=_lg.getLogger("t"))
+    colleague = src["import_id"]
+    archive = od / "manual" / colleague
     check("ingest: source.json provenance and records tagged manual:<name>",
           src["n_records"] == 2 and src["method"] == "citation"
-          and json.loads((od / "manual" / "colleague" / "records.json").read_text())[0]["backend"] == "manual:colleague")
-    check("ingest: original file kept beside records.json", (od / "manual" / "colleague" / "colleague.ris").exists())
+          and json.loads((archive / "records.json").read_text())[0]["backend"] == "manual:colleague")
+    check("ingest: original file kept in the archive", (archive / src["inputs"][0]["path"]).read_bytes() == ris.read_bytes())
     (od / "inbox").mkdir()
     (od / "inbox" / "dropped.bib").write_text(BIB, encoding="utf-8")
-    done = project.ingest_inbox(od, _lg.getLogger("t"), method="expert")
+    with patch.object(project, "datetime") as import_clock:
+        import_clock.now.return_value = datetime(2026, 9, 2)
+        done = project.ingest_inbox(od, _lg.getLogger("t"), method="expert")
+    dropped = done[0]["import_id"]
     check("inbox: file becomes a source named after it and is removed from inbox",
           [s["name"] for s in done] == ["dropped"] and not (od / "inbox" / "dropped.bib").exists())
 
@@ -830,18 +838,18 @@ with tempfile.TemporaryDirectory() as td:
     project.save_project(od, p)
     ms = project.members(od)
     check("members: runs and manual sources discovered oldest first, labels applied",
-          [m["id"] for m in ms] == ["20260601T000000", "20260801T000000", "colleague", "dropped"]
+          [m["id"] for m in ms] == ["20260601T000000", "20260801T000000", colleague, dropped]
           and ms[0]["label"] == "first pass")
-    p["exclude"] = ["dropped"]
+    p["exclude"] = [dropped]
     project.save_project(od, p)
     ms = project.members(od)
-    check("members: exclusions honoured", "dropped" not in [m["id"] for m in ms])
+    check("members: exclusions honoured", dropped not in [m["id"] for m in ms])
     recs = [r for m in ms for r in project.member_records(m, p["block_aliases"])]
     check("member_records: block alias X -> CD applied", all(r["block"] == "CD" for r in recs if r["member"] == "20260601T000000"))
     merged = project.merge(recs)
     shared = next(r for r in merged if r["doi"] == "10.1/shared")
     check("merge: provenance across runs and manual source",
-          set(shared["found_by"]) == {"openalex@20260601T000000", "ads@20260801T000000", "manual:colleague@colleague"}
+          set(shared["found_by"]) == {"openalex@20260601T000000", "ads@20260801T000000", f"manual:colleague@{colleague}"}
           and shared["first_seen"].startswith("2026-06-01"))
     check("merge: richest copy kept (longest abstract, highest citations)",
           shared["abstract"] == "a longer abstract" and shared["cited_by"] == 9)
@@ -883,7 +891,10 @@ with tempfile.TemporaryDirectory() as td:
           and "| first pass" in _pt and "citation: 2" in _pt)
     # filters
     d = report.load_project(od, since="2026-07-01")
-    check("filter --since drops the June run", [m["id"] for m in d["members"]] == ["20260801T000000", "colleague"])
+    check("filter --since drops the June run", [m["id"] for m in d["members"]] == ["20260801T000000", colleague])
+    md = report.render_md(*report.build(d, "simple"))
+    check("the sources table credits the August run with only its first project discovery",
+          "| 20260801T000000 | run | 2026-08-01 00:00 | database | 2 | 1 |" in md)
     d = report.load_project(od)
     report.apply_filters(d, diff=True, since="2026-07-01")
     check("filter --diff keeps only records first seen in the window",
@@ -896,7 +907,7 @@ with tempfile.TemporaryDirectory() as td:
     d = report.load_project(od, sources="manual")
     check("filter --sources manual", all(m["kind"] == "manual" for m in d["members"]) and d["members"])
     d = report.load_project(od, latest=True)
-    check("filter --latest keeps the most recent member only", [m["id"] for m in d["members"]] == ["colleague"])
+    check("filter --latest keeps the most recent member only", [m["id"] for m in d["members"]] == [colleague])
     d = report.load_project(od, extra_records=[str(ris)])
     check("--records adds a transient manual source", any(m["id"] == "colleague" and "not stored" in m["label"]
                                                         for m in d["members"]))
@@ -1016,6 +1027,7 @@ with tempfile.TemporaryDirectory() as td:
     (od / "inbox" / "bad.json").write_text("{not json", encoding="utf-8")
     import logging as _lg2
     done = project.ingest_inbox(od, _lg2.getLogger("t2"))
+    good_records = od / "manual" / done[0]["import_id"] / "records.json"
     check("inbox: malformed file left in place, good file ingested",
           [s["name"] for s in done] == ["good"] and (od / "inbox" / "bad.json").exists()
           and not (od / "inbox" / "good.ris").exists())
@@ -1023,13 +1035,13 @@ with tempfile.TemporaryDirectory() as td:
     # post-hoc OA pass with canned Unpaywall
     CANNED.clear()
     CANNED["api.unpaywall.org"] = json.dumps({"is_oa": True, "best_oa_location": {"url_for_pdf": "http://pdf", "url": "http://u", "version": "publishedVersion"}}).encode()
-    (od / "manual" / "good" / "records.json").write_text(json.dumps([dict(_rec("Good", 2020, "10.1/oa", "J", [], ""), block="X", backend="manual:good")]), encoding="utf-8")
+    good_records.write_text(json.dumps([dict(_rec("Good", 2020, "10.1/oa", "J", [], ""), block="X", backend="manual:good")]), encoding="utf-8")
     lib._get = fake_get
     try:
         st = project.oa_pass(od, log=_lg2.getLogger("t2"))
     finally:
         lib._get = real_get
-    got = json.loads((od / "manual" / "good" / "records.json").read_text(encoding="utf-8"))[0]
+    got = json.loads(good_records.read_text(encoding="utf-8"))[0]
     check("oa pass: manual records enriched and cached",
           st["oa"] == 1 and got.get("is_oa") is True and got.get("oa_pdf") == "http://pdf"
           and (od / "unpaywall_cache.json").exists())
@@ -1039,7 +1051,7 @@ with tempfile.TemporaryDirectory() as td:
     # a failed lookup is not cached, so it is retried on the next pass
     def failing_get(url, headers=None, tries=3, timeout=None):
         raise RuntimeError("Unpaywall down")
-    (od / "manual" / "good" / "records.json").write_text(json.dumps([dict(_rec("Later", 2020, "10.1/later", "J", [], ""), block="X", backend="manual:good")]), encoding="utf-8")
+    good_records.write_text(json.dumps([dict(_rec("Later", 2020, "10.1/later", "J", [], ""), block="X", backend="manual:good")]), encoding="utf-8")
     lib._get = failing_get
     try:
         project.oa_pass(od, log=_lg2.getLogger("t2"))
@@ -1052,8 +1064,8 @@ with tempfile.TemporaryDirectory() as td:
                          {"title": "M", "doi": "10.1/m", "backend": "manual:c", "member": "c", "member_date": "2026-02-01"}])
     check("merge: pre-merged record keeps and extends its found_by",
           pre[0]["found_by"] == ["openalex@s", "ads@s", "manual:c@c"] and pre[0]["first_seen"] == "2026-01-01")
-    check("inbox: no empty manual/<name> directory is left for a malformed file",
-          not (od / "manual" / "bad").exists())
+    check("inbox: no import directory is left for a malformed file",
+          list((od / "manual").iterdir()) == [good_records.parent])
     check("lazy blocks: membership and get() trigger the load",
           ("NOV" in wos_manual.BLOCKS) == ("NOV" in dict(wos_manual.BLOCKS)) and wos_manual.BLOCKS.get("__none__") is None)
 
@@ -1814,9 +1826,6 @@ check("journals.py asks 'no subcommand?' once, not twice",
 _rpt_src = (HERE.parent / "report.py").read_text(encoding="utf-8")
 check("the timeline reads each run's counts.json once, not once per block",
       '_run_counts = {m["id"]: _json(m["path"] / "counts.json", {}) for m in runs}' in _rpt_src, "")
-check("the sources table builds the member-date map once, not once per record",
-      _re2.search(r'dates = \{m\["id"\]: m\["date"\] for m in d\["members"\]\}\s*\n\s*for r in d\["unique"\]',
-                  _rpt_src) is not None, "")
 
 
 def test_offline_suite():

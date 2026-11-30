@@ -4,6 +4,10 @@ All notable changes to scitech-librarian. Dates are release dates.
 
 ## Unreleased
 
+- Each manual import preserves its original files under a permanent action ID. Explicitly linked imports of an identical export from one search count once in retrieval totals.
+- Project updates report first discoveries across archived searches and imports. A previously seen reference still contributes to retrieval totals when a later search finds it again.
+- Restored the single-run and project PRISMA figures to all five README editions, with a guide to interpreting their counts.
+
 - Shortened the README and researcher’s manual in all five languages. The command
   reference now holds the full option list.
 

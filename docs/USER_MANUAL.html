@@ -166,11 +166,17 @@ searches.</p>
 saved counts offline and can be repeated.</p>
 <div class="sourceCode" id="cb4"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--publish-history</span> RUN_DIR</span></code></pre></div>
 <h1 id="add-an-external-source">4. Add an external source</h1>
-<p>Export RIS, BibTeX, CSV or JSON from your reference manager. Give
-each import a distinct <code>--name</code>. Reusing a name can overwrite
-earlier evidence. Use <code>--method citation</code> for a reference
-list and <code>--method database</code> for a database export. Run
-<code>project.py status</code> to see project membership.</p>
+<p>Export RIS, BibTeX, CSV or JSON from your reference manager.
+<code>--name</code> labels the source. Each import has a permanent ID
+and keeps its original files, even if you reuse a name. Use
+<code>--method citation</code> for a reference list and
+<code>--method database</code> for a database export. Find the ID with
+<code>project.py status</code>.</p>
+<p>For another export from the same search, pass
+<code>--same-search-as ID</code>. Identical files in that search count
+once toward retrieval. To record a correction, use
+<code>--supersedes ID --who NAME</code>. Both originals remain in the
+archive.</p>
 <div class="sourceCode" id="cb5"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py ingest references.ris <span class="at">--name</span> references-01 <span class="at">--method</span> citation</span>
 <span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py status</span></code></pre></div>
 <p>For Web of Science, the <code>wos</code> backend uses an entitled
@@ -184,14 +190,17 @@ Report levels are <code>simple</code>, <code>intermediate</code> and
 <code>full</code>. Markdown, HTML, text, LaTeX and PDF are available.
 <code>--lang</code> sets the report language. Records and query strings
 keep their original text.</p>
+<p>The update below lists references first seen anywhere in the project
+during February. Its retrieval totals include records found again in
+February. An earlier manual import also establishes a first
+appearance.</p>
 <div class="sourceCode" id="cb6"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--latest</span> <span class="at">--level</span> simple <span class="at">--format</span> md</span>
-<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span></code></pre></div>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
+<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
 <p>Enter observed screening totals in <code>prisma.json</code> for a run
 or <code>screening.json</code> for the project, then regenerate the
 report. A default screened count can reflect the number of unique
-records. Verify it against screening decisions before publication. A
-date-filtered <code>--diff</code> can count repeat records as new. Check
-project-wide first appearances against the full archive.</p>
+records. Verify it against screening decisions before publication.</p>
 <p>Use <code>project.py oa</code> with <code>CONTACT_EMAIL</code> for
 open-access links. Use <code>journals.py fetch</code> for venue metrics
 or import licensed JCR data. Keep the provider and year with any value

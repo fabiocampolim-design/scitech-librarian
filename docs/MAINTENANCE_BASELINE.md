@@ -40,8 +40,8 @@ For example, a researcher imports `export.ris` in January and a corrected file w
 
 | Topic | Existing commitment or confirmed requirement | Decision still needed |
 | --- | --- | --- |
-| Evidence over time | Preserve all project actions and decisions. A revised import may explicitly supersede an earlier one. Both remain auditable. | How should the project recognize which search an imported export belongs to? |
-| Repeat imports | Importing the exact same 20-record export twice from one database search yields two dated import actions and 20 retrieved records for that search. The second import adds zero new project references. | The mechanism for identifying an exact repeat remains open. |
+| Evidence over time | Preserve all project actions and decisions. A revised import may explicitly supersede an earlier one. Both remain auditable. | The researcher explicitly links the import to the same search. Separate searches can return identical files. |
+| Repeat imports | Importing the exact same 20-record export twice from one database search yields two dated import actions and 20 retrieved records for that search. The second import adds zero new project references. | The implementation compares archived file hashes and parser format within the linked search. |
 | Run and import identity | Every search run and every import action has its own permanent ID. Two runs started in the same second have distinct IDs. Two imports named `export.ris` also have distinct IDs, even when they carry identical contents. Each ID continues to identify the same action after the project folder is copied. | How should new IDs coexist with existing timestamp-named run directories? |
 | First discovery | If ADS finds a DOI in January and Scopus retrieves it in February, February contributes one Scopus retrieval and zero new project references. Both occurrences remain visible. Selecting only Scopus in the report preserves the January first-seen date. | How should the project establish that two references match when a DOI is missing? |
 | Partial retrieval | Preserve the records already received and the hit count the provider reported. If a later page fails, mark retrieval incomplete and record the failure in the run history. A provider reporting 350 hits and delivering 200 records before failure contributes 350 reported hits and 200 retrieved records. | How should the user request a retry? |
@@ -96,6 +96,4 @@ The main design question is how to keep the observations made at search time dis
 
 The maintainer approved the [run archive design](superpowers/specs/2026-11-30-run-archive-identity-design.md)
 and its [implementation plan](superpowers/plans/2026-11-30-run-archive-identity.md).
-The local implementation reserves a permanent ID per automated search and publishes
-recoverable count history. Manual import identity and the remaining audit and
-screening requirements are still open.
+The development version gives each search and import a permanent ID, preserves original exports and publishes recoverable count history. Researchers can link an import to the same search or record a correction. Update reports use project-wide first appearance. Optional per-record screening and the broader action history remain open. [Current design](DESIGN.md)

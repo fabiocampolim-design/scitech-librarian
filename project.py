@@ -20,10 +20,11 @@ report.py --project merges all of it. See docs/DESIGN_RESEARCH_DIRECTORY.md.
 Ingest accepts RIS (Zotero, Mendeley, EndNote, Web of Science exports),
 BibTeX, CSV (title, year, doi, journal, authors, url, abstract, block) and
 JSON (a list of records, e.g. all_records.json from another machine). Kind
-is detected from the extension unless --kind is given. Every ingested source
-keeps the original file, a source.json with provenance (who, when, origin,
-method, note) and records.json in the common schema, tagged
-backend = "manual:<name>" so every report table treats it as one more source.
+is detected from the extension unless --kind is given. Each import action gets
+a permanent ID under manual/ and retains its input files under originals/.
+source.json records their hashes and provenance. records.json contains the
+parsed rows tagged backend = "manual:<name>". Use --same-search-as ID to link
+exports from one search, and --supersedes ID --who NAME to record a revision.
 
 --method uses PRISMA 2020's "identification via other methods" categories:
 database | citation | website | organisation | expert | other.
@@ -35,14 +36,17 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import io
 import json
 import logging
 import os
 import re
-import shutil
 import sys
+import tempfile
 import time
+import uuid
+from datetime import datetime
 from pathlib import Path
 
 try:
@@ -268,75 +272,217 @@ PARSERS = {"ris": parse_ris, "bib": parse_bibtex, "bibtex": parse_bibtex,
            "csv": parse_csv, "json": parse_json, "txt": parse_ris}
 
 
-def parse_records(path: Path, kind: str = "auto") -> list[dict]:
-    path = Path(path)
-    k = path.suffix.lstrip(".").lower() if kind == "auto" else kind
-    if k not in PARSERS:
-        raise ValueError(f"cannot parse {path.name}: unknown kind {k!r} "
+def _parse_input(path: Path, kind: str) -> tuple[bytes, str, list]:
+    parser = path.suffix.lstrip(".").lower() if kind == "auto" else kind
+    parser = {"txt": "ris", "bib": "bibtex"}.get(parser, parser)
+    if parser not in PARSERS:
+        raise ValueError(f"cannot parse {path.name}: unknown kind {parser!r} "
                          f"(use --kind ris|bibtex|csv|json)")
-    return PARSERS[k](path.read_text(encoding="utf-8", errors="replace"))
+    data = path.read_bytes()
+    with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace") as stream:
+        return data, parser, PARSERS[parser](stream.read())
+
+
+def parse_records(path: Path, kind: str = "auto") -> list[dict]:
+    _, _, records = _parse_input(Path(path), kind)
+    return records
 
 
 # ---------------------------------------------------------------------------
 # Ingest
 # ---------------------------------------------------------------------------
 
+def _import_input(path: Path, relative: Path, kind: str, block: str, name: str,
+                  archive: Path | None = None) -> tuple[dict, list]:
+    """Parse, fingerprint and optionally archive the same byte snapshot."""
+    data, parser, recs = _parse_input(path, kind)
+    for r in recs:
+        r["block"] = r.get("block") or block
+        r["backend"] = f"manual:{name}"
+    if archive is not None:
+        dest = archive / relative
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(data)
+    return {"name": path.name, "path": relative.as_posix(), "kind": parser,
+            "sha256": hashlib.sha256(data).hexdigest(), "n_records": len(recs)}, recs
+
+
+def manual_inputs(member: dict) -> list:
+    """Return manifest entries, or corroborate a legacy archive's surviving originals."""
+    src = member["source"]
+    if "import_id" in src:
+        return src.get("inputs", [])
+    files = src.get("files")
+    if not isinstance(files, list) or not files:
+        return []
+    reserved = {"records.json", "source.json"}
+    path = member["path"]
+    entries, recs = [], []
+    try:
+        for filename in files:
+            if (not isinstance(filename, str) or Path(filename).name != filename or "\\" in filename
+                    or filename.casefold() in reserved or (path / filename).is_symlink()):
+                return []
+            reserved.add(filename.casefold())  # same-basename copies could have replaced one another
+            entry, parsed = _import_input(path / filename, Path(filename), src.get("kind", "auto"),
+                                          src.get("block", "MANUAL"), src.get("name") or member["id"])
+            entries.append(entry)
+            recs.extend(parsed)
+        saved = json.loads((path / "records.json").read_text(encoding="utf-8"))
+        if (not isinstance(saved, list) or len(saved) != len(recs) or len(recs) != src.get("n_records")
+                or any(not isinstance(old, dict) or any(old.get(k) != v for k, v in new.items())
+                       for old, new in zip(saved, recs))):
+            return []
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+    return entries
+
+
+def _prior_import(manual: Path, prior: str) -> dict:
+    if prior in {".", ".."} or Path(prior).name != prior or "\\" in prior:
+        raise ValueError(f"invalid prior import ID: {prior!r}")
+    path = manual / prior
+    if not (path / "records.json").is_file():
+        raise ValueError(f"unknown prior import: {prior}")
+    src = json.loads((path / "source.json").read_text(encoding="utf-8"))
+    if not isinstance(src, dict) or src.get("import_id", prior) != prior:
+        raise ValueError(f"{path / 'source.json'}: invalid prior import")
+    return src
+
+
+def _import_links(manual: Path, who: str, same_search_as: str, supersedes: str) -> dict:
+    if supersedes and not who.strip():
+        raise ValueError("--supersedes requires --who to identify who recorded the revision")
+    return {ident: _prior_import(manual, ident) for ident in {same_search_as, supersedes} if ident}
+
+
 def ingest(outdir: Path, files: list, name: str, block: str = "MANUAL", kind: str = "auto",
            who: str = "", origin: str = "", method: str = "other", note: str = "",
-           log: logging.Logger | None = None) -> dict:
-    """Parse FILES into manual/<name>/ with provenance. Returns source.json."""
+           log: logging.Logger | None = None, *, same_search_as: str = "", supersedes: str = "",
+           inbox_claim: str = "") -> dict:
+    """Publish one manual import action and return its portable source manifest."""
     log = log or logging.getLogger("project")
     if method not in METHODS:
         raise ValueError(f"--method must be one of {METHODS}")
+    if not files:
+        raise ValueError("give at least one input file")
+    manual = Path(outdir) / "manual"
+    linked = _import_links(manual, who, same_search_as, supersedes)
+    display_name = name
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "manual"
-    dest = Path(outdir) / "manual" / name
-    parsed = [(Path(f), parse_records(Path(f), kind)) for f in files]   # parse first: no litter on failure
-    dest.mkdir(parents=True, exist_ok=True)
-    recs, kept = [], []
-    for f, got in parsed:
-        for r in got:
-            r["block"] = r.get("block") or block
-            r["backend"] = f"manual:{name}"
-        recs.extend(got)
-        target = dest / f.name
-        if f.resolve() != target.resolve():
-            shutil.copy2(f, target)
-        kept.append(f.name)
-        log.info("  %-24s %5d records  <- %s", name, len(got), f.name)
-    (dest / "records.json").write_text(json.dumps(recs, indent=1, ensure_ascii=False),
-                                       encoding="utf-8")
-    src = {"name": name, "kind": kind, "files": kept, "who": who, "origin": origin,
-           "method": method, "note": note, "block": block, "n_records": len(recs),
-           "ingested": time.strftime("%Y-%m-%d %H:%M:%S"), "tool_version": VERSION}
-    (dest / "source.json").write_text(json.dumps(src, indent=2, ensure_ascii=False),
-                                      encoding="utf-8")
+    started = datetime.now()
+    manual.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".preparing-", dir=manual) as staging:
+        # Membership discovery looks one level beneath manual/. It cannot see this
+        # nested action before the final directory rename, even during a crash.
+        bundle = Path(staging) / "action"
+        bundle.mkdir()
+        recs, inputs = [], []
+        for i, f in enumerate(map(Path, files), 1):
+            relative = Path("originals") / str(i) / f.name
+            entry, parsed = _import_input(f, relative, kind, block, name, bundle)
+            inputs.append(entry)
+            recs.extend(parsed)
+            log.info("  %-24s %5d records  <- %s", name, len(parsed), f.name)
+        (bundle / "records.json").write_text(json.dumps(recs, indent=1, ensure_ascii=False),
+                                             encoding="utf-8")
+        src = {"name": name, "display_name": display_name, "kind": kind, "inputs": inputs,
+               "files": [x["name"] for x in inputs], "who": who, "origin": origin,
+               "method": method, "note": note, "block": block, "n_records": len(recs),
+               "ingested": started.isoformat(" ", timespec="microseconds"), "tool_version": VERSION}
+        if supersedes:
+            src["supersedes"] = supersedes
+        if same_search_as:
+            src["same_search_as"] = same_search_as
+        if inbox_claim:
+            src["inbox_claim"] = inbox_claim
+        # A fixed or coarse system clock can date both actions identically. Record
+        # their known dependency so a repeat never receives first-discovery credit.
+        for earlier in linked.values():
+            if earlier.get("ingested") == src["ingested"]:
+                src["same_time_order"] = max(src.get("same_time_order", 0),
+                                             earlier.get("same_time_order", 0) + 1)
+        while True:
+            ident = f"import-{started:%Y%m%dT%H%M%S}-{uuid.uuid4()}"
+            dest = manual / ident
+            if os.path.lexists(dest):
+                continue
+            search_id = linked.get(same_search_as, {}).get("search_id") or same_search_as or ident
+            src.update(import_id=ident, search_id=search_id)
+            (bundle / "source.json").write_text(json.dumps(src, indent=2, ensure_ascii=False),
+                                                encoding="utf-8")
+            try:
+                bundle.rename(dest)
+            except OSError:
+                if os.path.lexists(dest):  # another writer published the same candidate
+                    continue
+                raise
+            break
     log.info("%d records -> %s", len(recs), dest)
     return src
 
 
-def ingest_inbox(outdir: Path, log: logging.Logger | None = None, **kw) -> list:
-    """Every parseable file in <outdir>/inbox becomes its own manual source
-    named after the file; the file is moved into manual/<name>/."""
+def _inbox_recovery(outdir: Path) -> list[str]:
+    pending = [f for f in sorted((outdir / "inbox").glob(".ingesting-*/*")) if f.is_file()]
+    if not pending:
+        return []
+    # An interruption after the atomic publish leaves both copies. Identify
+    # the exact action even when it has since been excluded from reports.
+    archived = {m["source"]["inbox_claim"]: m["id"]
+                for m in members(outdir, dict(load_project(outdir), exclude=[]))
+                if m.get("source", {}).get("inbox_claim")}
+    lines = []
+    for f in pending:
+        ident = archived.get(f.parent.name)
+        if ident:
+            lines.append(f"{f} already archived as {ident}. "
+                         "After the worker exits, verify the archived original before removing this copy.")
+        else:
+            lines.append(f"Pending inbox input: {f}. If no import is running, move this file "
+                         "back into inbox under an unused name and run project.py ingest --inbox.")
+    return lines
+
+
+def ingest_inbox(outdir: Path, log: logging.Logger | None = None, *, name: str = "", **kw) -> list:
+    """Archive each inbox file separately. Claim it before processing so a new
+    delivery of the same name is never removed when the older import finishes."""
     log = log or logging.getLogger("project")
+    if kw.get("method", "other") not in METHODS:
+        raise ValueError(f"--method must be one of {METHODS}")
+    _import_links(Path(outdir) / "manual", kw.get("who", ""), kw.get("same_search_as", ""),
+                  kw.get("supersedes", ""))
     inbox = Path(outdir) / "inbox"
     inbox.mkdir(parents=True, exist_ok=True)
+    for message in _inbox_recovery(Path(outdir)):
+        log.warning("%s", message)
     done = []
     for f in sorted(inbox.iterdir()):
         if not f.is_file() or f.suffix.lstrip(".").lower() not in PARSERS:
             continue
+        claim_dir = Path(tempfile.mkdtemp(prefix=".ingesting-", dir=inbox))
+        claimed = claim_dir / f.name
         try:
-            src = ingest(outdir, [f], f.stem, log=log, **kw)
-        except ValueError as e:
-            if "--method" in str(e):
-                raise                                # a bad option, not a bad file
-            log.warning("inbox: %s left in place -- %s", f.name, str(e)[:120])
-            continue
-        except Exception as e:  # noqa: BLE001  -- a malformed file stays in the inbox
-            log.warning("inbox: %s left in place -- %s", f.name, str(e)[:120])
-            continue
-        f.unlink()
-        done.append(src)
-    if not done:
+            try:
+                f.rename(claimed)
+            except FileNotFoundError:  # another inbox worker claimed this entry
+                continue
+            try:
+                src = ingest(outdir, [claimed], name or f.stem, log=log, inbox_claim=claim_dir.name, **kw)
+            except Exception as e:  # noqa: BLE001 -- preserve malformed or unpublishable inputs
+                try:
+                    os.link(claimed, f)  # restore without overwriting a newer delivery
+                except OSError:
+                    log.warning("inbox: recover %s from %s -- %s", f.name, claimed, e)
+                else:
+                    claimed.unlink()
+                    log.warning("inbox: %s left in place -- %s", f.name, e)
+                continue
+            claimed.unlink()
+            done.append(src)
+        finally:
+            if not claimed.exists():
+                claim_dir.rmdir()
+    if not done and not any(inbox.iterdir()):
         log.info("inbox empty: drop .ris / .bib / .csv / .json files into %s", inbox)
     return done
 
@@ -402,7 +548,7 @@ def members(outdir: Path, project: dict | None = None) -> list[dict]:
         out.append({"id": d.name, "kind": "manual", "path": d,
                     "date": src.get("ingested", ""), "label": p["labels"].get(d.name, ""),
                     "source": src, "method": src.get("method", "other")})
-    return sorted(out, key=lambda m: m["date"])
+    return sorted(out, key=lambda m: (m["date"], m.get("source", {}).get("same_time_order", 0)))
 
 
 def member_records(m: dict, aliases: dict | None = None) -> list[dict]:
@@ -515,16 +661,19 @@ def status(outdir: Path) -> str:
     p = load_project(outdir)
     ms = members(outdir, p)
     lines = [f"project: {p['name']}  ({outdir})", p["description"] or "", ""]
-    lines.append(f"{'member':28s} {'kind':7s} {'date':19s} {'records':>8s}  {'method':12s} label")
+    lines.append(f"{'member':28s} {'kind':7s} {'date':19s} {'records':>8s}  {'method':12s} source / label")
     for m in ms:
         n = len(member_records(m))
+        source = m.get("source", {})
+        label = " / ".join(filter(None, [source.get("display_name") or source.get("name"), m["label"]]))
         lines.append(f"{m['id']:28s} {m['kind']:7s} {m['date'][:19]:19s} {n:8d}  "
-                     f"{m['method']:12s} {m['label']}")
+                     f"{m['method']:12s} {label}")
     if p["exclude"]:
         lines.append(f"\nexcluded: {', '.join(p['exclude'])}")
     inbox = Path(outdir) / "inbox"
     if inbox.exists() and any(inbox.iterdir()):
         lines.append("\ninbox has files waiting: python project.py ingest --inbox")
+        lines.extend(_inbox_recovery(Path(outdir)))
     reports = sorted((Path(outdir) / "reports").glob("*")) if (Path(outdir) / "reports").exists() else []
     if reports:
         lines.append(f"\nlast project report: {reports[-1]}")
@@ -556,6 +705,10 @@ def main() -> int:
     s.add_argument("--method", default="other", choices=METHODS,
                    help="PRISMA 2020 identification method (default: other)")
     s.add_argument("--note", default="")
+    s.add_argument("--same-search-as", metavar="IMPORT_ID", default="",
+                   help="link these exports to a prior manual search for repeat retrieval accounting")
+    s.add_argument("--supersedes", metavar="IMPORT_ID", default="",
+                   help="record a revision of this import (requires --who); keep both actions")
     s = sub.add_parser("oa", help="open-access lookup (Unpaywall) over members that lack it")
     s.add_argument("--members", nargs="+", default=None, help="restrict to these member ids")
     s = sub.add_parser("exclude", help="hide a member from project reports")
@@ -599,17 +752,20 @@ def _dispatch(args, outdir: Path, log: logging.Logger) -> int:
     elif args.cmd == "status":
         print(status(outdir))
     elif args.cmd == "ingest":
-        if args.inbox:
-            done = ingest_inbox(outdir, log, block=args.block, kind=args.kind, who=args.who,
-                                origin=args.origin, method=args.method, note=args.note)
-            log.info("%d source(s) ingested from inbox", len(done))
-        elif args.files:
-            name = args.name or Path(args.files[0]).stem
-            ingest(outdir, args.files, name, args.block, args.kind, args.who, args.origin,
-                   args.method, args.note, log)
-        else:
-            log.error("give files or --inbox")
-            return 2
+        options = dict(block=args.block, kind=args.kind, who=args.who, origin=args.origin,
+                       method=args.method, note=args.note, log=log,
+                       supersedes=args.supersedes, same_search_as=args.same_search_as)
+        try:
+            if args.inbox:
+                done = ingest_inbox(outdir, name=args.name, **options)
+                log.info("%d source(s) ingested from inbox", len(done))
+            elif args.files:
+                ingest(outdir, args.files, args.name or Path(args.files[0]).stem, **options)
+            else:
+                log.error("give files or --inbox")
+                return 2
+        except (ValueError, OSError) as e:
+            raise RuntimeError(f"could not archive import: {e}") from e
     elif args.cmd == "oa":
         oa_pass(outdir, args.members, log)
     elif args.cmd in ("exclude", "include"):

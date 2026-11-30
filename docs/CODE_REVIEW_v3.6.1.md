@@ -2,9 +2,7 @@
 
 Reviewed 2026-11-30 at commit `cd01f59813ee32732e197bc9827b8b3f418a9a99`. The priority is the maintainer’s stated outcome, a reproducible literature search maintained over time. The [maintenance baseline](MAINTENANCE_BASELINE.md) records the product discussion. This report proposes observable outcomes for review. Implementation decisions remain open.
 
-**Local follow-up.** The archive fix and maintenance changes are recorded in the
-[unreleased changelog](../CHANGELOG.md). Findings below describe the reviewed tag.
-Manual import collisions and project-wide first-seen reporting remain open.
+**Unreleased fixes.** Automated searches and manual imports now have permanent IDs. Imports preserve their original files, and update reports determine first discovery across the project. The findings below describe v3.6.1. [Changelog](../CHANGELOG.md)
 
 ## What most needs attention
 

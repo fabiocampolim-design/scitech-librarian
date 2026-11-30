@@ -268,6 +268,17 @@ _C = {
     "Identified": ("Identificados", "Identificados", "Identifiziert", "Identifiées"),
     "Retrieved": ("Recuperados", "Recuperados", "Abgerufen", "Récupérées"),
     "Unique": ("Únicos", "Únicos", "Eindeutig", "Uniques"),
+    "New to project": ("Novos no projeto", "Nuevos en el proyecto", "Neu im Projekt", "Nouvelles dans le projet"),
+    "The reference list shows project discoveries in this update. Retrieval and PRISMA totals "
+    "cover all selected records.": (
+        "A lista de referências mostra as descobertas do projeto nesta atualização. Os totais de "
+        "registros recuperados e do fluxo PRISMA abrangem todos os registros selecionados.",
+        "La lista de referencias muestra los hallazgos del proyecto en esta actualización. Los "
+        "totales de registros recuperados y del flujo PRISMA abarcan todos los registros seleccionados.",
+        "Das Literaturverzeichnis zeigt die in dieser Aktualisierung neu entdeckten Referenzen. "
+        "Die Abrufzahlen und die PRISMA-Angaben umfassen alle ausgewählten Datensätze.",
+        "La liste des références présente les découvertes du projet lors de cette mise à jour. "
+        "Les totaux de références récupérées et du diagramme PRISMA couvrent toutes les références sélectionnées."),
     "Total": ("Total", "Total", "Gesamt", "Total"),
     "Identified = database hit counts (not comparable across backends: proximity operators are "
     "dropped and stemming differs){proj}. Retrieved = records actually downloaded after the venue "
@@ -529,6 +540,14 @@ _C = {
                                "Block {n} ({k} eindeutig)", "Bloc {n} ({k} uniques)"),
     "(no authors)": ("(sem autores)", "(sin autores)", "(keine Autoren)", "(sans auteurs)"),
     "Cited by {k}.": ("Citado por {k}.", "Citado por {k}.", "Zitiert von {k}.", "Cité par {k}."),
+    "New project references": ("Novas referências no projeto", "Nuevas referencias en el proyecto",
+                               "Neue Referenzen im Projekt", "Nouvelles références dans le projet"),
+    " First seen in project on {date}.": (
+        " Primeiro registro no projeto em {date}.", " Primer registro en el proyecto el {date}.",
+        " Erstmals im Projekt erfasst am {date}.", " Premier signalement dans le projet le {date}."),
+    "First seen in project": ("Primeiro registro no projeto", "Primer registro en el proyecto",
+                              "Erstmals im Projekt erfasst", "Premier signalement dans le projet"),
+    "Project sources": ("Fontes do projeto", "Fuentes del proyecto", "Projektquellen", "Sources du projet"),
     " Found by: {who}.": (" Encontrado por: {who}.", " Encontrado por: {who}.",
                           " Gefunden von: {who}.", " Trouvé par : {who}."),
     " OA: {yn}": (" AA: {yn}", " AA: {yn}", " OA: {yn}", " LA : {yn}"),

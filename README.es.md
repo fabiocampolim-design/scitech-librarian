@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 7072865c489efdeb -->
+<!-- source-digest: 95d6fa3ec52d05d3 -->
 
 [English](README.md) · [Português (Brasil)](README.pt-BR.md) · **Español** · [Deutsch](README.de.md) · [Français](README.fr.md)
 
@@ -20,6 +20,22 @@ python report.py --project --format html
 Abre el informe HTML en el directorio indicado por el último comando. Cada búsqueda guarda en `lit/runs/` sus consultas, recuentos y registros recuperados. Abre `all_records.ris` en tu gestor bibliográfico.
 
 Para tu revisión, copia `queries.example.json`, edita los términos e indica la copia con `--queries`. Selecciona las bases con `--backends`. Utiliza el mismo `--outdir` para las búsquedas e importaciones del proyecto.
+
+## Cómo dar continuidad a una revisión
+
+Un bloque de búsqueda agrupa sinónimos con OR y combina conceptos con AND. Elige las bases que cubren tu disciplina. Librarian adapta el bloque a cada base y archiva la consulta exacta que envió. Investigadores y estudiantes pueden ejecutar los scripts o facilitar a su agente la carpeta del proyecto y las instrucciones de búsqueda.
+
+Conserva la carpeta para retomar la revisión. Puedes repetir la búsqueda o importar las referencias de un colega con su origen y fecha. La actualización toma la primera aparición de cada referencia en todo el proyecto. Si ADS encontró un artículo en enero y Scopus vuelve a encontrarlo en febrero, cuenta como recuperado en febrero y descubierto en enero.
+
+## Cómo leer los diagramas PRISMA
+
+| Una ronda de búsqueda en bases de datos | Proyecto con referencias importadas |
+| --- | --- |
+| [![Diagrama de una búsqueda con 5.722 resultados y 1.230 registros únicos](samples/img/simple_p3.png)](samples/simple/report.pdf) | [![Diagrama del proyecto con ocho referencias adicionales localizadas mediante búsqueda de citas](samples/img/project_prisma.png)](samples/project/report.pdf) |
+
+En el ejemplo de una ronda, las bases comunicaron **5.722 resultados** para las consultas. Librarian recuperó **1.325 registros** dentro de los límites de búsqueda. Tras el filtrado por medio de publicación y la eliminación de duplicados, quedaron **1.230 registros únicos** para el cribado. El diagrama del proyecto incluye además **ocho referencias** localizadas mediante búsqueda de citas. Selecciona una figura para abrir el informe completo en PDF.
+
+El ejemplo usa el número de registros únicos como total provisional de registros cribados. Introduce los totales reales de cribado, exclusión e inclusión en `prisma.json` para una búsqueda o en `screening.json` para el proyecto y vuelve a generar el informe. La lista PRISMA-S documenta cómo se realizó la búsqueda. [Diagramas PRISMA 2020](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [Guía PRISMA-S](https://www.prisma-statement.org/prisma-search)
 
 ## Más información
 

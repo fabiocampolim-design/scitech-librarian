@@ -25,7 +25,7 @@ The default research directory is `lit/`. Use `--outdir DIR` for a different pro
 | --- | --- |
 | `init --name NAME [--description TEXT]` | Create the project index. |
 | `status` | List members, labels and the latest project report. |
-| `ingest FILE ...` or `ingest --inbox` | Import records with a distinct `--name`. Set `--kind` and `--block` when needed. Record provenance with `--method`, `--who`, `--origin` and `--note`. |
+| `ingest FILE ...` or `ingest --inbox` | Use `--name` as a source label. The import ID identifies this action. Set `--kind` and `--block` when needed. Link exports from the same search with `--same-search-as ID`. Record a correction with `--supersedes ID --who NAME`. Use `exclude ID` if the earlier action should be omitted from reports. Record provenance with `--method`, `--who`, `--origin` and `--note`. |
 | `label ID TEXT`, `exclude ID`, `include ID` | Label a member, hide it in project reports, or restore it. |
 | `alias OLD NEW` | Map a renamed query block. |
 | `oa [--members ID ...]` | Look up open-access links for saved records. |
@@ -42,7 +42,7 @@ For a manual Web of Science export, run `python wos_manual.py prep --queries FIL
 | Project members | `--since DATE`, `--until DATE`, `--sources auto/manual/all` |
 | Records | `--blocks`, `--backends`, `--year-from`, `--year-to`, `--min-citations`, `--oa-only` |
 | Metric threshold and display | `--metric NAME`, `--min-metric N`, `--sort cited/year/metric`, `--top N` |
-| Additional inputs | `--records FILE ...` adds records to this report. `--diff` filters by first appearance within the loaded data. Verify project-wide novelty against the full archive. |
+| Additional inputs | `--records FILE ...` adds records to this report. In project mode `--diff` lists references first seen anywhere in the project during the selected period. Retrieval totals include repeat finds. |
 
 Counts from different databases depend on their coverage and query grammar. A retrieval cap applies in provider order. Compare saved queries when interpreting changes over time.
 
@@ -61,7 +61,7 @@ Counts from different databases depend on their coverage and query grammar. A re
 | Under the project directory | Contents |
 | --- | --- |
 | `runs/<run-id>/` | `blocks.json`, exact queries, counts, errors, retrieved records, combined exports, run metadata and log |
-| `manual/<name>/` | Original inputs, normalized records and `source.json` with acquisition details |
+| `manual/<import-id>/` | `originals/` preserves the input files. `records.json` contains parsed rows. `source.json` records acquisition details, file hashes and links to related imports. Older named directories remain readable |
 | `project.json` | Labels, member exclusions, block aliases and report defaults |
 | `counts_history.csv` | `timestamp,block,backend,count,run_id` on the development branch. Older four-column rows retain timestamp IDs. |
 | `prisma.json` in a run, `screening.json` at project level | Researcher-supplied screening totals |

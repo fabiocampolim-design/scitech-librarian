@@ -15,11 +15,15 @@ In the development version, each automated run exclusively reserves a directory 
 
 Librarian publishes counts after saving the run evidence. A project-local OS lock serializes writers while a temporary CSV replaces the history file atomically. Retrying publication reads the saved archive. Comparison requires a strictly earlier start and comparable counts. [Approved archive design](superpowers/specs/2026-11-30-run-archive-identity-design.md)
 
+Each manual import gets its own directory and manifest. The manifest records a stable action ID, the source label and hashes of the archived inputs. Linking two imports to the same search lets an exact repeat count once toward retrieval. An independent search can legitimately return the same file.
+
+A project update looks up the earliest archived occurrence of each reference before applying report filters. The selected searches supply the retrieval totals. A record first found before the period can be retrieved again during the period.
+
 ## Dependencies and boundaries
 
 Python 3.9+ and its standard library provide the runtime. Optional PDF tools and platform-specific clipboard commands support rendering and manual searches. External requests go through the configured APIs. Review custom backend endpoints before using credentials with them. Data redistribution depends on the source. [Dependency and licence inventory](THIRD_PARTY.md) · [Platform notes](platforms.md)
 
-The current model has limits. Reusing a manual import name can overwrite evidence. A report filtered by date can count a repeat as a first discovery. The agreed requirements for an action history and optional per-record screening guide future changes. [Maintenance decisions](MAINTENANCE_BASELINE.md) · [Review findings for v3.6.1](CODE_REVIEW_v3.6.1.md)
+Outstanding requirements include an audit history for screening decisions and optional per-record screening. [Maintenance decisions](MAINTENANCE_BASELINE.md) · [Review findings for v3.6.1](CODE_REVIEW_v3.6.1.md)
 
 ## Design history and credit
 

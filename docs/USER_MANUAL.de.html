@@ -175,12 +175,17 @@ wiederholt werden.</p>
 <div class="sourceCode" id="cb4"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--publish-history</span> RUN_DIR</span></code></pre></div>
 <h1 id="externe-quellen-hinzufügen">4. Externe Quellen hinzufügen</h1>
 <p>Exportieren Sie RIS, BibTeX, CSV oder JSON aus Ihrer
-Literaturverwaltung. Vergeben Sie für jeden Import einen eigenen
-<code>--name</code>. Ein mehrfach verwendeter Name kann ältere Belege
-überschreiben. Nutzen Sie <code>--method citation</code> für
-Literaturverzeichnisse und <code>--method database</code> für
-Datenbankexporte. <code>project.py status</code> zeigt die Quellen des
-Projekts.</p>
+Literaturverwaltung. <code>--name</code> bezeichnet die Quelle. Jeder
+Import erhält eine dauerhafte ID und bewahrt die Originaldateien, auch
+wenn Sie denselben Namen verwenden. Nutzen Sie
+<code>--method citation</code> für Literaturverzeichnisse und
+<code>--method database</code> für Datenbankexporte.
+<code>project.py status</code> zeigt die ID.</p>
+<p>Für einen weiteren Export derselben Suche verwenden Sie
+<code>--same-search-as ID</code>. Identische Dateien zählen für diese
+Suche einmal zum Abruf. Eine Korrektur kennzeichnen Sie mit
+<code>--supersedes ID --who NAME</code>. Beide Originale bleiben im
+Archiv.</p>
 <div class="sourceCode" id="cb5"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py ingest references.ris <span class="at">--name</span> references-01 <span class="at">--method</span> citation</span>
 <span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py status</span></code></pre></div>
 <p>Für Web of Science nutzt <code>wos</code> einen berechtigten
@@ -196,15 +201,18 @@ manuellen Quellen zusammen. Verfügbar sind <code>simple</code>,
 <code>intermediate</code> und <code>full</code> sowie Markdown, HTML,
 Text, LaTeX und PDF. <code>--lang</code> legt die Berichtssprache fest.
 Datensätze und Suchanfragen behalten ihren Originaltext.</p>
+<p>Die folgende Aktualisierung listet Nachweise auf, die im gesamten
+Projekt erstmals im Februar auftauchten. Die Abrufzahlen enthalten auch
+im Februar erneut gefundene Datensätze. Ein früherer manueller Import
+bestimmt ebenfalls das Datum des Erstfunds.</p>
 <div class="sourceCode" id="cb6"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--latest</span> <span class="at">--level</span> simple <span class="at">--format</span> md</span>
-<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span></code></pre></div>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
+<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
 <p>Tragen Sie beobachtete Screeningzahlen für einen Lauf in
 <code>prisma.json</code> oder projektweit in <code>screening.json</code>
 ein und erstellen Sie den Bericht erneut. Der Vorgabewert für gesichtete
 Treffer kann der Anzahl eindeutiger Datensätze entsprechen. Prüfen Sie
-ihn vor der Veröffentlichung anhand Ihrer Entscheidungen. Bei
-Datumsfiltern kann <code>--diff</code> erneut gefundene Datensätze als
-neu zählen. Prüfen Sie den Erstfund im vollständigen Projektarchiv.</p>
+ihn vor der Veröffentlichung anhand Ihrer Entscheidungen.</p>
 <p>Mit <code>project.py oa</code> und <code>CONTACT_EMAIL</code> finden
 Sie Open-Access-Links. <code>journals.py fetch</code> ruft
 Zeitschriftenkennzahlen ab. Lizenzierte JCR-Daten können Sie

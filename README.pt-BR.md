@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 7072865c489efdeb -->
+<!-- source-digest: 95d6fa3ec52d05d3 -->
 
 [English](README.md) · **Português (Brasil)** · [Español](README.es.md) · [Deutsch](README.de.md) · [Français](README.fr.md)
 
@@ -20,6 +20,22 @@ python report.py --project --format html
 Abra o relatório HTML no diretório indicado pelo último comando. Em `lit/runs/`, cada busca guarda as consultas, as contagens e os registros recuperados. Abra `all_records.ris` no seu gerenciador de referências.
 
 Para sua revisão, copie `queries.example.json`, edite os termos e indique a cópia com `--queries`. Escolha as bases com `--backends`. Use o mesmo `--outdir` nas buscas e importações do projeto.
+
+## Como acompanhar uma revisão
+
+Em um bloco de busca, OR reúne sinônimos e AND combina conceitos. Escolha as bases que cobrem sua área. O Librarian adapta o bloco a cada base e arquiva a consulta exata que enviou. Pesquisadores e estudantes podem executar os scripts ou indicar ao seu agente a pasta do projeto e as instruções de busca.
+
+Guarde a pasta para retomar a revisão. Você pode repetir a busca ou importar referências de um colega, registrando a origem e a data. A atualização considera a primeira ocorrência de cada referência em todo o projeto. Se o ADS encontrou um artigo em janeiro e a Scopus o encontrou em fevereiro, ele conta como recuperado em fevereiro e descoberto em janeiro.
+
+## Como ler os fluxogramas PRISMA
+
+| Uma rodada de busca nas bases | Projeto com referências importadas |
+| --- | --- |
+| [![Fluxograma de uma rodada com 5.722 resultados nas bases e 1.230 registros únicos](samples/img/simple_p3.png)](samples/simple/report.pdf) | [![Fluxograma do projeto com oito referências adicionais identificadas por busca de citações](samples/img/project_prisma.png)](samples/project/report.pdf) |
+
+No exemplo de uma rodada, as bases informaram **5.722 resultados** nas consultas. O Librarian recuperou **1.325 registros** dentro dos limites da busca. Após a filtragem dos veículos de publicação e a deduplicação, restaram **1.230 registros únicos** para triagem. O fluxograma do projeto inclui também **oito referências** identificadas por busca de citações. Selecione uma figura para abrir o relatório completo em PDF.
+
+O exemplo usa o número de registros únicos como total provisório de registros triados. Informe os totais reais de triagem, exclusão e inclusão em `prisma.json` para uma rodada ou em `screening.json` para o projeto e gere o relatório novamente. A lista PRISMA-S registra como a busca foi conduzida. [Fluxogramas PRISMA 2020](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [Orientações PRISMA-S](https://www.prisma-statement.org/prisma-search)
 
 ## Para continuar
 

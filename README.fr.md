@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 7072865c489efdeb -->
+<!-- source-digest: 95d6fa3ec52d05d3 -->
 
 [English](README.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [Deutsch](README.de.md) · **Français**
 
@@ -20,6 +20,22 @@ python report.py --project --format html
 Ouvrez le rapport HTML dans le répertoire indiqué par la dernière commande. Sous `lit/runs/`, chaque recherche conserve ses requêtes, ses décomptes et les notices récupérées. Ouvrez `all_records.ris` dans votre logiciel de gestion bibliographique.
 
 Pour votre revue, copiez `queries.example.json`, adaptez les termes et indiquez la copie avec `--queries`. Choisissez les bases avec `--backends`. Utilisez le même `--outdir` pour les recherches et les imports du projet.
+
+## Reprendre et enrichir une revue
+
+Un bloc de recherche rassemble les synonymes avec OR et relie les concepts avec AND. Choisissez les bases qui couvrent votre discipline. Librarian adapte le bloc à chaque base et archive la requête exacte envoyée. Les chercheurs et les étudiants peuvent exécuter les scripts ou confier à leur agent le dossier du projet et les consignes de recherche.
+
+Conservez le dossier pour la prochaine mise à jour. Vous pouvez relancer une recherche ou importer les références d’un collègue en consignant leur origine et la date. La mise à jour retient la première apparition de chaque référence dans le projet. Si ADS a repéré un article en janvier et que Scopus le retrouve en février, il compte parmi les notices récupérées en février. Sa découverte remonte à janvier.
+
+## Lire les diagrammes PRISMA
+
+| Une recherche dans les bases | Un projet avec des références importées |
+| --- | --- |
+| [![Diagramme d’une recherche avec 5 722 résultats et 1 230 notices uniques](samples/img/simple_p3.png)](samples/simple/report.pdf) | [![Diagramme du projet avec huit références supplémentaires issues de la recherche par citations](samples/img/project_prisma.png)](samples/project/report.pdf) |
+
+Dans l’exemple d’une recherche, les bases ont signalé **5 722 résultats** pour l’ensemble des requêtes. Librarian a récupéré **1 325 notices** dans les limites fixées. Après filtrage des sources de publication et dédoublonnage, **1 230 notices uniques** restaient à examiner. Le diagramme du projet compte aussi **huit références** repérées par recherche de citations. Sélectionnez une figure pour ouvrir le rapport complet en PDF.
+
+L’exemple utilise le nombre de notices uniques comme effectif provisoire des notices examinées. Saisissez vos effectifs réels de sélection, d’exclusion et d’inclusion dans `prisma.json` pour une recherche ou dans `screening.json` pour le projet, puis générez à nouveau le rapport. La liste PRISMA-S documente la conduite de la recherche. [Diagrammes PRISMA 2020](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [Guide PRISMA-S](https://www.prisma-statement.org/prisma-search)
 
 ## Pour aller plus loin
 

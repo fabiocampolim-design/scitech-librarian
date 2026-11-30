@@ -3,7 +3,7 @@ title: "scitech-librarian — Manual do Usuário"
 subtitle: "versão 3.6.1"
 date: "2026-09-07"
 lang: "pt-BR"
-source-digest: "9c85fc297ec042b2"
+source-digest: "7c0265a85d3bfbbb"
 ---
 
 [English](USER_MANUAL.md) · **Português (Brasil)** · [Español](USER_MANUAL.es.md) · [Deutsch](USER_MANUAL.de.md) · [Français](USER_MANUAL.fr.md)
@@ -54,7 +54,9 @@ python librarian.py --publish-history RUN_DIR
 
 # 4. Adicione uma fonte externa
 
-Exporte RIS, BibTeX, CSV ou JSON do gerenciador de referências. Dê um `--name` exclusivo a cada importação. Reutilizar um nome pode sobrescrever dados anteriores. Use `--method citation` para uma lista de referências e `--method database` para uma exportação de base bibliográfica. `project.py status` lista as fontes do projeto.
+Exporte RIS, BibTeX, CSV ou JSON do gerenciador de referências. `--name` identifica a fonte. Cada importação recebe um ID permanente e guarda os arquivos originais, mesmo quando o nome se repete. Use `--method citation` para listas de referências ou `--method database` para exportações de bases. Consulte o ID com `project.py status`.
+
+Para outra exportação da mesma busca, use `--same-search-as ID`. Arquivos idênticos dessa busca contam uma vez no total recuperado. Para registrar uma correção, use `--supersedes ID --who NAME`. Os dois originais ficam no arquivo do projeto.
 
 ```sh
 python project.py ingest references.ris --name references-01 --method citation
@@ -67,12 +69,15 @@ Para Web of Science, o provedor `wos` usa uma chave autorizada da API Starter. N
 
 Use `--latest` para a rodada automática mais recente ou `--project` para combinar rodadas e fontes manuais incluídas. Os níveis são `simple`, `intermediate` e `full`. Há saída em Markdown, HTML, texto, LaTeX e PDF. `--lang` define o idioma do relatório. Registros e consultas mantêm o texto original.
 
+A atualização abaixo lista referências cuja primeira ocorrência em todo o projeto foi em fevereiro. O total recuperado inclui os registros reencontrados nesse mês. Uma importação manual anterior também estabelece a data do primeiro registro.
+
 ```sh
 python report.py --latest --level simple --format md
 python report.py --project --level intermediate --format html pdf
+python report.py --project --since 2026-02-01 --until 2026-02-28 --diff
 ```
 
-Registre os totais observados na triagem em `prisma.json` para uma rodada ou em `screening.json` para o projeto e gere o relatório novamente. A contagem padrão de triados pode corresponder à quantidade de registros únicos. Confira as decisões antes da publicação. Com filtro de data, `--diff` pode tratar registros repetidos como novos. Confira a primeira ocorrência no arquivo completo do projeto.
+Registre os totais observados na triagem em `prisma.json` para uma rodada ou em `screening.json` para o projeto e gere o relatório novamente. A contagem padrão de triados pode corresponder à quantidade de registros únicos. Confira as decisões antes da publicação.
 
 Use `project.py oa` com `CONTACT_EMAIL` para localizar cópias de acesso aberto. Use `journals.py fetch` para obter métricas de periódicos ou importe dados licenciados do JCR. Informe o provedor e o ano ao citar um valor.
 

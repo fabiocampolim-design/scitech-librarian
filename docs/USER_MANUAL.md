@@ -53,7 +53,9 @@ python librarian.py --publish-history RUN_DIR
 
 # 4. Add an external source
 
-Export RIS, BibTeX, CSV or JSON from your reference manager. Give each import a distinct `--name`. Reusing a name can overwrite earlier evidence. Use `--method citation` for a reference list and `--method database` for a database export. Run `project.py status` to see project membership.
+Export RIS, BibTeX, CSV or JSON from your reference manager. `--name` labels the source. Each import has a permanent ID and keeps its original files, even if you reuse a name. Use `--method citation` for a reference list and `--method database` for a database export. Find the ID with `project.py status`.
+
+For another export from the same search, pass `--same-search-as ID`. Identical files in that search count once toward retrieval. To record a correction, use `--supersedes ID --who NAME`. Both originals remain in the archive.
 
 ```sh
 python project.py ingest references.ris --name references-01 --method citation
@@ -66,12 +68,15 @@ For Web of Science, the `wos` backend uses an entitled Starter API key. For a ma
 
 Use `--latest` for the newest automated run. Use `--project` to combine included runs and manual sources. Report levels are `simple`, `intermediate` and `full`. Markdown, HTML, text, LaTeX and PDF are available. `--lang` sets the report language. Records and query strings keep their original text.
 
+The update below lists references first seen anywhere in the project during February. Its retrieval totals include records found again in February. An earlier manual import also establishes a first appearance.
+
 ```sh
 python report.py --latest --level simple --format md
 python report.py --project --level intermediate --format html pdf
+python report.py --project --since 2026-02-01 --until 2026-02-28 --diff
 ```
 
-Enter observed screening totals in `prisma.json` for a run or `screening.json` for the project, then regenerate the report. A default screened count can reflect the number of unique records. Verify it against screening decisions before publication. A date-filtered `--diff` can count repeat records as new. Check project-wide first appearances against the full archive.
+Enter observed screening totals in `prisma.json` for a run or `screening.json` for the project, then regenerate the report. A default screened count can reflect the number of unique records. Verify it against screening decisions before publication.
 
 Use `project.py oa` with `CONTACT_EMAIL` for open-access links. Use `journals.py fetch` for venue metrics or import licensed JCR data. Keep the provider and year with any value you cite.
 

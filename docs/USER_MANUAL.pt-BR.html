@@ -169,12 +169,17 @@ Substitua <code>RUN_DIR</code> pelo caminho da rodada. O comando lê as
 contagens salvas sem acessar a rede e pode ser repetido.</p>
 <div class="sourceCode" id="cb4"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--publish-history</span> RUN_DIR</span></code></pre></div>
 <h1 id="adicione-uma-fonte-externa">4. Adicione uma fonte externa</h1>
-<p>Exporte RIS, BibTeX, CSV ou JSON do gerenciador de referências. Dê um
-<code>--name</code> exclusivo a cada importação. Reutilizar um nome pode
-sobrescrever dados anteriores. Use <code>--method citation</code> para
-uma lista de referências e <code>--method database</code> para uma
-exportação de base bibliográfica. <code>project.py status</code> lista
-as fontes do projeto.</p>
+<p>Exporte RIS, BibTeX, CSV ou JSON do gerenciador de referências.
+<code>--name</code> identifica a fonte. Cada importação recebe um ID
+permanente e guarda os arquivos originais, mesmo quando o nome se
+repete. Use <code>--method citation</code> para listas de referências ou
+<code>--method database</code> para exportações de bases. Consulte o ID
+com <code>project.py status</code>.</p>
+<p>Para outra exportação da mesma busca, use
+<code>--same-search-as ID</code>. Arquivos idênticos dessa busca contam
+uma vez no total recuperado. Para registrar uma correção, use
+<code>--supersedes ID --who NAME</code>. Os dois originais ficam no
+arquivo do projeto.</p>
 <div class="sourceCode" id="cb5"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py ingest references.ris <span class="at">--name</span> references-01 <span class="at">--method</span> citation</span>
 <span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py status</span></code></pre></div>
 <p>Para Web of Science, o provedor <code>wos</code> usa uma chave
@@ -189,15 +194,18 @@ Os níveis são <code>simple</code>, <code>intermediate</code> e
 <code>full</code>. Há saída em Markdown, HTML, texto, LaTeX e PDF.
 <code>--lang</code> define o idioma do relatório. Registros e consultas
 mantêm o texto original.</p>
+<p>A atualização abaixo lista referências cuja primeira ocorrência em
+todo o projeto foi em fevereiro. O total recuperado inclui os registros
+reencontrados nesse mês. Uma importação manual anterior também
+estabelece a data do primeiro registro.</p>
 <div class="sourceCode" id="cb6"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--latest</span> <span class="at">--level</span> simple <span class="at">--format</span> md</span>
-<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span></code></pre></div>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
+<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
 <p>Registre os totais observados na triagem em <code>prisma.json</code>
 para uma rodada ou em <code>screening.json</code> para o projeto e gere
 o relatório novamente. A contagem padrão de triados pode corresponder à
-quantidade de registros únicos. Confira as decisões antes da publicação.
-Com filtro de data, <code>--diff</code> pode tratar registros repetidos
-como novos. Confira a primeira ocorrência no arquivo completo do
-projeto.</p>
+quantidade de registros únicos. Confira as decisões antes da
+publicação.</p>
 <p>Use <code>project.py oa</code> com <code>CONTACT_EMAIL</code> para
 localizar cópias de acesso aberto. Use <code>journals.py fetch</code>
 para obter métricas de periódicos ou importe dados licenciados do JCR.

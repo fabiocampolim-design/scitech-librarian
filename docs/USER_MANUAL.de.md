@@ -3,7 +3,7 @@ title: "scitech-librarian — Benutzerhandbuch"
 subtitle: "Version 3.6.1"
 date: "2026-09-07"
 lang: "de"
-source-digest: "9c85fc297ec042b2"
+source-digest: "7c0265a85d3bfbbb"
 ---
 
 [English](USER_MANUAL.md) · [Português (Brasil)](USER_MANUAL.pt-BR.md) · [Español](USER_MANUAL.es.md) · **Deutsch** · [Français](USER_MANUAL.fr.md)
@@ -54,7 +54,9 @@ python librarian.py --publish-history RUN_DIR
 
 # 4. Externe Quellen hinzufügen
 
-Exportieren Sie RIS, BibTeX, CSV oder JSON aus Ihrer Literaturverwaltung. Vergeben Sie für jeden Import einen eigenen `--name`. Ein mehrfach verwendeter Name kann ältere Belege überschreiben. Nutzen Sie `--method citation` für Literaturverzeichnisse und `--method database` für Datenbankexporte. `project.py status` zeigt die Quellen des Projekts.
+Exportieren Sie RIS, BibTeX, CSV oder JSON aus Ihrer Literaturverwaltung. `--name` bezeichnet die Quelle. Jeder Import erhält eine dauerhafte ID und bewahrt die Originaldateien, auch wenn Sie denselben Namen verwenden. Nutzen Sie `--method citation` für Literaturverzeichnisse und `--method database` für Datenbankexporte. `project.py status` zeigt die ID.
+
+Für einen weiteren Export derselben Suche verwenden Sie `--same-search-as ID`. Identische Dateien zählen für diese Suche einmal zum Abruf. Eine Korrektur kennzeichnen Sie mit `--supersedes ID --who NAME`. Beide Originale bleiben im Archiv.
 
 ```sh
 python project.py ingest references.ris --name references-01 --method citation
@@ -67,12 +69,15 @@ Für Web of Science nutzt `wos` einen berechtigten Schlüssel der Starter API. F
 
 Mit `--latest` wählen Sie den jüngsten automatischen Lauf, mit `--project` führen Sie die einbezogenen Läufe und manuellen Quellen zusammen. Verfügbar sind `simple`, `intermediate` und `full` sowie Markdown, HTML, Text, LaTeX und PDF. `--lang` legt die Berichtssprache fest. Datensätze und Suchanfragen behalten ihren Originaltext.
 
+Die folgende Aktualisierung listet Nachweise auf, die im gesamten Projekt erstmals im Februar auftauchten. Die Abrufzahlen enthalten auch im Februar erneut gefundene Datensätze. Ein früherer manueller Import bestimmt ebenfalls das Datum des Erstfunds.
+
 ```sh
 python report.py --latest --level simple --format md
 python report.py --project --level intermediate --format html pdf
+python report.py --project --since 2026-02-01 --until 2026-02-28 --diff
 ```
 
-Tragen Sie beobachtete Screeningzahlen für einen Lauf in `prisma.json` oder projektweit in `screening.json` ein und erstellen Sie den Bericht erneut. Der Vorgabewert für gesichtete Treffer kann der Anzahl eindeutiger Datensätze entsprechen. Prüfen Sie ihn vor der Veröffentlichung anhand Ihrer Entscheidungen. Bei Datumsfiltern kann `--diff` erneut gefundene Datensätze als neu zählen. Prüfen Sie den Erstfund im vollständigen Projektarchiv.
+Tragen Sie beobachtete Screeningzahlen für einen Lauf in `prisma.json` oder projektweit in `screening.json` ein und erstellen Sie den Bericht erneut. Der Vorgabewert für gesichtete Treffer kann der Anzahl eindeutiger Datensätze entsprechen. Prüfen Sie ihn vor der Veröffentlichung anhand Ihrer Entscheidungen.
 
 Mit `project.py oa` und `CONTACT_EMAIL` finden Sie Open-Access-Links. `journals.py fetch` ruft Zeitschriftenkennzahlen ab. Lizenzierte JCR-Daten können Sie importieren. Nennen Sie zu jeder zitierten Kennzahl den Anbieter und das Jahr.
 

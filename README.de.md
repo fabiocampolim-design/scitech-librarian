@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 7072865c489efdeb -->
+<!-- source-digest: 95d6fa3ec52d05d3 -->
 
 [English](README.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · **Deutsch** · [Français](README.fr.md)
 
@@ -20,6 +20,22 @@ python report.py --project --format html
 Öffnen Sie den HTML-Bericht im Verzeichnis, das der letzte Befehl ausgibt. Unter `lit/runs/` liegen für jeden Lauf die Suchanfragen, Trefferzahlen und abgerufenen Datensätze. Öffnen Sie `all_records.ris` in Ihrer Literaturverwaltung.
 
 Kopieren Sie für Ihre eigene Recherche `queries.example.json`, passen Sie die Suchbegriffe an und übergeben Sie die Kopie mit `--queries`. Wählen Sie Datenbanken mit `--backends`. Nutzen Sie für Suchen und Importe eines Projekts dasselbe `--outdir`.
+
+## Eine Literaturrecherche fortführen
+
+Ein Suchblock verbindet Synonyme mit OR und verschiedene Konzepte mit AND. Wählen Sie Datenbanken, die Ihr Fachgebiet abdecken. Librarian übersetzt den Block in die jeweilige Suchsyntax und archiviert die tatsächlich übermittelte Anfrage. Forschende und Studierende können die Skripte selbst ausführen oder ihrem Agenten den Projektordner und die Suchanleitung geben.
+
+Bewahren Sie den Ordner für die nächste Aktualisierung auf. Sie können erneut suchen oder Literaturhinweise von Kollegen mit Herkunft und Datum importieren. Für jeden Nachweis gilt der erste Fund im gesamten Projekt. Findet ADS einen Artikel im Januar und Scopus denselben Artikel im Februar, zählt er im Februar als abgerufener Datensatz. Sein Erstfund liegt im Januar.
+
+## Die PRISMA-Flussdiagramme lesen
+
+| Ein Suchlauf in Datenbanken | Ein Projekt mit importierten Literaturhinweisen |
+| --- | --- |
+| [![Flussdiagramm eines Suchlaufs mit 5.722 Treffern und 1.230 eindeutigen Datensätzen](samples/img/simple_p3.png)](samples/simple/report.pdf) | [![Projektflussdiagramm mit acht zusätzlichen Nachweisen aus der Zitationssuche](samples/img/project_prisma.png)](samples/project/report.pdf) |
+
+Im Beispiel meldeten die Datenbanken für alle Anfragen zusammen **5.722 Treffer**. Innerhalb der Abrufgrenzen erhielt Librarian **1.325 Datensätze**. Nach der Filterung nach Publikationsquelle und dem Entfernen von Dubletten standen **1.230 eindeutige Datensätze** zum Screening bereit. Im Projektdiagramm kommen **acht Literaturhinweise** aus der Zitationssuche hinzu. Ein Klick auf eine Abbildung öffnet den vollständigen Beispielbericht als PDF.
+
+Im Beispiel dient die Zahl der eindeutigen Datensätze als vorläufige Screeningzahl. Tragen Sie Ihre tatsächlichen Screening-, Ausschluss- und Einschlusszahlen für einen Lauf in `prisma.json` oder für das Projekt in `screening.json` ein und erzeugen Sie den Bericht erneut. Die PRISMA-S-Checkliste dokumentiert die Durchführung der Suche. [PRISMA-2020-Flussdiagramme](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [PRISMA-S-Leitfaden](https://www.prisma-statement.org/prisma-search)
 
 ## Weiterlesen
 

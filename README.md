@@ -20,6 +20,22 @@ Open the HTML report in the directory printed by the last command. In `lit/runs/
 
 For your own review, copy `queries.example.json`, edit its terms, and pass the copy with `--queries`. Select your databases with `--backends`. Use the same `--outdir` across searches and imports for that project.
 
+## How a review grows
+
+A query block groups synonyms with OR and joins concepts with AND. Choose the databases that cover your field. Librarian translates the block for each database and archives the exact query it sent. Researchers and students can run the scripts themselves or give their agent the same project folder and search instructions.
+
+Keep the folder when you return to the question. You can add another search or import a colleague’s references with their origin and date. A project update uses the earliest recorded appearance of each reference. If ADS found a paper in January and Scopus finds it again in February, it counts as a February retrieval and a January discovery.
+
+## Reading the PRISMA figures
+
+| One search run across databases | A project with imported references |
+| --- | --- |
+| [![Sample run flow showing 5,722 database hits and 1,230 unique records](samples/img/simple_p3.png)](samples/simple/report.pdf) | [![Sample project flow showing eight additional records from citation searching](samples/img/project_prisma.png)](samples/project/report.pdf) |
+
+In the single-run example, the databases reported **5,722 hits** across the queries. Librarian retrieved **1,325 records** within the search limits. After venue filtering and deduplication, **1,230 unique records** were available for screening. The project figure also shows **eight references** found through citation searching. Select either figure to read the full sample PDF.
+
+The sample uses the unique-record count as a provisional screened total. Enter your actual screening, exclusion and inclusion figures in `prisma.json` for a run or `screening.json` for a project, then regenerate the report. The accompanying PRISMA-S checklist records how the search was conducted. [PRISMA 2020 flow diagrams](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [PRISMA-S guidance](https://www.prisma-statement.org/prisma-search)
+
 ## Where to go next
 
 - [Researcher’s manual](docs/USER_MANUAL.md) ([HTML](docs/USER_MANUAL.html) · [PDF](docs/USER_MANUAL.pdf)) · [Worked search](docs/WALKTHROUGH.md)

@@ -14,6 +14,7 @@ Report defects or propose a contribution in an [issue](https://github.com/fabioc
 ```sh
 python tests/test_librarian.py
 python tests/test_run_archives.py -v
+python -m unittest discover -s tests -p "test_project*.py" -v
 python tests/test_githubify_conformance.py -v
 python -m pyflakes .
 ```

@@ -3,7 +3,7 @@ title: "scitech-librarian — Manuel utilisateur"
 subtitle: "version 3.6.1"
 date: "2026-09-07"
 lang: "fr"
-source-digest: "9c85fc297ec042b2"
+source-digest: "7c0265a85d3bfbbb"
 ---
 
 [English](USER_MANUAL.md) · [Português (Brasil)](USER_MANUAL.pt-BR.md) · [Español](USER_MANUAL.es.md) · [Deutsch](USER_MANUAL.de.md) · **Français**
@@ -42,11 +42,11 @@ python librarian.py --queries queries.json --blocks SOLAR --backends arxiv --lim
 
 # 3. Retrouver les éléments de preuve
 
-Ouvrez le répertoire indiqué à la fin de l’exécution. Consultez `queries.json` pour les requêtes envoyées, `counts.json` pour les décomptes et `errors.json` pour les échecs. `records/` contient les notices récupérées après filtrage des sources. Les notices écartées figurent, le cas échéant, dans `junk.json`. Ouvrez `all_records.ris` dans Zotero, Mendeley ou EndNote.
+Dans le dossier indiqué en fin de recherche, `queries.json` contient les requêtes envoyées, `counts.json` les résultats chiffrés et `errors.json` les erreurs. Les notices conservées figurent dans `records/`, celles écartées dans `junk.json` si ce fichier existe. Importez `all_records.ris` dans Zotero, Mendeley ou EndNote.
 
-Dans la version de développement, `meta.json` conserve un identifiant composé d’un horodatage et d’un UUID. Le nom complet du dossier identifie l’exécution même après déplacement du projet. Les anciennes archives identifiées par le seul horodatage restent lisibles. Dans `counts_history.csv`, `timestamp` indique le début et `run_id` distingue les recherches simultanées.
+Dans la version de développement, `meta.json` contient l’horodatage et l’UUID de la recherche. Le nom du dossier reste son identifiant après déplacement. Les anciennes archives restent lisibles. Dans `counts_history.csv`, `timestamp` indique le début et `run_id` distingue les recherches simultanées.
 
-Si l’écriture de l’historique échoue, corrigez le problème signalé. Remplacez `RUN_DIR` ci-dessous par le chemin de l’archive. La commande lit les décomptes enregistrés hors ligne et peut être répétée.
+En cas d’échec, corrigez l’erreur signalée puis remplacez `RUN_DIR` par le dossier de la recherche. Cette commande peut relire plusieurs fois les décomptes hors ligne.
 
 ```sh
 python librarian.py --publish-history RUN_DIR
@@ -54,7 +54,9 @@ python librarian.py --publish-history RUN_DIR
 
 # 4. Ajouter une source externe
 
-Exportez des données RIS, BibTeX, CSV ou JSON depuis votre logiciel bibliographique. Attribuez un `--name` distinct à chaque import. La réutilisation d’un nom peut écraser des données antérieures. Utilisez `--method citation` pour une bibliographie et `--method database` pour un export de base. `project.py status` affiche les sources du projet.
+Importez un fichier RIS, BibTeX, CSV ou JSON. Chaque import conserve ses originaux sous un identifiant propre, même si le nom de source (`--name`) est réutilisé. Précisez `--method citation` pour une bibliographie ou `--method database` pour une base. `project.py status` affiche les identifiants.
+
+Reliez les exports d’une même recherche avec `--same-search-as ID` pour compter une fois les fichiers identiques. Signalez une correction avec `--supersedes ID --who NAME`. Les deux originaux restent disponibles.
 
 ```sh
 python project.py ingest references.ris --name references-01 --method citation
@@ -67,13 +69,16 @@ Pour Web of Science, `wos` utilise une clé autorisée de l’API Starter. En re
 
 Utilisez `--latest` pour la dernière recherche automatisée et `--project` pour regrouper les recherches et les sources manuelles retenues. Les niveaux sont `simple`, `intermediate` et `full`. Les formats disponibles sont Markdown, HTML, texte, LaTeX et PDF. `--lang` fixe la langue du rapport. Les notices et les requêtes conservent leur texte original.
 
+La mise à jour de février liste les références apparues ce mois-là pour la première fois dans le projet, imports manuels compris. Le total récupéré inclut les notices retrouvées en février.
+
 ```sh
 python report.py --latest --level simple --format md
 python report.py --project --level intermediate --format html pdf
+python report.py --project --since 2026-02-01 --until 2026-02-28 --diff
 ```
 
-Consignez les effectifs de sélection observés dans `prisma.json` pour une exécution ou `screening.json` pour le projet, puis régénérez le rapport. L’effectif examiné par défaut peut correspondre au nombre de notices uniques. Vérifiez-le à partir des décisions de sélection avant publication. Avec un filtre de date, `--diff` peut compter à nouveau des notices déjà repérées. Vérifiez la première occurrence dans l’ensemble de l’archive.
+Consignez les effectifs de sélection observés dans `prisma.json` pour une exécution ou `screening.json` pour le projet, puis régénérez le rapport. L’effectif examiné par défaut peut correspondre au nombre de notices uniques. Vérifiez-le à partir des décisions de sélection avant publication.
 
-Utilisez `project.py oa` avec `CONTACT_EMAIL` pour obtenir des liens en accès ouvert. `journals.py fetch` récupère les indicateurs de revues. Vous pouvez aussi importer des données JCR sous licence. Précisez le fournisseur et l’année de chaque valeur citée.
+Pour les liens en accès ouvert, utilisez `project.py oa` avec `CONTACT_EMAIL`. Pour les indicateurs, utilisez `journals.py fetch` ou importez les données JCR sous licence. Citez la source et l’année.
 
 [Référence des commandes et fichiers](../AGENTS.md) · [Import JCR](JCR_IMPORT.md) · [Exemple de recherche](WALKTHROUGH.md) · [Limites connues](CODE_REVIEW_v3.6.1.md)

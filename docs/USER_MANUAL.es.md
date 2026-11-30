@@ -3,7 +3,7 @@ title: "scitech-librarian — Manual del usuario"
 subtitle: "versión 3.6.1"
 date: "2026-09-07"
 lang: "es"
-source-digest: "9c85fc297ec042b2"
+source-digest: "7c0265a85d3bfbbb"
 ---
 
 [English](USER_MANUAL.md) · [Português (Brasil)](USER_MANUAL.pt-BR.md) · **Español** · [Deutsch](USER_MANUAL.de.md) · [Français](USER_MANUAL.fr.md)
@@ -54,7 +54,9 @@ python librarian.py --publish-history RUN_DIR
 
 # 4. Añade una fuente externa
 
-Exporta RIS, BibTeX, CSV o JSON desde el gestor bibliográfico. Asigna un `--name` distinto a cada importación. Reutilizar un nombre puede sobrescribir evidencias anteriores. Usa `--method citation` para una lista de referencias y `--method database` para una exportación de base de datos. `project.py status` muestra las fuentes del proyecto.
+Exporta RIS, BibTeX, CSV o JSON desde tu gestor bibliográfico. `--name` identifica la fuente. Cada importación recibe un ID permanente y conserva sus archivos originales aunque se repita el nombre. Usa `--method citation` para una bibliografía o `--method database` para una exportación de base de datos. Consulta el ID con `project.py status`.
+
+Para otra exportación de la misma búsqueda, usa `--same-search-as ID`. Los archivos idénticos de esa búsqueda cuentan una vez en el total recuperado. Para registrar una corrección, usa `--supersedes ID --who NAME`. Se conservan ambos originales.
 
 ```sh
 python project.py ingest references.ris --name references-01 --method citation
@@ -67,12 +69,15 @@ Para Web of Science, `wos` utiliza una clave autorizada de la API Starter. En un
 
 Usa `--latest` para la búsqueda automática más reciente o `--project` para combinar ejecuciones y fuentes manuales incluidas. Los niveles son `simple`, `intermediate` y `full`. Hay salida en Markdown, HTML, texto, LaTeX y PDF. `--lang` selecciona el idioma del informe. Los registros y consultas conservan el texto original.
 
+La actualización siguiente muestra las referencias cuya primera aparición en todo el proyecto fue en febrero. El total recuperado incluye los registros localizados de nuevo ese mes. Una importación manual anterior también establece la fecha del primer hallazgo.
+
 ```sh
 python report.py --latest --level simple --format md
 python report.py --project --level intermediate --format html pdf
+python report.py --project --since 2026-02-01 --until 2026-02-28 --diff
 ```
 
-Anota los totales de cribado observados en `prisma.json` para una ejecución o `screening.json` para el proyecto y regenera el informe. El total cribado por defecto puede corresponder a los registros únicos. Compruébalo con las decisiones de cribado antes de publicar. Con filtros de fecha, `--diff` puede contar registros repetidos como nuevos. Verifica su primera aparición en todo el archivo del proyecto.
+Anota los totales de cribado observados en `prisma.json` para una ejecución o `screening.json` para el proyecto y regenera el informe. El total cribado por defecto puede corresponder a los registros únicos. Compruébalo con las decisiones de cribado antes de publicar.
 
 Usa `project.py oa` con `CONTACT_EMAIL` para obtener enlaces de acceso abierto. Usa `journals.py fetch` para consultar métricas de revistas o importa datos JCR con licencia. Indica el proveedor y el año al citar un valor.
 

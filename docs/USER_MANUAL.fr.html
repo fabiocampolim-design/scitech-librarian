@@ -155,31 +155,34 @@ suffit pas à établir une lacune dans la littérature.</p>
 <span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--queries</span> queries.json <span class="at">--blocks</span> SOLAR <span class="at">--backends</span> arxiv <span class="at">--limit</span> 50</span></code></pre></div>
 <h1 id="retrouver-les-éléments-de-preuve">3. Retrouver les éléments de
 preuve</h1>
-<p>Ouvrez le répertoire indiqué à la fin de l’exécution. Consultez
-<code>queries.json</code> pour les requêtes envoyées,
-<code>counts.json</code> pour les décomptes et <code>errors.json</code>
-pour les échecs. <code>records/</code> contient les notices récupérées
-après filtrage des sources. Les notices écartées figurent, le cas
-échéant, dans <code>junk.json</code>. Ouvrez
-<code>all_records.ris</code> dans Zotero, Mendeley ou EndNote.</p>
-<p>Dans la version de développement, <code>meta.json</code> conserve un
-identifiant composé d’un horodatage et d’un UUID. Le nom complet du
-dossier identifie l’exécution même après déplacement du projet. Les
-anciennes archives identifiées par le seul horodatage restent lisibles.
+<p>Dans le dossier indiqué en fin de recherche,
+<code>queries.json</code> contient les requêtes envoyées,
+<code>counts.json</code> les résultats chiffrés et
+<code>errors.json</code> les erreurs. Les notices conservées figurent
+dans <code>records/</code>, celles écartées dans <code>junk.json</code>
+si ce fichier existe. Importez <code>all_records.ris</code> dans Zotero,
+Mendeley ou EndNote.</p>
+<p>Dans la version de développement, <code>meta.json</code> contient
+l’horodatage et l’UUID de la recherche. Le nom du dossier reste son
+identifiant après déplacement. Les anciennes archives restent lisibles.
 Dans <code>counts_history.csv</code>, <code>timestamp</code> indique le
 début et <code>run_id</code> distingue les recherches simultanées.</p>
-<p>Si l’écriture de l’historique échoue, corrigez le problème signalé.
-Remplacez <code>RUN_DIR</code> ci-dessous par le chemin de l’archive. La
-commande lit les décomptes enregistrés hors ligne et peut être
-répétée.</p>
+<p>En cas d’échec, corrigez l’erreur signalée puis remplacez
+<code>RUN_DIR</code> par le dossier de la recherche. Cette commande peut
+relire plusieurs fois les décomptes hors ligne.</p>
 <div class="sourceCode" id="cb4"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--publish-history</span> RUN_DIR</span></code></pre></div>
 <h1 id="ajouter-une-source-externe">4. Ajouter une source externe</h1>
-<p>Exportez des données RIS, BibTeX, CSV ou JSON depuis votre logiciel
-bibliographique. Attribuez un <code>--name</code> distinct à chaque
-import. La réutilisation d’un nom peut écraser des données antérieures.
-Utilisez <code>--method citation</code> pour une bibliographie et
-<code>--method database</code> pour un export de base.
-<code>project.py status</code> affiche les sources du projet.</p>
+<p>Importez un fichier RIS, BibTeX, CSV ou JSON. Chaque import conserve
+ses originaux sous un identifiant propre, même si le nom de source
+(<code>--name</code>) est réutilisé. Précisez
+<code>--method citation</code> pour une bibliographie ou
+<code>--method database</code> pour une base.
+<code>project.py status</code> affiche les identifiants.</p>
+<p>Reliez les exports d’une même recherche avec
+<code>--same-search-as ID</code> pour compter une fois les fichiers
+identiques. Signalez une correction avec
+<code>--supersedes ID --who NAME</code>. Les deux originaux restent
+disponibles.</p>
 <div class="sourceCode" id="cb5"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py ingest references.ris <span class="at">--name</span> references-01 <span class="at">--method</span> citation</span>
 <span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py status</span></code></pre></div>
 <p>Pour Web of Science, <code>wos</code> utilise une clé autorisée de
@@ -195,21 +198,22 @@ manuelles retenues. Les niveaux sont <code>simple</code>,
 sont Markdown, HTML, texte, LaTeX et PDF. <code>--lang</code> fixe la
 langue du rapport. Les notices et les requêtes conservent leur texte
 original.</p>
+<p>La mise à jour de février liste les références apparues ce mois-là
+pour la première fois dans le projet, imports manuels compris. Le total
+récupéré inclut les notices retrouvées en février.</p>
 <div class="sourceCode" id="cb6"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--latest</span> <span class="at">--level</span> simple <span class="at">--format</span> md</span>
-<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span></code></pre></div>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
+<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
 <p>Consignez les effectifs de sélection observés dans
 <code>prisma.json</code> pour une exécution ou
 <code>screening.json</code> pour le projet, puis régénérez le rapport.
 L’effectif examiné par défaut peut correspondre au nombre de notices
 uniques. Vérifiez-le à partir des décisions de sélection avant
-publication. Avec un filtre de date, <code>--diff</code> peut compter à
-nouveau des notices déjà repérées. Vérifiez la première occurrence dans
-l’ensemble de l’archive.</p>
-<p>Utilisez <code>project.py oa</code> avec <code>CONTACT_EMAIL</code>
-pour obtenir des liens en accès ouvert. <code>journals.py fetch</code>
-récupère les indicateurs de revues. Vous pouvez aussi importer des
-données JCR sous licence. Précisez le fournisseur et l’année de chaque
-valeur citée.</p>
+publication.</p>
+<p>Pour les liens en accès ouvert, utilisez <code>project.py oa</code>
+avec <code>CONTACT_EMAIL</code>. Pour les indicateurs, utilisez
+<code>journals.py fetch</code> ou importez les données JCR sous licence.
+Citez la source et l’année.</p>
 <p><a href="../AGENTS.md">Référence des commandes et fichiers</a> · <a href="JCR_IMPORT.md">Import JCR</a> · <a href="WALKTHROUGH.md">Exemple
 de recherche</a> · <a href="CODE_REVIEW_v3.6.1.md">Limites
 connues</a></p>
