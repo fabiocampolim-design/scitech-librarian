@@ -9,7 +9,7 @@ Keep credentials, queries and research exports in the researcher's workspace. Us
 | Task | `librarian.py` options |
 | --- | --- |
 | Select the query and its sources | `--queries FILE`, `--blocks ID ...`, `--backends NAME ...`, `--skip NAME ...` |
-| Inspect configuration or test live access | `--list`, `--selftest` |
+| Inspect configuration or test live access | `--list`, `--selftest --backends NAME ...` (or the project’s approved sources). Add `--pdfs` to test Unpaywall. |
 | Retrieve counts or limit records per block and provider | `--counts-only`, `--limit N`, `--timeout SECONDS` |
 | Retain records normally discarded by the venue filter | `--keep-junk` |
 | Look up open-access links with Unpaywall | `--pdfs`, optionally `--pdf-blocks ID ...` |
@@ -32,7 +32,7 @@ The default research directory is `lit/` under the working directory. A project 
 | `alias OLD NEW` | Map a renamed query block. |
 | `oa [--members ID ...]` | Look up open-access links for saved records. |
 
-For a manual Web of Science export, run `python wos_manual.py prep --queries FILE`. Follow the generated checklist, use `walk` for guided entry, and `ingest` for the exported RIS. Start a distinct search with `walk --new-search` when repeating a query. `status` shows progress.
+For a manual Web of Science export, run `python wos_manual.py prep --queries FILE`. Follow the generated checklist, use `walk` for guided entry, and `ingest` for the exported RIS. Start a distinct search with `walk --new-search` when repeating a query. `status` lists the saved search IDs. Use `ingest --search-id ID` to import an earlier session.
 
 If an earlier import has blank CSV titles or a truncated RIS abstract, use its archived original for a corrective import. Link the correction with `--supersedes` and record the reviewer with `--who`. To use just the correction in reports, exclude the earlier import after checking the new records.
 
@@ -69,7 +69,7 @@ Counts from different databases depend on their coverage and query grammar. A re
 | `runs/<run-id>/` | `blocks.json`, exact queries, selected provider definitions in `backends.json`, `state.json`, counts, per-page evidence under `pages/`, errors, Unpaywall results in `oa.json` when requested, retrieved records, combined exports, run metadata and log |
 | `manual/<import-id>/` | `originals/` preserves the input files. `records.json` contains parsed rows. `source.json` records acquisition details, file hashes and links to related imports. Older named directories remain readable |
 | `project.json` | Labels, member exclusions, block aliases and report defaults |
-| `counts_history.csv` | `timestamp,block,backend,count,run_id` on the development branch. Older four-column rows retain timestamp IDs. |
+| `counts_history.csv` | `timestamp,block,backend,count,run_id` for current archives. Older four-column rows retain timestamp IDs. |
 | `prisma.json` in a run, `screening.json` at project level | Researcher-supplied screening totals |
 | `journals/metrics.json`, `reports/`, `logs/` | Saved metrics, project reports and invocation logs |
 

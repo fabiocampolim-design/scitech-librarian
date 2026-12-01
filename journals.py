@@ -34,7 +34,7 @@ jcr        Clarivate's Journal Impact Factor is proprietary and has no free
            import-csv --provider jcr_if.
 
 Metric names used everywhere (reports, --min-metric):
-  openalex_2yr  openalex_h  scopus_citescore  sjr  snip  scimago_h  jcr_if
+  openalex_2yr  openalex_h  scopus_citescore  sjr  scopus_sjr  scimago_sjr  snip  scimago_h  jcr_if
   plus any --provider name you import.
 
 Stdlib only.
@@ -64,6 +64,7 @@ from project import (add_common_args, close_logging, load_project, member_record
 
 METRICS = {"openalex_2yr": "OpenAlex 2-yr mean citedness", "openalex_h": "OpenAlex h-index",
            "scopus_citescore": "Scopus CiteScore", "sjr": "SCImago Journal Rank",
+           "scimago_sjr": "SJR from SCImago", "scopus_sjr": "SJR from Scopus",
            "snip": "Scopus SNIP", "scimago_h": "SCImago H index", "jcr_if": "JCR Impact Factor"}
 PROVIDERS = ("openalex", "scopus")
 
@@ -169,15 +170,49 @@ def _entry(store: dict, name: str, issns: list, idx: dict | None = None) -> dict
     return e
 
 
-def put(e: dict, metric: str, year, value) -> None:
-    if value is None or value == "":
-        return
+def _number(value):
     try:
-        value = float(str(value).replace(",", "."))
+        number = float(str(value).strip().replace(",", "."))
     except ValueError:
+        return None
+    return round(number, 3) if math.isfinite(number) else None
+
+
+def put(e: dict, metric: str, year, value, quartile="") -> None:
+    number = _number(value)
+    if number is None or year is None:
         return
-    if math.isfinite(value):
-        e["metrics"].setdefault(metric, {})[str(year)] = round(value, 3)
+    year = str(year)
+    e["metrics"].setdefault(metric, {})[year] = number
+    if quartile:
+        e.setdefault("quartiles", {}).setdefault(metric, {})[year] = quartile
+    else:
+        e.get("quartiles", {}).get(metric, {}).pop(year, None)
+
+
+def _put_sjr(entry, provider, year, value, quartile=""):
+    if year is None or _number(value) is None:
+        return
+    year = str(year)
+    metrics = entry["metrics"]
+    existing = metrics.get("sjr", {}).get(year)
+    if existing is not None and all(year not in metrics.get(key, {}) for key in ("scimago_sjr", "scopus_sjr")):
+        # Older stores shared one SJR slot. Only attribute it when the recorded
+        # supplier is unambiguous, and retain unattributed observations separately.
+        suppliers = entry.get("fetched", {}).keys() & {"scimago", "scopus", "sjr"}
+        old_key = "legacy_sjr"
+        if suppliers == {"scimago"}:
+            old_key = "scimago_sjr"
+        elif suppliers == {"scopus"}:
+            old_key = "scopus_sjr"
+        old_q = entry.get("quartiles", {}).get("sjr", {}).get(year, "")
+        put(entry, old_key, year, existing, old_q)
+    key = provider + "_sjr"
+    put(entry, key, year, value, quartile)
+    # Keep the historical selector available. A direct SCImago table has
+    # priority over the Scopus copy in the same year, regardless of arrival order.
+    if provider == "scimago" or year not in metrics.get("scimago_sjr", {}):
+        put(entry, "sjr", year, value, quartile)
 
 
 def lookup(store: dict, rec: dict, _index: dict | None = None) -> dict | None:
@@ -215,8 +250,14 @@ def metric_value(e: dict | None, metric: str):
 
 def quartile_values(e: dict, metric: str, year: str) -> tuple[str, str]:
     """The selected metric's quartile and any older, unattributed observation."""
-    return (e.get("quartiles", {}).get(metric, {}).get(year, ""),
-            e.get("quartile", {}).get(year, ""))
+    q = e.get("quartiles", {}).get(metric, {}).get(year, "")
+    legacy = e.get("quartile", {}).get(year, "")
+    mixed_legacy_sjr = (metric == "sjr" and {"scimago", "scopus"} <= e.get("fetched", {}).keys()
+                        and all(year not in e.get("metrics", {}).get(key, {})
+                                for key in ("scimago_sjr", "scopus_sjr")))
+    if q and (mixed_legacy_sjr or metric == "legacy_sjr"):
+        return "", ", ".join(dict.fromkeys(v for v in (q, legacy) if v))
+    return q, legacy
 
 
 def collect(outdir: Path) -> dict:
@@ -296,7 +337,7 @@ def apply_scopus(e: dict, src: dict) -> None:
         if norm_issn(i) and norm_issn(i) not in e["issn"]:
             e["issn"].append(norm_issn(i))
     for item in _extract(src, "SJRList.SJR") or []:
-        put(e, "sjr", item.get("@year"), item.get("$"))
+        _put_sjr(e, "scopus", item.get("@year"), item.get("$"))
     for item in _extract(src, "SNIPList.SNIP") or []:
         put(e, "snip", item.get("@year"), item.get("$"))
     for yi in _extract(src, "citeScoreYearInfoList.citeScoreYearInfo") or []:
@@ -320,11 +361,9 @@ def import_scimago(text: str, year: str, store: dict, only: dict | None = None) 
                 and not any(norm_issn(i) in only for i in issns):
             continue
         e = _entry(store, title, issns, idx)
-        put(e, "sjr", year, row.get("SJR"))
-        put(e, "scimago_h", year, row.get("H index"))
         q = (row.get("SJR Best Quartile") or "").strip()
-        if q:
-            e["quartiles"].setdefault("sjr", {})[str(year)] = q
+        _put_sjr(e, "scimago", year, row.get("SJR"), q)
+        put(e, "scimago_h", year, row.get("H index"))
         e["fetched"]["scimago"] = time.strftime("%Y-%m-%d")
         n += 1
     return n
@@ -334,31 +373,42 @@ def _csv_rows(text: str, must_have: str, delimiter: str = ",") -> csv.DictReader
     """DictReader that starts at the header line containing `must_have` --
     JCR and other exports put title/date lines before the table -- and
     ignores a BOM."""
-    lines = text.lstrip("\ufeff").splitlines()
-    start = next((i for i, ln in enumerate(lines) if must_have.lower() in ln.lower()), 0)
-    rd = csv.DictReader(io.StringIO("\n".join(lines[start:])), delimiter=delimiter)
-    rd.fieldnames = [f.strip().strip('"') for f in (rd.fieldnames or [])]
-    return rd
+    if len(delimiter) != 1:
+        raise ValueError("CSV delimiter must be one character")
+    stream = io.StringIO(text.lstrip("\ufeff"), newline="")
+    for row in csv.reader(stream, delimiter=delimiter):
+        names = [cell.strip() for cell in row]
+        if any(name.casefold() == must_have.casefold() for name in names):
+            return csv.DictReader(stream, fieldnames=names, delimiter=delimiter)
+    raise ValueError(f"missing CSV column {must_have!r}")
 
 
 def import_csv(text: str, provider: str, year: str, store: dict, name_col: str,
                value_col: str, issn_col: str = "", delimiter: str = ",",
                quartile_col: str = "") -> int:
     rd = _csv_rows(text, name_col, delimiter)
-    n = 0
-    idx = alias_index(store)
+    for col in (name_col, value_col, issn_col, quartile_col):
+        if col and rd.fieldnames.count(col) != 1:
+            raise ValueError(f"missing or ambiguous CSV column {col!r}")
+    pending = []
     for row in rd:
         title = (row.get(name_col) or "").strip()
-        if not title:
+        value = (row.get(value_col) or "").strip()
+        if not title or not value:
             continue
-        issns = [x.strip() for x in (row.get(issn_col) or "").split(",")] if issn_col else []
+        if _number(value) is None:
+            raise ValueError(f"data row {rd.line_num}: invalid number {value!r} in column {value_col!r}")
+        issns = [i.strip() for i in (row.get(issn_col) or "").split(",")] if issn_col else []
+        pending.append((title, value, issns, (row.get(quartile_col) or "").strip()))
+    idx = alias_index(store)
+    for title, value, issns, quartile in pending:
         e = _entry(store, title, issns, idx)
-        put(e, provider, year, row.get(value_col))
-        if quartile_col and (row.get(quartile_col) or "").strip():
-            e["quartiles"].setdefault(provider, {})[str(year)] = row[quartile_col].strip()
+        if provider in ("scimago_sjr", "scopus_sjr"):
+            _put_sjr(e, provider.split("_")[0], year, value, quartile)
+        else:
+            put(e, provider, year, value, quartile)
         e["fetched"][provider] = time.strftime("%Y-%m-%d")
-        n += 1
-    return n
+    return len(pending)
 
 
 def import_jcr(text: str, store: dict, year: str = "") -> tuple:
@@ -368,31 +418,37 @@ def import_jcr(text: str, store: dict, year: str = "") -> tuple:
     name unless given."""
     rd = _csv_rows(text, "Journal name")
     cols = rd.fieldnames or []
-    jif = next((c for c in cols if re.fullmatch(r"\d{4} JIF", c.strip())), None)
-    if jif is None:
-        jif = next((c for c in cols if "JIF" in c and "Quartile" not in c and "5 Year" not in c
-                    and "Percentile" not in c and "Rank" not in c), None)
-    if jif is None:
-        raise ValueError(f"no JIF column in {cols}")
-    m = re.match(r"(\d{4})", jif.strip())
-    yr = year or (m.group(1) if m else time.strftime("%Y"))
+    dated = [c for c in cols if re.fullmatch(r"\d{4} JIF", c, re.I)]
+    if year and not re.fullmatch(r"\d{4}", str(year)):
+        raise ValueError("--year must be the four-digit JIF year")
+    if dated:
+        matches = [c for c in dated if not year or c[:4] == str(year)]
+        if len(matches) != 1:
+            raise ValueError(f"choose a matching --year for the JIF columns: {', '.join(dated)}")
+        jif = matches[0]
+        yr = jif[:4]
+    else:
+        matches = [c for c in cols if c.casefold() == "jif"]
+        if len(matches) != 1:
+            raise ValueError(f"no unambiguous JIF column in {cols}")
+        if not year:
+            raise ValueError("undated JIF column: supply the verified publication metric year with --year")
+        jif, yr = matches[0], str(year)
     name_col = next(c for c in cols if c.lower() == "journal name")
     issn_cols = [c for c in cols if c.upper() in ("ISSN", "EISSN")]
-    # A JCR export may also contain JCI quartiles or JIFs from other years.
     q_cols = {c.casefold(): c for c in cols}
-    jif_year = m.group(1) if m else yr
-    q_col = q_cols.get(f"{jif_year} jif quartile") or q_cols.get("jif quartile")
+    q_col = q_cols.get(f"{yr} jif quartile")
+    if not q_col and len(dated) <= 1:
+        q_col = q_cols.get("jif quartile")
     n = 0
     idx = alias_index(store)
     for row in rd:
         title = (row.get(name_col) or "").strip()
-        if not title or not re.match(r"\d", (row.get(jif) or "").strip()):
+        if not title or _number(row.get(jif)) is None:
             continue                     # trailer lines ("Copyright ... Clarivate") and blanks
         issns = [row.get(c, "") for c in issn_cols if (row.get(c) or "").strip() not in ("", "N/A")]
         e = _entry(store, title.title() if title.isupper() else title, issns, idx)
-        put(e, "jcr_if", yr, row.get(jif))
-        if q_col and (row.get(q_col) or "").strip():
-            e["quartiles"].setdefault("jcr_if", {})[str(yr)] = row[q_col].strip()
+        put(e, "jcr_if", yr, row[jif], (row.get(q_col) or "").strip())
         e["fetched"]["jcr"] = time.strftime("%Y-%m-%d")
         n += 1
     return n, yr
@@ -531,7 +587,7 @@ def main() -> int:
     s.add_argument("--delimiter", default=",")
     s = sub.add_parser("import-jcr", help="import a Journal Citation Reports download (CSV)")
     s.add_argument("files", nargs="+")
-    s.add_argument("--year", default="", help="JIF year (default: read from the '<year> JIF' column)")
+    s.add_argument("--year", default="", help="JIF year (required for undated or multi-year JIF tables)")
     s = sub.add_parser("list", help="journals seen in the directory and their metrics")
     s.add_argument("--missing", default="", metavar="METRIC",
                    help="only journals without this metric (e.g. jcr_if): the manual look-up list")

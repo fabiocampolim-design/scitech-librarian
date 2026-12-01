@@ -4,6 +4,10 @@ All notable changes to scitech-librarian. Dates are release dates.
 
 ## Unreleased
 
+- Searches retain usable evidence when optional open-access lookup fails. Access checks use the selected providers and explain possible credential, entitlement and institutional VPN problems.
+- Imports validate bibliographic fields before publication. CSL-JSON and RIS round-trips preserve identity, and duplicate references retain corroborating bibliographic and open-access information.
+- Project drafts identify damaged evidence, distinguish cross-route duplicates and flag contradictory screening totals. Multi-year JCR imports and SJR values keep their source and year.
+
 - Each manual import preserves its original files under a permanent action ID. Explicitly linked imports of an identical export from one search count once in retrieval totals.
 - Project updates report first discoveries across archived searches and imports. A previously seen reference still contributes to retrieval totals when a later search finds it again.
 - Restored the single-run and project PRISMA figures to all five README editions, with a guide to interpreting their counts.

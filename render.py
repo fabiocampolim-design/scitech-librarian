@@ -63,9 +63,14 @@ def _flow_boxes(pn: dict) -> list[tuple[str, list[str]]]:
                      _("Reports of included studies (n = {n})", n=m(pn["reports_included"]))]),
     ]
     if pn.get("other_by"):
+        other = [_("Records identified via other methods"), _("(n = {n})", n=m(pn["other"]))]
+        other.extend(f"{k}: {m(v)}" for k, v in pn["other_by"].items())
+        if "other_only" in pn:
+            other.extend([_("Within-route duplicates (n = {n})", n=m(pn["other_duplicates"])),
+                          _("Also found in databases (n = {n})", n=m(pn["cross_route"])),
+                          _("Unique to this route (n = {n})", n=m(pn["other_only"]))])
         boxes += [
-            ("ot-id", [_("Records identified via other methods"), _("(n = {n})", n=m(pn["other"]))]
-                      + [f"{k}: {m(v)}" for k, v in pn["other_by"].items()]),
+            ("ot-id", other),
             ("ot-sought", [_("Reports sought for retrieval (n = {n})", n=m(pn["other_sought"])),
                            _("not retrieved (n = {n})", n=m(pn["other_not_retrieved"]))]),
             ("ot-assessed", [_("Reports assessed for eligibility (n = {n})", n=m(pn["other_assessed"]))]
@@ -479,18 +484,37 @@ def _tex_table(headers, rows) -> str:
 # PDF: LaTeX -> pandoc -> built-in text writer
 # ---------------------------------------------------------------------------
 
-def _pdf_builtin(text: str, path: Path) -> None:
+def _pdf_builtin(text: str, path: Path, *, unicode_source: Path | None = None) -> None:
     """Minimal stdlib PDF: Courier 8pt, wrapped monospaced text, page breaks.
     Ugly but dependency-free -- the guarantee that --format pdf never fails."""
+    try:
+        text.encode("cp1252")
+    except UnicodeEncodeError:
+        if unicode_source is None:
+            # Preserve any existing, unrelated text report alongside the PDF.
+            unicode_source = path.with_suffix(".txt")
+            suffix = 1
+            while True:
+                try:
+                    with unicode_source.open("x", encoding="utf-8") as output:
+                        output.write(text)
+                    break
+                except FileExistsError:
+                    if unicode_source.read_bytes() == text.encode("utf-8"):
+                        break
+                    suffix += 1
+                    unicode_source = path.with_name(f"{path.stem}.unicode-{suffix}.txt")
+        notice = ("This PDF uses U+ codes for characters outside its built-in font. "
+                  f"Original Unicode text: {unicode_source.name}")
+        text = notice + "\n\n" + text
+        supported = set(bytes(range(256)).decode("cp1252", errors="ignore"))
+        text = "".join(ch if ch in supported else f"[U+{ord(ch):04X}]" for ch in text)
     lines = [w for ln in text.splitlines() for w in (textwrap.wrap(ln, 100,
              replace_whitespace=False, drop_whitespace=False) or [""])]
     per_page = 70
     pages = [lines[i:i + per_page] for i in range(0, max(len(lines), 1), per_page)]
 
     def esc(s):
-        # cp1252 = WinAnsiEncoding (the font's declared encoding): dashes,
-        # curly quotes, ellipsis, oe ligature survive; the rest becomes '?'
-        s = s.encode("cp1252", "replace").decode("cp1252")
         return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
     objs = []

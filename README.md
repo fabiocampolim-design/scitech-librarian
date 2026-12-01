@@ -6,7 +6,7 @@ Search scholarly databases, save the query sent to each one, and return to the s
 
 ## Run your first search
 
-Use Python 3.9 or newer. This example retrieves up to five arXiv records for the solar-cell block in the supplied query file. Run the commands from a terminal.
+With Python 3.9 or newer, run these commands in a terminal to retrieve up to five arXiv records about solar cells. This example needs no API key.
 
 ```sh
 git clone https://github.com/fabiocampolim-design/scitech-librarian
@@ -19,6 +19,20 @@ python report.py --project --format html
 Open the HTML report in the directory printed by the last command. In `lit/runs/`, each search keeps its query strings, counts and retrieved records. Open `all_records.ris` in your reference manager.
 
 For your own review, copy `queries.example.json`, edit its terms, and pass the copy with `--queries`. Select your databases with `--backends`. Use the same `--outdir` across searches and imports for that project.
+
+### Configure keys and check access
+
+For a keyed database, copy the [credential template](.env.example) to `.env` beside `librarian.py`. Use `cp .env.example .env` on macOS/Linux or `Copy-Item .env.example .env` in PowerShell. Open the private copy and fill only the services you use. For example, replace the placeholders below. Existing environment variables take precedence. The template links to the providers’ key pages.
+
+```dotenv
+SCOPUS_API_KEY=your-scopus-key
+WOS_STARTER_KEY=your-web-of-science-key
+ADS_TOKEN=your-nasa-ads-token
+OPENALEX_API_KEY=your-openalex-key
+CONTACT_EMAIL=you@example.org
+```
+
+Check the selected provider before a search, for example with `python librarian.py --selftest --backends scopus`. If your subscription requires campus access, connect to your institution’s VPN first. Librarian reports missing keys, access refusals and network failures. It cannot detect whether your VPN is connected. A refusal can also indicate an invalid key or missing API entitlement.
 
 ## How a review grows
 
@@ -40,7 +54,7 @@ The sample uses the unique-record count as a provisional screened total. New rep
 
 - [Researcher’s manual](docs/USER_MANUAL.md) ([HTML](docs/USER_MANUAL.html) · [PDF](docs/USER_MANUAL.pdf)) · [Worked search](docs/WALKTHROUGH.md)
 - [Agent instructions](SKILL.md) · [CLI](AGENTS.md)
-- [Sample project report](samples/project/report.md). The sample reports were produced by version 3.6.0.
+- [Sample project report](samples/project/report.md). The illustrated reports were produced by version 3.6.0. The [February update example](samples/project/report_diff.md) uses synthetic records.
 
 ## Roadmap
 

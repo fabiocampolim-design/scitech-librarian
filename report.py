@@ -161,11 +161,24 @@ def _validate_meta(run, meta):
     for key in ("run_id", "started", "stamp"):
         if key in meta and not isinstance(meta[key], str):
             raise ValueError(f"{path}: invalid {key}")
+    for key in ("counts_only", "keep_junk", "pdfs", "interrupted"):
+        if key in meta and not isinstance(meta[key], bool):
+            raise ValueError(f"{path}: invalid {key}")
     if "limit" in meta and (type(meta["limit"]) is not int or meta["limit"] < 0):
         raise ValueError(f"{path}: invalid limit")
     config = meta.get("backend_config", {})
     if not isinstance(config, dict) or not all(isinstance(entry, dict) for entry in config.values()):
         raise ValueError(f"{path}: invalid backend_config")
+    acquisition = meta.get("acquisition", {})
+    if not isinstance(acquisition, dict) or any(
+            not isinstance(calls, dict) or not all(isinstance(call, dict) for call in calls.values())
+            for calls in acquisition.values()):
+        raise ValueError(f"{path}: invalid acquisition settings")
+    for calls in acquisition.values():
+        for call in calls.values():
+            for key in ("effective_limit", "requested_limit", "reported_hits"):
+                if call.get(key) is not None and (type(call[key]) is not int or call[key] < 0):
+                    raise ValueError(f"{path}: invalid acquisition {key}")
 
 
 def _run_map(run, name, modern):
@@ -234,6 +247,34 @@ def _int(v) -> int | None:
         return None
 
 
+def _screening_evidence(d):
+    """Keep supplied figures intact on disk and flag contradictory stages in the draft."""
+    observed = {} if d.get("screening_scoped") else d["prisma"]
+    usable, conflicts = dict(observed), []
+    for field, bound in (("records_excluded", "records_screened"),
+                         ("reports_not_retrieved", "reports_sought"),
+                         ("reports_assessed", "reports_sought"),
+                         ("other_not_retrieved", "other_sought"),
+                         ("other_assessed", "other_sought"),
+                         ("excluded_reasons", "reports_assessed"),
+                         ("other_excluded_reasons", "other_assessed"),
+                         ("studies_included", "reports_included")):
+        supplied = observed.get(field)
+        value = sum(supplied.values()) if isinstance(supplied, dict) else supplied
+        maximum = observed.get(bound)
+        if value is not None and maximum is not None and value > maximum:
+            conflicts.append(f"{field}={value} > {bound}={maximum}")
+            usable.pop(field, None)
+    for prefix in ("reports_", "other_"):
+        assessed, missing, sought = (prefix + suffix for suffix in ("assessed", "not_retrieved", "sought"))
+        if all(usable.get(key) is not None for key in (assessed, missing, sought)):
+            if usable[assessed] + usable[missing] > usable[sought]:
+                conflicts.append(f"{assessed}={usable[assessed]} + {missing}={usable[missing]} "
+                                 f"> {sought}={usable[sought]}")
+                usable.pop(assessed)
+    return usable, conflicts
+
+
 def _history(outdir: Path) -> list | None:
     path = Path(outdir) / "counts_history.csv"
     try:
@@ -282,12 +323,6 @@ def load_run(run: Path) -> dict:
                   "date": meta.get("started") or _project._stamp_to_date(run.name)}
         for r in _project.member_records(member):
             raw.setdefault(f"{r['block']}_{r['backend']}", []).append(r)
-        # Legacy merged files may use an older matching rule. Recover the
-        # current bibliography from occurrences, preserving DOI-level OA data.
-        oa = {r["doi"].lower(): {k: r[k] for k in ("is_oa", "oa_pdf") if k in r}
-              for r in uniq if r.get("doi") and "is_oa" in r}
-        for r in chain.from_iterable(raw.values()):
-            r.update(oa.get((r.get("doi") or "").lower(), {}))
         if uniq and not raw:
             raise ValueError(f"{run / 'records'}: missing raw records for the archived bibliography")
         uniq = _project.merge(chain.from_iterable(raw.values()))
@@ -360,7 +395,7 @@ def _manual_selection(d, backends=None, blocks=None):
     counts = {n: dict(c) for n, c in d["automated_counts"].items()}
     seen, searches = set(), {}
     for m in d["members"]:
-        if m["kind"] != "manual":
+        if m["kind"] != "manual" or "manifest" in m.get("damage", {}):
             continue
         backend, src = _manual_backend(m), m["source"]
         by_block = _add_manual_rows(m, seen, raw, backends, blocks)
@@ -396,7 +431,7 @@ def _manual_selection(d, backends=None, blocks=None):
         m["identified_by_block"][block] = value
     manual_known = defaultdict(Counter)
     for m in d["members"]:
-        if m["kind"] != "manual":
+        if m["kind"] != "manual" or "manifest" in m.get("damage", {}):
             continue
         backend = _manual_backend(m)
         for block, value in m["identified_by_block"].items():
@@ -413,6 +448,28 @@ def _manual_backend(member):
     return "manual:" + (member.get("source", {}).get("name") or member["id"])
 
 
+def _extra_members(files, reserved=()):
+    """Report-only inputs have their own occurrence and source identity."""
+    date = time.strftime("%Y-%m-%d %H:%M:%S")
+    used = set(reserved)
+    for file in files or []:
+        path = Path(file).resolve()
+        ident = path.stem
+        suffix = 1
+        while ident in used:
+            suffix += 1
+            ident = f"{path.stem} ({suffix})"
+        used.add(ident)
+        recs = _project.parse_records(path)
+        _project.tag_occurrences(recs, ident + "/" + str(path))
+        for r in recs:
+            r.update(block=r.get("block") or "MANUAL", backend="manual:" + ident,
+                     member=ident, member_date=date)
+        yield {"id": ident, "kind": "manual", "path": path, "date": date,
+               "label": "given on the command line (not stored)", "method": "other",
+               "source": {"origin": str(path), "method": "other"}, "_records": recs}
+
+
 def _project_unique(records, provenance):
     """Merge the selected copies, then attach their archived discovery evidence."""
     unique = _project.merge(records)
@@ -421,6 +478,28 @@ def _project_unique(records, provenance):
         r["found_by"] = list(evidence["found_by"])
         r["first_seen"] = evidence["first_seen"]
     return unique
+
+
+def _draft_read(member, section, read, fallback, *args, **kwargs):
+    """Record the failed evidence independently of other files in this member."""
+    try:
+        return read(*args, **kwargs)
+    except (OSError, ValueError) as error:
+        member.setdefault("damage", {}).setdefault(section, []).append(str(error))
+        return fallback
+
+
+def _missing_records(member, blocks=None, backends=None):
+    damage = member.get("damage", {})
+    if "manifest" in damage:
+        return True
+    if "records" not in damage:
+        return False
+    if member["kind"] == "manual" and backends and _manual_backend(member) not in backends:
+        return False
+    pairs = member.get("damaged_pairs")
+    return (pairs is None or any((not blocks or block in blocks) and (not backends or backend in backends)
+                                 for block, backend in pairs))
 
 
 def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = False,
@@ -433,30 +512,20 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
     p = _project.load_project(outdir)
     # An exclusion or narrower report view changes retrievals, but an archived
     # occurrence still establishes when the project first encountered a paper.
-    archive = _project.members(outdir, dict(p, exclude=[]))
+    archive = _project.members(outdir, dict(p, exclude=[]), draft=True)
     if until:
         archive = [m for m in archive if m["date"][:10] <= until]
     ms = [m for m in archive if m["id"] not in p["exclude"]]
     if sources != "all":
         ms = [m for m in ms if m["kind"] == ("run" if sources == "auto" else "manual")]
     if since:
-        ms = [m for m in ms if m["date"][:10] >= since]
+        ms = [m for m in ms if m["date"][:10] >= since or (not m["date"] and m.get("damage"))]
     if latest and ms:
-        ms = ms[-1:]
-    for f in extra_records or []:
-        f = Path(f)
-        date = time.strftime("%Y-%m-%d %H:%M:%S")
+        ms = [m for m in ms[:-1] if not m["date"] and m.get("damage")] + ms[-1:]
+    for extra in _extra_members(extra_records, (m["id"] for m in archive)):
+        date = extra["date"]
         if (since and date[:10] < since) or (until and date[:10] > until):
             continue
-        recs = _project.parse_records(f)
-        _project.tag_occurrences(recs, "extra/" + str(f.resolve()))
-        for r in recs:
-            r["block"] = r.get("block") or "MANUAL"
-            r["backend"] = f"manual:{f.stem}"
-            r["member"], r["member_date"] = f.stem, date
-        extra = {"id": f.stem, "kind": "manual", "path": f, "date": date,
-                 "label": "given on the command line (not stored)", "method": "other",
-                 "source": {"origin": str(f), "method": "other"}, "_records": recs}
         ms.append(extra)
         archive.append(extra)
     aliases = p["block_aliases"]
@@ -467,8 +536,25 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
     selected_paths = {m["path"] for m in ms}
     provenance = {}
     for m in archive:
-        recs = m["_records"] if "_records" in m else _project.member_records(m, aliases)
-        dropped = _run_junk(m["path"], m["meta"]) if m["kind"] == "run" else []
+        unreadable_stems = []
+        if m.get("damage", {}).get("manifest"):
+            # Its scope or finalization cannot be verified. The file diagnostic
+            # and member identity still belong in a draft.
+            m.update(counts={}, batches=[])
+            continue
+        if "_records" in m:
+            recs = m["_records"]
+        else:
+            problems = []
+            recs = _draft_read(m, "records", _project.member_records, [], m, aliases, problems=problems)
+            if problems:
+                issues = m.setdefault("damage", {}).setdefault("records", [])
+                whole_member = bool(issues)
+                issues.extend(dict.fromkeys(msg for msg, _ in problems))
+                if not whole_member:
+                    unreadable_stems = [stem for _, stem in problems]
+        dropped = (_draft_read(m, "junk", _run_junk, [], m["path"], m["meta"])
+                   if m["kind"] == "run" else [])
         for r in chain(recs, dropped):
             key = _project.rec_key(r)
             if not key:
@@ -497,16 +583,39 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
         for r in recs:
             raw.setdefault(f"{m['id']}/{r.get('block', '')}_{r.get('backend', '')}", []).append(r)
         meta = m.get("meta", {})
-        _validate_meta(m["path"], meta)
+        try:
+            _validate_meta(m["path"], meta)
+        except ValueError as error:
+            m.setdefault("damage", {})["configuration"] = [str(error)]
+            meta = {}
+            m["meta"] = meta
         limit = max(limit, meta.get("limit") or 0)
         keep_junk = keep_junk or bool(meta.get("keep_junk"))
         pdfs = pdfs or bool(meta.get("pdfs"))
         cfg.update(meta.get("backend_config", {}))
         modern = meta.get("archive_version") == 2
-        run_counts = _run_map(m["path"], "counts", modern)
-        run_errors = _run_map(m["path"], "errors", modern)
+        run_counts = _draft_read(m, "counts", _run_map, {}, m["path"], "counts", modern)
+        if unreadable_stems:
+            # Either ID can contain underscores. Resolve names against the actual
+            # queried pairs; with incomplete evidence keep a conservative scope.
+            declared_pairs = defaultdict(set)
+            for block, calls in run_counts.items():
+                for backend in calls:
+                    declared_pairs[f"{block}_{backend}"].add((aliases.get(block, block), backend))
+            affected = set()
+            for stem in unreadable_stems:
+                if stem in declared_pairs:
+                    affected.update(declared_pairs[stem])
+                elif stem and stem.count("_") == 1:
+                    block, backend = stem.split("_")
+                    affected.add((aliases.get(block, block), backend))
+                else:
+                    break
+            else:
+                m["damaged_pairs"] = affected
+        run_errors = _draft_read(m, "errors", _run_map, {}, m["path"], "errors", modern)
         m["state"] = _json(m["path"] / "state.json", {}).get("status")
-        m["oa"] = _run_oa(m["path"], meta)
+        m["oa"] = _draft_read(m, "oa", _run_oa, {}, m["path"], meta)
         declared = meta.get("backends") or sorted({b for c in run_counts.values() for b in c})
         for b in declared:                 # pre-3.1 runs have no meta.json: infer from counts
             if b not in backends:
@@ -525,37 +634,69 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
                 for totals in (counts[n], m["counts"].setdefault(n, {})):
                     previous = totals.get(b, 0)
                     totals[b] = "ERR" if _int(v) is None or previous == "ERR" else previous + v
-        m["queries"] = _run_map(m["path"], "queries", modern)
+        m["queries"] = _draft_read(m, "queries", _run_map, {}, m["path"], "queries", modern)
         for n, q in m["queries"].items():
             queries[aliases.get(n, n)] = q          # latest run wins (members are sorted)
-        for n, b in _run_map(m["path"], "blocks", modern).items():
+        for n, b in _draft_read(m, "blocks", _run_map, {}, m["path"], "blocks", modern).items():
             blocks[aliases.get(n, n)] = b
         for r in dropped:
             r["member"] = m["id"]
             r["block"] = aliases.get(r.get("block"), r.get("block"))
             junk.append(r)
+    # An unread earlier record can invalidate a discovery date, even if the
+    # member is excluded. A verified occurrence predating the damage stays known.
+    identity_fields = {"records", "junk", "manifest"}
+    damaged = [m for m in archive if m.get("damage")]
+    gaps = [m["date"] for m in damaged if identity_fields.intersection(m["damage"])]
+    if gaps:
+        first_gap = min(gaps)
+        for evidence in provenance.values():
+            if evidence["first_seen"] >= first_gap:
+                evidence["earliest_verified"] = evidence["first_seen"]
+                evidence["first_seen"] = ""
+                evidence["first_member"] = None
+    for records in raw.values():
+        for r in records:
+            # Surviving stored rows remain usable when a companion map is damaged.
+            blocks.setdefault(r["block"], {})
+            if r["backend"] not in backends:
+                backends.append(r["backend"])
     block_names = list(blocks) + [n for n in counts if n not in blocks]
     dates = [m["date"][:10] for m in ms]
+    modes = {(m["meta"].get("counts_only"), m["meta"].get("limit"))
+             for m in ms if m["kind"] == "run" and m.get("meta") is not None}
     meta = {"version": VERSION, "stamp": "project", "blocks": block_names, "backends": backends,
             "started": (f"{min(dates)} to {max(dates)}" if dates else "n/a"),
-            "limit": limit, "counts_only": False, "keep_junk": keep_junk, "pdfs": pdfs,
+            "limit": limit, "counts_only": bool(modes) and all(co is True for co, _ in modes),
+            "mixed_modes": len(modes) > 1, "manual_only": all(m["kind"] == "manual" for m in ms),
+            "unknown_mode": any({"manifest", "configuration"}.intersection(m.get("damage", {}))
+                                for m in ms if m["kind"] == "run"),
+            "keep_junk": keep_junk, "pdfs": pdfs,
             "interrupted": False, "backend_config": cfg, "query_file": "per run",
             "environment": {"python": platform.python_version(), "platform": sys.platform}}
     errors = defaultdict(dict)
     for member, block, backend, error in failed_calls:
         errors[block][backend] = dict(error, member=member)
+    project_files = {"id": p["name"]}
+    screening = _draft_read(project_files, "screening", _screening, {}, outdir / "screening.json")
+    journals = _draft_read(project_files, "metrics", _journals.load_store, {}, outdir) if _journals else {}
+    if project_files.get("damage"):
+        damaged.append(project_files)
     data = {"run": outdir, "stamp": p["name"], "meta": meta, "automated_counts": dict(counts),
             "failed_calls": failed_calls, "known_counts": known_counts, "errors": dict(errors),
             "queries": queries, "blocks": blocks, "block_names": block_names,
             "backends": backends, "raw": raw, "junk": junk,
-            "prisma": _screening(outdir / "screening.json"), "log": "",
+            "prisma": screening, "log": "",
             "history": _history(outdir), "project": p, "members": ms,
             "provenance": provenance, "screening_scoped": bool(since or until or latest or sources != "all"
                                                                  or extra_records or p["exclude"]),
-            "journals": _journals.load_store(outdir) if _journals else {},
+            "journals": journals, "metric_errors": project_files.get("damage", {}).get("metrics", []),
             "prisma_file": outdir / "screening.json", "outdir": outdir,
             "filters": {k: v for k, v in (("since", since), ("until", until),
                                           ("latest", latest), ("sources", sources)) if v}}
+    data["damaged_members"] = damaged
+    data["incomplete_records"] = any(_missing_records(m) or "junk" in m.get("damage", {}) for m in ms)
+    data["incomplete_counts"] = any({"counts", "manifest"}.intersection(m.get("damage", {})) for m in ms)
     _manual_selection(data)
     data["unique"] = _project_unique(chain.from_iterable(raw.values()), provenance)
     return data
@@ -591,6 +732,8 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
     f = d["filters"]
     project = bool(d.get("project"))
     if min_metric is not None:
+        if d.get("metric_errors"):
+            raise ValueError("; ".join(d["metric_errors"]))
         metric = _report_metric(d, metric)
         f.update(metric=metric, min_metric=min_metric)
 
@@ -627,6 +770,9 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
         d["screening_scoped"] = True
     if backends or blocks:
         if project:
+            d["record_selection"] = (blocks, backends)
+            d["incomplete_records"] = any(_missing_records(m, blocks, backends) or "junk" in m.get("damage", {})
+                                          for m in d["members"])
             # Credit a linked export to its first matching import in this view.
             d["raw"] = {k: rows for k, rows in d["raw"].items()
                         if rows and _occurrence_member(rows[0])[0] != "manual"}
@@ -640,6 +786,8 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
         else:
             keys = {_key(r) for r in rows}
             d["unique"] = [r for r in d["unique"] if _key(r) in keys]
+    if oa_only:
+        d["oa_conflicts_excluded"] = [r.get("doi") or r.get("title") for r in d["unique"] if r.get("oa_conflict")]
     d["unique"] = [r for r in d["unique"] if keep(r)]
     if narrowed:
         keys = {_key(r) for r in d["unique"]}
@@ -650,6 +798,9 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
             # The bibliography shows discoveries. Retrieval and deduplication
             # totals continue to describe every selected occurrence.
             d["retrieved_unique"] = d["unique"]
+            d["uncertain_discoveries"] = [
+                r for r in d["unique"] if "earliest_verified" in d["provenance"][_key(r)]
+                and (not since or d["provenance"][_key(r)]["earliest_verified"][:10] >= since)]
             if since or until:
                 d["unique"] = [r for r in d["unique"] if (r["first_seen"] and
                                (not since or since <= r["first_seen"][:10]) and
@@ -715,6 +866,21 @@ def _failed_calls(d):
             if n in d["block_names"] and b in d["backends"]]
 
 
+def _acquisitions(d):
+    """Read per-call settings from the selected archives, including zero-retained calls."""
+    runs = d["members"] if d.get("project") else [{"kind": "run", "id": d.get("stamp", ""), "meta": d["meta"]}]
+    aliases = (d.get("project") or {}).get("block_aliases", {})
+    for member in runs:
+        if member["kind"] != "run":
+            continue
+        for block, calls in (member.get("meta") or {}).get("acquisition", {}).items():
+            block = aliases.get(block, block)
+            if block in d["block_names"]:
+                for backend, call in calls.items():
+                    if backend in d["backends"]:
+                        yield member["id"], block, backend, call
+
+
 def stats(d: dict) -> dict:
     """Numbers every section and the PRISMA flow draw from."""
     counts, backends, blocks = d["counts"], d["backends"], d["block_names"]
@@ -749,8 +915,10 @@ def stats(d: dict) -> dict:
     oa = [r for r in uniq if "is_oa" in r]
     n_oa = sum(1 for r in oa if r.get("is_oa"))
     limit = d["meta"].get("limit")
-    capped = []
-    if limit and not d.get("project"):
+    acquisitions = list(_acquisitions(d))
+    capped = [(block, backend, call["reported_hits"]) for _, block, backend, call in acquisitions
+              if call.get("stop_reason") == "requested_limit" and isinstance(call.get("reported_hits"), int)]
+    if not acquisitions and limit and not d.get("project"):
         for stem, recs in d["raw"].items():
             n, b = stem.rsplit("_", 1)
             tot = _int(counts.get(n, {}).get(b))
@@ -762,7 +930,7 @@ def stats(d: dict) -> dict:
     manual_db = set()
     manual_other = set()
     for m in d.get("members") or []:
-        if m["kind"] != "manual":
+        if m["kind"] != "manual" or "manifest" in m.get("damage", {}):
             continue
         b = _manual_backend(m)
         if b not in identified:
@@ -778,11 +946,19 @@ def stats(d: dict) -> dict:
     db_backends = [b for b in backends if b not in manual_other or b in manual_db]
     other_members = {("manual", m["id"]) for m in d.get("members", [])
                      if m["kind"] == "manual" and m.get("method") != "database"}
-    db_rows = [r for rows in d["raw"].values() for r in rows
-               if _occurrence_member(r) not in other_members]
-    db_unique = len({_key(r) for r in db_rows})
-    return {"n_retrieved": n_fetched + len(d["junk"]), "identified": identified, "db_identified": db_identified,
-            "db_duplicates": len(db_rows) - db_unique, "db_unique": db_unique,
+    db_keys, other_keys = set(), set()
+    db_count = other_count = 0
+    for record in chain.from_iterable(d["raw"].values()):
+        if _occurrence_member(record) in other_members:
+            other_keys.add(_key(record))
+            other_count += 1
+        else:
+            db_keys.add(_key(record))
+            db_count += 1
+    result = {"n_retrieved": n_fetched + len(d["junk"]), "identified": identified, "db_identified": db_identified,
+            "db_duplicates": db_count - len(db_keys), "db_unique": len(db_keys),
+            "other_duplicates": other_count - len(other_keys), "cross_route": len(other_keys & db_keys),
+            "other_only": len(other_keys - db_keys),
             "n_identified": _hit_sum(db_identified[b] for b in db_backends),
             "db_backends": db_backends, "other_by": other_by, "n_other": sum(other_by.values()),
             "retrieved": retrieved, "retrieved_block": dict(retrieved_block),
@@ -790,11 +966,31 @@ def stats(d: dict) -> dict:
             "n_unique": n_unique, "n_dupes": max(n_fetched - n_unique, 0),
             "errors": errors, "found_by": found_by, "exclusive": exclusive,
             "years": years, "journals": journals, "authors": authors,
-            "oa_checked": len(oa), "n_oa": n_oa, "capped": capped}
+            "oa_checked": len(oa), "n_oa": n_oa, "capped": capped, "acquisitions": acquisitions}
+    # The record and per-source lists describe verified evidence. A complete
+    # population total requires evidence from every selected member of that route.
+    for m in d.get("members", []):
+        damage = m.get("damage", {})
+        manifest = "manifest" in damage
+        if "counts" in damage or manifest:
+            result["n_identified"] = None
+        if "junk" in damage or (manifest and m["kind"] == "run"):
+            result["n_junk"] = result["n_retrieved"] = None
+        if not _missing_records(m, *d.get("record_selection", (None, None))):
+            continue
+        for field in ("n_retrieved", "n_unique", "n_dupes", "cross_route", "other_only"):
+            result[field] = None
+        if m["method"] == "database" or manifest:
+            result["db_duplicates"] = result["db_unique"] = None
+        if m["method"] != "database" or (manifest and m["kind"] == "manual"):
+            result["other_duplicates"] = result["n_other"] = None
+            if m["method"] in other_by:
+                other_by[m["method"]] = None
+    return result
 
 
 def prisma_numbers(d: dict, s: dict) -> dict:
-    p = {} if d.get("screening_scoped") else d["prisma"]
+    p, _ = _screening_evidence(d)
     g = lambda k: _int(p.get(k))  # noqa: E731
     return {
         "identified_by": {b: s["db_identified"][b] for b in s["db_backends"]},
@@ -803,6 +999,8 @@ def prisma_numbers(d: dict, s: dict) -> dict:
         "retrieved": s["n_retrieved"],
         "automation_removed": s["n_junk"], "duplicates_removed": s["n_dupes"],
         "db_duplicates_removed": s["db_duplicates"], "to_screen": s["db_unique"],
+        "other_duplicates": s["other_duplicates"], "cross_route": s["cross_route"],
+        "other_only": s["other_only"], "all_unique": s["n_unique"],
         "screened": g("records_screened"),
         "screened_manual": g("records_screened") is not None,
         "excluded": g("records_excluded"), "sought": g("reports_sought"),
@@ -916,9 +1114,8 @@ def suggest(d: dict, s: dict, lang: str = "en") -> list[str]:
 
 
 DIAG_CAUSE_MSG = {
-    "auth": "{b}: {scope} refused as unauthorised (HTTP {code}). That is a credential or "
-            "entitlement problem, not the query: on a VPN-gated database (Scopus) it usually "
-            "means you are off your institution's network.",
+    "auth": "{b}: {scope} refused as unauthorised (HTTP {code}). Check the API key and entitlement. "
+            "If your institution requires campus access, check its VPN connection.",
     "rate": "{b}: {scope} rate-limited (HTTP {code}). The database works; the calls came too "
             "fast or without a key.",
     "query": "{b}: {scope} rejected as a malformed query (HTTP {code}). This engine parsed the "
@@ -938,10 +1135,17 @@ def _findings(d: dict) -> list[dict]:
     without librarian.py next to it. Cached on d -- suggest() and the
     Diagnostics section both need it."""
     if "_findings" not in d:
-        d["_findings"] = ([] if d.get("project") or _lib is None or not hasattr(_lib, "diagnose") else
-                          _lib.diagnose(d["counts"], d.get("errors") or {}, d["backends"],
-                                        d["block_names"], getattr(_lib, "BACKENDS_CFG", {}),
-                                        [] if d.get("project") else d["history"], d["stamp"]))
+        d["_findings"] = []
+        if not d.get("project") and _lib is not None and hasattr(_lib, "diagnose"):
+            try:
+                definitions = _json(Path(d["run"]) / "backends.json", _lib.DEFAULT_BACKENDS)
+                if not all(isinstance(v, dict) and isinstance(v.get("auth", {}), dict)
+                           for v in definitions.values()):
+                    raise ValueError("invalid provider definition")
+            except ValueError:
+                definitions = {}  # the optional credential hints are unavailable
+            d["_findings"] = _lib.diagnose(d["counts"], d.get("errors") or {}, d["backends"],
+                                           d["block_names"], definitions, d["history"], d["stamp"])
     return d["_findings"]
 
 
@@ -954,6 +1158,9 @@ def diagnostics(d: dict, lang: str = "en") -> list[str]:
     _ = _i18n.translator(lang)
     findings = _findings(d)
     out = []
+    for conflict in _screening_evidence(d)[1]:
+        out.append(_("Provisional screening figure in {file}: {conflict}.",
+                     file=Path(d["prisma_file"]).name, conflict=conflict))
     for f in findings:
         if f["kind"] == "backend_failed":
             scope = (_("every call was") if f["all_failed"]
@@ -988,6 +1195,13 @@ def diagnostics(d: dict, lang: str = "en") -> list[str]:
         if d.get("project") or error:
             reason = error.get("message") or error.get("kind") or _("Incomplete")
             out.append(f"{member} / {n} / {b}: {reason}")
+    for m in d.get("damaged_members", []):
+        for messages in m["damage"].values():
+            out.extend(f"{m['id']} / {message}" for message in messages)
+    if any("earliest_verified" in item for item in d.get("provenance", {}).values()):
+        out.append(_("Earlier evidence is unreadable. Affected first-discovery dates and new-record counts are unknown."))
+    if d.get("incomplete_records") or d.get("incomplete_counts"):
+        out.append(_("This draft lists verified evidence. Project totals affected by damaged files are unknown."))
     for m in d.get("members", []) or [dict(id=d["stamp"], oa=d.get("oa", {}))]:
         oa = m.get("oa", {})
         unresolved = oa.get("unresolved", {})
@@ -999,6 +1213,11 @@ def diagnostics(d: dict, lang: str = "en") -> list[str]:
                          member=m["id"], n=len(unresolved), total=oa["dois"], reasons=summary))
         if m.get("state") == "partial" or m.get("meta", {}).get("interrupted"):
             out.append(m["id"] + ": " + _("Partial"))
+    conflicts = d.get("oa_conflicts_excluded") or [
+        r.get("doi") or r.get("title") for r in d.get("unique", ()) if r.get("oa_conflict")]
+    if conflicts:
+        out.append(_("Conflicting open-access observations for {records}. Status is unknown.",
+                     records=", ".join(filter(None, conflicts))))
     needs_review = [r for r in d.get("unique", ()) if r.get("match_review")]
     if needs_review:
         titles = list(dict.fromkeys(r.get("title") or r.get("occurrence_id", "") for r in needs_review))
@@ -1121,6 +1340,12 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
     mode = _("counts only (no records fetched)") if meta.get("counts_only") \
         else _("full fetch, up to {limit} records per block and backend",
                limit=meta.get("limit") or _("n/a"))
+    if meta.get("manual_only"):
+        mode = _("Manual imports")
+    elif meta.get("unknown_mode"):
+        mode = _("not recorded")
+    elif meta.get("mixed_modes") and not meta.get("counts_only"):
+        mode = _("Mixed acquisition settings (see individual runs)")
     rows = [[_("Search dates") if proj else _("Run started"), meta.get("started", d["stamp"])]]
     if proj:
         rows += [[_("Project"), proj["name"]], [_("Description"), proj.get("description") or "-"],
@@ -1143,6 +1368,12 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
         if d.get("state"):
             rows.append([_("Run status"), _("Partial") if d["state"] == "partial" else _("Complete")])
     N.append(("table", [_("Item"), _("Value")], rows))
+    if s["acquisitions"] and (lvl > 0 or s["capped"] or meta.get("mixed_modes")):
+        N.append(("table", [_("Source"), _("Block"), _("Backend"), _("Effective limit"),
+                            _("Ordering"), _("Stop reason")],
+                  [[member, block, backend, _.num(call.get("effective_limit")),
+                    str(call.get("ordering", "--")), str(call.get("stop_reason", "--"))]
+                   for member, block, backend, call in s["acquisitions"]]))
 
     # --- 1b. diagnostics ------------------------------------------------------
     # Before anything a reader might scroll past: a zero produced by an expired
@@ -1159,6 +1390,8 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
         N.append(("p", _("Every search that feeds this report, oldest first. 'New here' counts "
                          "unique records that no earlier source had found -- what each search added.")))
         first = Counter(_first_in_selection(d).values())
+        uncertified = {_occurrence_member(r) for rows in d["raw"].values() for r in rows
+                       if d["provenance"][_key(r)].get("earliest_verified") == r.get("member_date")}
         retrieved_by_member = Counter(_occurrence_member(r) for r in chain(
             chain.from_iterable(d["raw"].values()), d["junk"]))
         rows = []
@@ -1173,13 +1406,19 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
             if search_date:
                 label += " (" + _("searched on {date}", date=search_date) + ")"
             member = (m["kind"], m["id"])
+            missing = _missing_records(m, *d.get("record_selection", (None, None))) or "junk" in m.get("damage", {})
+            retained = (_("Incomplete ({n} known)", n=_.num(retrieved_by_member[member]))
+                        if missing else str(retrieved_by_member[member]))
             rows.append([m["id"], m["kind"], m["date"][:16], m.get("method", ""),
-                         str(retrieved_by_member[member]), str(first[member]), label])
+                         retained, "--" if missing or member in uncertified else str(first[member]), label])
         N.append(("table", [_("Source"), _("Kind"), _("Date"), _("Method"), _("Records"),
                             _("New here"), _("Label / origin")], rows))
 
     # --- 3. search strategy ---------------------------------------------------
     N.append(("h", 2, _("Search strategy")))
+    if "crossref" in backends:
+        N.append(("p", _("The built-in Crossref search uses the first term in each group. "
+                         "Its reported hits describe the archived query sent to Crossref.")))
     N.append(("p", _("Each block is one structural query -- a conjunction of synonym groups, "
                      "(a OR b) AND (c OR d) -- rendered into every backend's native grammar. "
                      "The strings below are exactly what was sent (PRISMA-S item 8){tail}",
@@ -1217,6 +1456,7 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
     if update:
         hdr.append(_("New to project"))
         new_block = by_block(d["unique"])
+        uncertain = by_block(d.get("uncertain_discoveries", []))
     for n in blocks:
         c = d["counts"].get(n, {})
         ident = _hit_sum(c[b] for b in backends if b in c)
@@ -1228,14 +1468,27 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                 cells.append(_("Incomplete") if known is None else _("Incomplete ({n} known)", n=_.num(known)))
             else:
                 cells.append(str(v) if v is not None else "-")
-        rows.append([n] + cells + [_.num(ident), str(s["retrieved_block"].get(n, 0)),
-                                   str(uniq_block.get(n, 0))])
+        retrieved, unique = str(s["retrieved_block"].get(n, 0)), str(uniq_block.get(n, 0))
+        block_incomplete = d.get("incomplete_records") and any(
+            _missing_records(m, [n], backends) or "junk" in m.get("damage", {}) for m in d["members"])
+        if block_incomplete:
+            retrieved = _("Incomplete ({n} known)", n=retrieved)
+            unique = _("Incomplete ({n} known)", n=unique)
+        if d.get("incomplete_counts"):
+            cells = [_("Incomplete ({n} known)", n=cell) if cell.isdigit() else cell for cell in cells]
+            ident = None
+        rows.append([n] + cells + [_.num(ident), retrieved, unique])
         if update:
-            rows[-1].append(str(new_block[n]))
-    rows.append([_("Total")] + [_.num(s["identified"][bk]) for bk in backends]
-                + [_.num(_hit_sum(s["identified"].values())), str(s["n_retrieved"]), str(s["n_unique"])])
+            rows[-1].append("--" if block_incomplete or uncertain[n] else str(new_block[n]))
+    totals = [_.num(s["identified"][bk]) for bk in backends]
+    total_hits = _hit_sum(s["identified"].values())
+    if d.get("incomplete_counts"):
+        totals, total_hits = ["--"] * len(backends), None
+    rows.append([_("Total")] + totals + [_.num(total_hits),
+                "--" if s["n_retrieved"] is None else str(s["n_retrieved"]),
+                "--" if s["n_unique"] is None else str(s["n_unique"])])
     if update:
-        rows[-1].append(str(len(d["unique"])))
+        rows[-1].append("--" if d.get("incomplete_records") or uncertain else str(len(d["unique"])))
     N.append(("table", hdr, rows))
     N.append(("p", _("Identified counts depend on database coverage and query syntax{proj}. Retrieved counts "
                      "downloaded or ingested records before the venue filter. Unique counts the retained "
@@ -1295,7 +1548,8 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
               [_("Removed before screening: automation (non-curated venues)"),
                man(pn["automation_removed"])],
               [_("Removed before screening: duplicates"), man(pn["duplicates_removed"])],
-              [_("Records to screen (unique)"), man(pn["to_screen"])],
+              [_("Database records available for screening") if pn["other_by"] else _("Records to screen (unique)"),
+               man(pn["to_screen"])],
               [_("Records screened"), man(pn["screened"])],
               [_("Records excluded at screening"), man(pn["excluded"])],
               [_("Reports sought for retrieval"), man(pn["sought"])],
@@ -1304,6 +1558,11 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
     for reason, k in pn["excluded_reasons"].items():
         frows.append([_("  excluded: {reason}", reason=reason), man(k)])
     if pn["other_by"]:
+        frows.extend([[_(label), man(pn[key])] for label, key in (
+            ("Duplicates within other methods", "other_duplicates"),
+            ("Other-method records also found in databases", "cross_route"),
+            ("Unique records found only by other methods", "other_only"),
+            ("Unique records across all routes", "all_unique"))])
         frows += [[_("Other methods: reports sought"), man(pn["other_sought"])],
                   [_("Other methods: reports not retrieved"), man(pn["other_not_retrieved"])],
                   [_("Other methods: reports assessed"), man(pn["other_assessed"])]]
@@ -1438,7 +1697,7 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                 if update:
                     for row, r in zip(rows, recs):
                         evidence = d["provenance"].get(_key(r), {})
-                        row.extend([evidence.get("first_seen", "")[:10],
+                        row.extend([evidence.get("first_seen", "")[:10] or "--",
                                     ", ".join(evidence.get("found_by", []))])
                     N.append(("table", raw_hdr + [_("First seen in project"), _("Project sources")], rows))
                 else:
@@ -1547,6 +1806,17 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
         previous = {r["run_id"] for r in d["history"] if r["timestamp"] < cutoff}
         updates = (_("{n} earlier run(s) archived; counts tracked in counts_history.csv", n=len(previous))
                    if previous else _("No strictly earlier start is recorded in the count history"))
+    if meta.get("unknown_mode"):
+        restrictions = missing
+    elif meta.get("counts_only"):
+        restrictions = _("counts only, no records")
+    elif meta.get("mixed_modes"):
+        restrictions = _("Mixed acquisition settings (see individual runs)")
+    else:
+        restrictions = _("record download capped at {limit} per block and backend, in provider order",
+                         limit=limit or _("n/a"))
+    if d["filters"]:
+        restrictions += _("; report filters: {filters}", filters=", ".join(f"{k}={v}" for k, v in d["filters"].items()))
     auto = {
         "1": "; ".join(part for part in (
              _("{dbs} (documented public APIs)", dbs=", ".join(dbs)) if dbs else "",
@@ -1563,11 +1833,7 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
         "7": ", ".join(by_method["organisation"] + by_method["other"]) or (p.get("other_methods") or "").strip() or missing,
         "8": _("reported verbatim per backend under Search strategy; archived in queries.json{tail}",
                tail=_(" of each run") if d.get("project") else "") if dbs else "",
-        "9": (_("counts only, no records") if meta.get("counts_only") else
-              _("record download capped at {limit} per block and backend, in provider order",
-                limit=limit or _("n/a")))
-             + (_("; report filters: {filters}",
-                  filters=", ".join(f"{k}={v}" for k, v in d["filters"].items())) if d["filters"] else ""),
+        "9": restrictions,
         "10": _("venue filter {filt}", filt=filt),
         "11": (p.get("prior_work") or "").strip() or missing,
         "12": updates,
@@ -1790,20 +2056,22 @@ def _dispatch(args, outdir, log, ap):
         d = load_run(run)
         if args.records and _project:
             d["screening_scoped"] = True
-            for f in args.records:
-                recs = _project.parse_records(Path(f))
-                _project.tag_occurrences(recs, "extra/" + str(Path(f).resolve()))
-                for r in recs:
-                    r["block"], r["backend"] = r.get("block") or "MANUAL", f"manual:{Path(f).stem}"
-                d["raw"][f"MANUAL_manual:{Path(f).stem}"] = recs
-                d["backends"].append(f"manual:{Path(f).stem}")
-                for r in recs:
-                    r["member"], r["member_date"] = Path(f).stem, time.strftime("%Y-%m-%d %H:%M:%S")
             for r in d["unique"]:
                 r.setdefault("member", d["stamp"])
                 r.setdefault("member_date", d["meta"].get("started", ""))
-            d["unique"] = _project.merge(d["unique"] + [r for k, v in d["raw"].items()
-                                                        if k.startswith("MANUAL_manual:") for r in v])
+            combined = list(d["unique"])
+            for m in _extra_members(args.records, [d["stamp"]]):
+                backend = _manual_backend(m)
+                m["batches"] = _import_batches(m, m["_records"])
+                m["identified_by_block"] = _add_manual_rows(m, set(), d["raw"])
+                d["members"].append(m)
+                d["backends"].append(backend)
+                for block, n in m["identified_by_block"].items():
+                    if block not in d["block_names"]:
+                        d["block_names"].append(block)
+                    d["counts"].setdefault(block, {})[backend] = n
+                combined.extend(m["_records"])
+            d["unique"] = _project.merge(combined)
         level = args.level or "simple"
         formats = args.format or ["md"]
         out_dir = Path(args.out) if args.out else run

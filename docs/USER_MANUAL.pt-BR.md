@@ -3,7 +3,7 @@ title: "scitech-librarian — Manual do Usuário"
 subtitle: "versão 3.6.1"
 date: "2026-09-07"
 lang: "pt-BR"
-source-digest: "c7aa91b5772137c5"
+source-digest: "25eab9eec181dbb1"
 ---
 
 [English](USER_MANUAL.md) · **Português (Brasil)** · [Español](USER_MANUAL.es.md) · [Deutsch](USER_MANUAL.de.md) · [Français](USER_MANUAL.fr.md)
@@ -44,7 +44,7 @@ python librarian.py --queries queries.json --blocks SOLAR --backends arxiv --lim
 
 Abra o diretório indicado ao fim da rodada. Consulte `queries.json` para as consultas enviadas, `counts.json` para as contagens e `errors.json` para as falhas. `records/` contém os registros recuperados que passaram pelo filtro de fontes. Quando há exclusões, elas ficam em `junk.json`. Abra `all_records.ris` no Zotero, Mendeley ou EndNote. Confira `state.json` antes de usar uma rodada. Uma rodada parcial preserva as páginas recebidas. Consulte `errors.json` para falhas de recuperação e, se solicitou o Unpaywall, `oa.json` para consultas sem resposta conclusiva.
 
-Na versão em desenvolvimento, `meta.json` registra um ID composto por data, hora e UUID. O nome completo da pasta identifica a rodada mesmo após mover o projeto. Arquivos antigos identificados apenas pela data e hora continuam válidos. Em `counts_history.csv`, `timestamp` registra o início e `run_id` distingue buscas simultâneas.
+`meta.json` registra um ID composto por data, hora e UUID. O nome completo da pasta identifica a rodada mesmo após mover o projeto. Arquivos antigos identificados apenas pela data e hora continuam válidos. Em `counts_history.csv`, `timestamp` registra o início e `run_id` distingue buscas simultâneas.
 
 Se a gravação do histórico falhar, corrija o problema indicado. Substitua `RUN_DIR` pelo caminho da rodada. O comando lê as contagens salvas sem acessar a rede e pode ser repetido.
 
@@ -61,6 +61,13 @@ Para outra exportação da mesma busca, use `--same-search-as ID`. Arquivos idê
 ```sh
 python project.py ingest references.ris --name references-01 --method citation
 python project.py status
+```
+
+Se a base informou 37 resultados, registre esse total e a data da busca ao importar as linhas exportadas. O relatório distingue o total informado da quantidade efetivamente importada.
+
+```sh
+python project.py ingest wos.ris --method database \
+  --reported-hits 37 --search-date 2026-11-30
 ```
 
 Para Web of Science, o provedor `wos` usa uma chave autorizada da API Starter. Na busca manual, `wos_manual.py prep` prepara as consultas, `walk` orienta o preenchimento da interface e `ingest` importa o RIS exportado.

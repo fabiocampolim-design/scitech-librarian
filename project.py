@@ -135,6 +135,7 @@ def close_logging(log: logging.Logger) -> None:
 
 FIELDS = ("title", "year", "doi", "journal", "authors", "url", "abstract", "cited_by",
           "issn", "block", "backend")
+_OA_FIELDS = ("is_oa", "oa_pdf", "oa_url", "oa_version")
 
 
 def norm_rec(r: dict) -> dict:
@@ -142,18 +143,26 @@ def norm_rec(r: dict) -> dict:
     au = r.get("authors") or []
     if isinstance(au, str):
         au = [a.strip() for a in re.split(r";|\band\b", au) if a.strip()]
+    if not isinstance(au, (list, tuple)) or not all(isinstance(a, str) for a in au):
+        raise ValueError("expected author names as text")
     doi = (r.get("doi") or "").strip()
     doi = re.sub(r"^https?://(dx\.)?doi\.org/", "", doi, flags=re.I)
-    try:
-        cited = int(r.get("cited_by") or r.get("cited") or r.get("citations") or 0)
-    except (TypeError, ValueError):
-        cited = 0
-    return {"title": (r.get("title") or "").strip(), "year": str(r.get("year") or "")[:4],
+    cited = next((r[name] for name in ("cited_by", "cited", "citations")
+                  if r.get(name) not in (None, "")), 0)
+    if isinstance(cited, str) and re.fullmatch(r"[0-9]+", cited.strip()):
+        cited = int(cited)
+    if not _nonnegative(cited):
+        raise ValueError(f"invalid citation count {cited!r}")
+    result = {"title": (r.get("title") or "").strip(), "year": str(r.get("year") or "")[:4],
             "doi": doi, "journal": (r.get("journal") or r.get("venue") or "").strip(),
-            "authors": [a for a in au if a], "url": (r.get("url") or "").strip(),
+            "authors": [a.strip() for a in au if a.strip()], "url": (r.get("url") or "").strip(),
             "abstract": (r.get("abstract") or "").strip(), "cited_by": cited,
             "issn": (r.get("issn") or "").strip(),
             "block": r.get("block", ""), "backend": r.get("backend", "")}
+    for field in (*_OA_FIELDS, "oa_evidence"):
+        if r.get(field) is not None:
+            result[field] = r[field]
+    return result
 
 
 def _ris_fields(text: str):
@@ -175,9 +184,12 @@ def _ris_fields(text: str):
 def parse_ris(text: str) -> list[dict]:
     """RIS -> common schema (Zotero, Mendeley, EndNote, Web of Science)."""
     recs, cur, authors = [], {}, []
+    in_record = False
     for tag, val in _ris_fields(text):
         if tag == "TY":
-            cur, authors = {}, []
+            if in_record or cur or authors:
+                raise ValueError("RIS record is missing its ER terminator")
+            in_record = True
         elif tag in ("AU", "A1", "A2"):
             authors.append(val)
         elif tag in ("TI", "T1"):
@@ -196,10 +208,17 @@ def parse_ris(text: str) -> list[dict]:
             cur.setdefault("url", val)
         elif tag == "SN":
             cur.setdefault("issn", val)
+        elif tag == "KW" and val.startswith("block:") and val[6:].strip():
+            cur.setdefault("block", val[6:].strip())
         elif tag == "ER":
             cur["authors"] = authors
             recs.append(norm_rec(cur))
             cur, authors = {}, []
+            in_record = False
+    if in_record or cur or authors:
+        raise ValueError("RIS record is missing its ER terminator")
+    if text.strip() and not recs:
+        raise ValueError("no recognizable RIS records")
     return recs
 
 
@@ -263,26 +282,73 @@ _CSV_ALIASES = {"title": ("title", "article title", "document title", "ti"),
 def parse_csv(text: str) -> list[dict]:
     """CSV with a header row; column names matched case-insensitively against
     common aliases (Scopus and WoS exports included)."""
-    rd = csv.DictReader(io.StringIO(text.removeprefix("\ufeff")))
-    if not rd.fieldnames:
-        return []
-    cols = {c.lower().strip(): c for c in rd.fieldnames}
-    pick = {}
-    for field, names in _CSV_ALIASES.items():
-        for n in names:
-            if n in cols:
-                pick[field] = cols[n]
-                break
-    return [norm_rec({f: row.get(c, "") for f, c in pick.items()}) for row in rd]
+    text = text.removeprefix("\ufeff")
+    aliases = {alias for names in _CSV_ALIASES.values() for alias in names}
+    # Inspect the header alone so punctuation inside bibliographic text cannot
+    # change the choice of delimiter. A single-column title file is valid.
+    usable = []
+    for delimiter in (",", ";", "\t"):
+        reader = csv.DictReader(io.StringIO(text), delimiter=delimiter, strict=True)
+        try:
+            cols = {c.strip().casefold(): c for c in reader.fieldnames or []}
+        except csv.Error:
+            continue
+        recognized = len(cols.keys() & aliases)
+        if recognized:
+            usable.append((recognized, len(cols), reader, cols))
+    if not usable:
+        raise ValueError("no recognized bibliographic CSV columns")
+    _, _, rd, cols = max(usable, key=lambda item: item[:2])
+    pick = {field: next(cols[n] for n in names if n in cols)
+            for field, names in _CSV_ALIASES.items() if any(n in cols for n in names)}
+    rows = []
+    for row in rd:
+        if None in row:
+            raise ValueError(f"extra CSV fields on line {rd.line_num}")
+        rows.append(norm_rec({field: row[col] for field, col in pick.items()}))
+    return rows
+
+
+def _csl_record(r):
+    """Translate the bibliographic fields of a CSL item into Librarian's schema."""
+    out = dict(r)
+    for source, dest in (("DOI", "doi"), ("URL", "url"), ("container-title", "journal"), ("ISSN", "issn")):
+        value = r.get(source)
+        if isinstance(value, list):
+            value = next((item for item in value if item), "")
+        if value:
+            out[dest] = value
+    if "author" in r:
+        authors = []
+        for person in r["author"]:
+            family = " ".join(filter(None, (person.get("non-dropping-particle"), person.get("family"))))
+            name = person.get("literal") or ", ".join(filter(None, (family, person.get("given"), person.get("suffix"))))
+            if name:
+                authors.append(name)
+        out["authors"] = authors
+    issued = r.get("issued") or {}
+    parts = issued.get("date-parts") or []
+    if parts and parts[0]:
+        out["year"] = parts[0][0]
+    elif issued.get("raw") or issued.get("literal"):
+        out["year"] = issued.get("raw") or issued["literal"]
+    keyword = r.get("keyword")
+    if isinstance(keyword, str) and keyword.startswith("block:"):
+        out["block"] = keyword[6:].strip()
+    return out
 
 
 def parse_json(text: str) -> list[dict]:
-    data = json.loads(text)
+    data = json.loads(text.removeprefix("\ufeff"))
     if isinstance(data, dict):
-        data = data.get("records", data.get("items", list(data.values())))
+        if "title" in data or "type" in data:
+            data = [data]
+        else:
+            data = data.get("records", data.get("items", list(data.values())))
     if not isinstance(data, list) or any(not isinstance(r, dict) for r in data):
         raise ValueError("expected an array of record objects")
-    return [norm_rec(r) for r in data]
+    return [norm_rec(_csl_record(r) if any(k in r for k in ("type", "issued", "DOI", "container-title", "author"))
+                     else r) for r in data]
 
 
 PARSERS = {"ris": parse_ris, "bib": parse_bibtex, "bibtex": parse_bibtex,
@@ -296,12 +362,18 @@ def _parse_input(path: Path, kind: str) -> tuple[bytes, str, list]:
         raise ValueError(f"cannot parse {path.name}: unknown kind {parser!r} "
                          f"(use --kind ris|bibtex|csv|json)")
     data = path.read_bytes()
-    with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace") as stream:
-        try:
-            records = PARSERS[parser](stream.read())
-        except (ValueError, TypeError, AttributeError) as e:
-            raise ValueError(f"{path}: cannot parse {parser} records: {e}") from e
-        return data, parser, records
+    encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    try:
+        records = PARSERS[parser](data.decode(encoding))
+        _validate_records(records, path)
+        for row, r in enumerate(records, 1):
+            if not any(r.get(k) for k in ("title", "doi", "authors", "journal", "url", "abstract", "issn", "year")):
+                raise ValueError(f"no bibliographic fields at row {row}")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"{path}: cannot decode {encoding} input; export as UTF-8 or UTF-16 with a BOM") from e
+    except (ValueError, TypeError, AttributeError, csv.Error) as e:
+        raise ValueError(f"{path}: cannot parse {parser} records: {e}") from e
+    return data, parser, records
 
 
 def parse_records(path: Path, kind: str = "auto") -> list[dict]:
@@ -368,19 +440,26 @@ def _prior_import(manual: Path, prior: str) -> dict:
     return _source(path)
 
 
-def _import_links(manual: Path, who: str, same_search_as: str, supersedes: str) -> dict:
+def _import_links(manual: Path, who: str, same_search_as: str, supersedes: str, method: str | None) -> dict:
     if supersedes and not who.strip():
         raise ValueError("--supersedes requires --who to identify who recorded the revision")
-    return {ident: _prior_import(manual, ident) for ident in {same_search_as, supersedes} if ident}
+    links = {ident: _prior_import(manual, ident) for ident in {same_search_as, supersedes} if ident}
+    if same_search_as and method is not None and links[same_search_as].get("method", "other") != method:
+        raise ValueError("--same-search-as requires the same acquisition method as the linked import")
+    return links
 
 
 def ingest(outdir: Path, files: list, name: str, block: str = "MANUAL", kind: str = "auto",
-           who: str = "", origin: str = "", method: str = "other", note: str = "",
+           who: str = "", origin: str = "", method: str | None = None, note: str = "",
            log: logging.Logger | None = None, *, same_search_as: str = "", supersedes: str = "",
            inbox_claim: str = "", reported_hits=_UNSET, search_date: str = "",
            acquisition_id: str = "", search_query: str = "") -> dict:
     """Publish one manual import action and return its portable source manifest."""
     log = log or logging.getLogger("project")
+    manual = Path(outdir) / "manual"
+    linked = _import_links(manual, who, same_search_as, supersedes, method)
+    if method is None:
+        method = linked.get(same_search_as, {}).get("method", "other")
     if method not in METHODS:
         raise ValueError(f"--method must be one of {METHODS}")
     if reported_hits is not _UNSET and method != "database":
@@ -391,8 +470,6 @@ def ingest(outdir: Path, files: list, name: str, block: str = "MANUAL", kind: st
         raise ValueError("--search-date must be a valid YYYY-MM-DD date")
     if not files and (method != "database" or reported_hits != 0):
         raise ValueError("give at least one input file")
-    manual = Path(outdir) / "manual"
-    linked = _import_links(manual, who, same_search_as, supersedes)
     display_name = name
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "manual"
     started = datetime.now()
@@ -479,10 +556,10 @@ def ingest_inbox(outdir: Path, log: logging.Logger | None = None, *, name: str =
     """Archive each inbox file separately. Claim it before processing so a new
     delivery of the same name is never removed when the older import finishes."""
     log = log or logging.getLogger("project")
-    if kw.get("method", "other") not in METHODS:
+    if kw.get("method") is not None and kw["method"] not in METHODS:
         raise ValueError(f"--method must be one of {METHODS}")
     _import_links(Path(outdir) / "manual", kw.get("who", ""), kw.get("same_search_as", ""),
-                  kw.get("supersedes", ""))
+                  kw.get("supersedes", ""), kw.get("method"))
     inbox = Path(outdir) / "inbox"
     inbox.mkdir(parents=True, exist_ok=True)
     for message in _inbox_recovery(Path(outdir)):
@@ -536,18 +613,30 @@ def read_json(path: Path, default, *, required=False):
     if not isinstance(value, type(default)):
         raise ValueError(f"{path}: expected a JSON {type(default).__name__}")
     if isinstance(value, list):
-        for row, r in enumerate(value, 1):
-            if not isinstance(r, dict):
-                raise ValueError(f"{path}: expected a record object at row {row}")
-            for field in ("title", "doi", "journal", "url", "abstract", "block", "backend", "issn", "occurrence_id"):
-                if r.get(field) is not None and not isinstance(r[field], str):
-                    raise ValueError(f"{path}: invalid {field} at row {row}")
-            for field in ("authors", "blocks", "found_by"):
-                if r.get(field) is not None and not _strings(r[field]):
-                    raise ValueError(f"{path}: invalid {field} at row {row}")
-            if r.get("cited_by") is not None and not _nonnegative(r["cited_by"]):
-                raise ValueError(f"{path}: invalid citation count at row {row}")
+        _validate_records(value, path)
     return value
+
+
+def _validate_records(records, path):
+    for row, r in enumerate(records, 1):
+        if not isinstance(r, dict):
+            raise ValueError(f"{path}: expected a record object at row {row}")
+        for field in ("title", "doi", "journal", "url", "abstract", "block", "backend", "issn", "occurrence_id",
+                      "oa_url", "oa_pdf", "oa_version"):
+            if r.get(field) is not None and not isinstance(r[field], str):
+                raise ValueError(f"{path}: invalid {field} at row {row}")
+        for field in ("authors", "blocks", "found_by"):
+            if r.get(field) is not None and not _strings(r[field]):
+                raise ValueError(f"{path}: invalid {field} at row {row}")
+        if r.get("cited_by") is not None and not _nonnegative(r["cited_by"]):
+            raise ValueError(f"{path}: invalid citation count at row {row}")
+        if "oa_evidence" in r and (not isinstance(r["oa_evidence"], list)
+                or any(not isinstance(item, dict) or type(item.get("is_oa")) is not bool
+                       or any(not isinstance(item.get(k, ""), str) for k in ("source", "block", *_OA_FIELDS[1:]))
+                       for item in r["oa_evidence"])):
+            raise ValueError(f"{path}: invalid open-access evidence at row {row}")
+        if r.get("is_oa") is not None and type(r["is_oa"]) is not bool:
+            raise ValueError(f"{path}: invalid open-access status at row {row}")
 
 
 @contextmanager
@@ -662,25 +751,47 @@ def run_ready(path: Path, meta=None) -> bool:
     return True
 
 
-def run_members(outdir: Path) -> list[dict]:
+def _run_member(path, *, draft=False):
+    if not run_ready(path):
+        print(f"Skipping unfinished run: {path}", file=sys.stderr)
+        return None
+    meta = read_json(path / "meta.json", {})
+    if not (path / "counts.json").is_file():
+        if not (meta or any(path.glob("*.json")) or any((path / "records").glob("*.json"))):
+            return None
+        if not draft:
+            raise ValueError(f"{path / 'counts.json'}: required evidence is missing")
+    date = meta.get("started") or _stamp_to_date(path.name)
+    if not isinstance(date, str):
+        raise ValueError(f"{path / 'meta.json'}: invalid start date")
+    return {"id": path.name, "kind": "run", "path": path, "meta": meta,
+            "date": date, "method": "database"}
+
+
+def _damaged_member(path, kind, error):
+    # The permanent ID of a modern archive still identifies the date when its
+    # manifest cannot be read. A legacy manual label need not contain a date.
+    stamp = path.name[len("import-"):] if path.name.startswith("import-") else path.name
+    day = _stamp_to_date(stamp) if re.match(r"^\d{8}T\d{6}(?:-|$)", stamp) else ""
+    return {"id": path.name, "kind": kind, "path": path, "date": day,
+            "meta": {}, "source": {}, "method": "database" if kind == "run" else "",
+            "damage": {"manifest": [str(error)]}}
+
+
+def run_members(outdir: Path, *, draft=False) -> list[dict]:
     """Discover finalized archives, including legacy archives with counts."""
     runs = []
     for path in (outdir / "runs").glob("*"):
         if not path.is_dir() or path.name.startswith("."):
             continue
-        if not run_ready(path):
-            print(f"Skipping unfinished run: {path}", file=sys.stderr)
-            continue
-        meta = read_json(path / "meta.json", {})
-        if not (path / "counts.json").is_file():
-            if meta or any(path.glob("*.json")) or any((path / "records").glob("*.json")):
-                raise ValueError(f"{path / 'counts.json'}: required evidence is missing")
-            continue
-        date = meta.get("started") or _stamp_to_date(path.name)
-        if not isinstance(date, str):
-            raise ValueError(f"{path / 'meta.json'}: invalid start date")
-        runs.append({"id": path.name, "kind": "run", "path": path, "meta": meta,
-                     "date": date, "method": "database"})
+        try:
+            member = _run_member(path, draft=draft)
+        except (ValueError, OSError) as error:
+            if not draft:
+                raise
+            member = _damaged_member(path, "run", error)
+        if member is not None:
+            runs.append(member)
     return sorted(runs, key=lambda m: (m["date"], m["id"]))
 
 
@@ -723,22 +834,28 @@ def _source(path):
     return src
 
 
-def members(outdir: Path, project: dict | None = None) -> list[dict]:
+def members(outdir: Path, project: dict | None = None, *, draft=False) -> list[dict]:
     """Included completed runs and archived manual sources, oldest first."""
     outdir = Path(outdir)
     p = project or load_project(outdir)
-    out = [m for m in run_members(outdir) if m["id"] not in p["exclude"]]
+    out = [m for m in run_members(outdir, draft=draft) if m["id"] not in p["exclude"]]
     for m in out:
         m["label"] = p["labels"].get(m["id"], "")
     for d in sorted((outdir / "manual").glob("*")):
         if not d.is_dir() or d.name.startswith(".") or d.name in p["exclude"]:
             continue
-        if not (d / "records.json").is_file():
-            raise ValueError(f"{d / 'records.json'}: required evidence is missing")
-        src = _source(d)
-        out.append({"id": d.name, "kind": "manual", "path": d,
-                    "date": src.get("ingested", ""), "label": p["labels"].get(d.name, ""),
-                    "source": src, "method": src.get("method", "other")})
+        try:
+            src = _source(d)
+            if not draft and not (d / "records.json").is_file():
+                raise ValueError(f"{d / 'records.json'}: required evidence is missing")
+            member = {"id": d.name, "kind": "manual", "path": d, "date": src.get("ingested", ""),
+                      "source": src, "method": src.get("method", "other")}
+        except (OSError, ValueError) as error:
+            if not draft:
+                raise
+            member = _damaged_member(d, "manual", error)
+        member["label"] = p["labels"].get(d.name, "")
+        out.append(member)
     return sorted(out, key=lambda m: (m["date"], m.get("source", {}).get("same_time_order", 0)))
 
 
@@ -747,7 +864,7 @@ def tag_occurrences(records, prefix):
         r.setdefault("occurrence_id", f"{prefix}/{index}")
 
 
-def member_records(m: dict, aliases: dict | None = None) -> list[dict]:
+def member_records(m: dict, aliases: dict | None = None, *, problems=None) -> list[dict]:
     """Raw records with stable occurrence IDs. Check expected evidence before merging."""
     aliases = aliases or {}
     path = m["path"]
@@ -763,27 +880,61 @@ def member_records(m: dict, aliases: dict | None = None) -> list[dict]:
         if modern:
             disagrees = set(expected).symmetric_difference(f.name for f in files)
             if disagrees:
-                raise ValueError(f"{path / 'records'}: files disagree with meta.json: {', '.join(sorted(disagrees))}")
+                message = f"{path / 'records'}: files disagree with meta.json: {', '.join(sorted(disagrees))}"
+                if problems is None:
+                    raise ValueError(message)
+                problems.extend((message, Path(name).stem) for name in sorted(disagrees))
+                files = [f for f in files if f.name in expected]
         for f in files:
-            batch = read_json(f, [], required=True)
-            if modern and len(batch) != expected[f.name]:
-                raise ValueError(f"{f}: row count disagrees with meta.json")
+            try:
+                batch = read_json(f, [], required=True)
+                if modern and len(batch) != expected[f.name]:
+                    raise ValueError(f"{f}: row count disagrees with meta.json")
+            except (OSError, ValueError) as error:
+                if problems is None:
+                    raise
+                problems.append((str(error), f.stem))
+                continue
             tag_occurrences(batch, f"{m['id']}/{f.stem}")
             for r in batch:
                 r.setdefault("block", f.stem.rsplit("_", 1)[0])
                 r.setdefault("backend", f.stem.rsplit("_", 1)[-1])
             recs.extend(batch)
-        combined = read_json(path / "all_records.json", [], required=modern)
+        try:
+            combined = read_json(path / "all_records.json", [], required=modern)
+        except (OSError, ValueError) as error:
+            if problems is None:
+                raise
+            problems.append((str(error), None))
+            combined = []
         if combined:
             # Old combined records may enrich author/year metadata or use the old
             # title rule. Their DOI or whole retained title must still appear in raw evidence.
             raw_dois = {rec_key(r) for r in recs if r.get("doi")}
             raw_titles = {(r.get("title") or "").casefold() for r in recs}
+            # Some historical archives put DOI-level OA only in the combined file.
+            # Prefer actual raw observations when present so conflicts remain inspectable.
+            observed = {rec_key(r) for r in recs if "is_oa" in r or r.get("oa_evidence")}
+            legacy_oa = {}
             for item in combined:
                 present = (rec_key(item) in raw_dois if item.get("doi")
                            else (item.get("title") or "").casefold() in raw_titles)
                 if not present:
-                    raise ValueError(f"{path / 'records'}: raw occurrence missing for a record in all_records.json")
+                    message = f"{path / 'records'}: raw occurrence missing for a record in all_records.json"
+                    if problems is None:
+                        raise ValueError(message)
+                    stem = (f"{item['block']}_{item['backend']}"
+                            if item.get("block") and item.get("backend") else None)
+                    if (message, stem) not in problems:
+                        problems.append((message, stem))
+                    continue
+                if item.get("doi") and rec_key(item) not in observed:
+                    observations = _oa_observations(item, "all_records.json@" + m["id"])
+                    if observations:
+                        legacy_oa.setdefault(rec_key(item), []).extend(observations)
+            for r in recs:
+                if rec_key(r) in legacy_oa:
+                    r["oa_evidence"] = legacy_oa[rec_key(r)]
     else:
         f = path / "records.json"
         src = m["source"]
@@ -832,12 +983,22 @@ def rec_key(r: dict) -> str:
     return "occurrence:" + r["occurrence_id"] if r.get("occurrence_id") else ""
 
 
+def _oa_observations(record, source):
+    if record.get("oa_evidence"):
+        return record["oa_evidence"]
+    if type(record.get("is_oa")) is not bool:
+        return []
+    fields = {k: record[k] for k in _OA_FIELDS if k in record}
+    return [dict(fields, source=source, block=record.get("block", ""))]
+
+
 def merge(records: list[dict]) -> list[dict]:
     """Deduplicate across members. Keeps the richest copy (longest abstract,
     highest citation count, first DOI seen) and records provenance:
     found_by = ["backend@member", ...], first_seen = earliest member date."""
     by = {}
     titles = {}
+    observations = {}
     for r in records:
         k = rec_key(r)
         if not k:
@@ -846,7 +1007,12 @@ def merge(records: list[dict]) -> list[dict]:
         title = " ".join((r.get("title") or "").casefold().split())
         if title:
             titles.setdefault(title, set()).add(k)
-        tags = list(r.get("found_by") or [f"{r.get('backend', '?')}@{r.get('member', '?')}"])
+        source = f"{r.get('backend', '?')}@{r.get('member', '?')}"
+        tags = list(r.get("found_by") or [source])
+        for observation in _oa_observations(r, source):
+            evidence = observations.setdefault(k, [])
+            if observation not in evidence:
+                evidence.append(observation)
         if k not in by:
             c = dict(r)
             c["found_by"] = tags                      # an already-merged record keeps its provenance
@@ -866,7 +1032,7 @@ def merge(records: list[dict]) -> list[dict]:
                 c["abstract"] = r["abstract"]
             if (r.get("cited_by") or 0) > (c.get("cited_by") or 0):
                 c["cited_by"] = r["cited_by"]
-            for f in ("doi", "issn", "url", "journal", "year"):
+            for f in ("doi", "issn", "url", "journal", "year", "title", "authors"):
                 if not c.get(f) and r.get(f):
                     c[f] = r[f]
             # a preprint label loses to the published venue another source knows
@@ -875,6 +1041,19 @@ def merge(records: list[dict]) -> list[dict]:
                 c["journal"] = r["journal"]
             if r.get("member_date", "") and (not c["first_seen"] or r["member_date"] < c["first_seen"]):
                 c["first_seen"] = r["member_date"]
+    for key, evidence in observations.items():
+        record = by[key]
+        record["oa_evidence"] = evidence
+        if len({e["is_oa"] for e in evidence}) > 1:
+            record["oa_conflict"] = True
+            for field in _OA_FIELDS:
+                record.pop(field, None)
+        else:
+            record["is_oa"] = evidence[0]["is_oa"]
+            for observation in evidence:
+                for field in _OA_FIELDS[1:]:
+                    if observation.get(field) and not record.get(field):
+                        record[field] = observation[field]
     for keys in titles.values():
         if len(keys) > 1:
             for k in keys:
@@ -977,8 +1156,8 @@ def main() -> int:
     s.add_argument("--kind", default="auto", choices=("auto", "ris", "bibtex", "bib", "csv", "json"))
     s.add_argument("--who", default="", help="who obtained these records")
     s.add_argument("--origin", default="", help="where from (e.g. 'Zotero library X', 'WoS UI')")
-    s.add_argument("--method", default="other", choices=METHODS,
-                   help="PRISMA 2020 identification method (default: other)")
+    s.add_argument("--method", choices=METHODS,
+                   help="PRISMA 2020 identification method (inherits the linked search method, otherwise other)")
     s.add_argument("--note", default="")
     s.add_argument("--reported-hits", type=int, default=_UNSET, help="database hit count recorded by the operator")
     s.add_argument("--search-date", default="", help="operator-recorded database search date (YYYY-MM-DD)")

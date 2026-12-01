@@ -159,12 +159,11 @@ filter. <code>junk.json</code> holds removed records when present. Open
 pages received. Inspect <code>errors.json</code> for retrieval failures
 and <code>oa.json</code> for unresolved Unpaywall lookups when
 requested.</p>
-<p>On the development branch, <code>meta.json</code> records a
-timestamp-plus-UUID run ID. The full folder name identifies the run even
-after moving the project. Older timestamp-only archives still work. In
-<code>counts_history.csv</code>, <code>timestamp</code> records the
-start time and <code>run_id</code> distinguishes simultaneous
-searches.</p>
+<p><code>meta.json</code> records a timestamp-plus-UUID run ID. The full
+folder name identifies the run even after moving the project. Older
+timestamp-only archives still work. In <code>counts_history.csv</code>,
+<code>timestamp</code> records the start time and <code>run_id</code>
+distinguishes simultaneous searches.</p>
 <p>If writing history fails, correct the reported problem. Replace
 <code>RUN_DIR</code> below with the archive path. The command reads
 saved counts offline and can be repeated.</p>
@@ -183,6 +182,11 @@ once toward retrieval. To record a correction, use
 archive.</p>
 <div class="sourceCode" id="cb5"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py ingest references.ris <span class="at">--name</span> references-01 <span class="at">--method</span> citation</span>
 <span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py status</span></code></pre></div>
+<p>For a database that reported 37 hits, record the count and search
+date when importing the rows you exported. The report shows the observed
+hits and the number of records actually imported separately.</p>
+<div class="sourceCode" id="cb6"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py ingest wos.ris <span class="at">--method</span> database <span class="dt">\</span></span>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">--reported-hits</span> 37 <span class="at">--search-date</span> 2026-11-30</span></code></pre></div>
 <p>For Web of Science, the <code>wos</code> backend uses an entitled
 Starter API key. For a manual search, <code>wos_manual.py prep</code>
 prepares queries, <code>walk</code> guides entry in the interface and
@@ -198,9 +202,9 @@ keep their original text.</p>
 during February. Its retrieval totals include records found again in
 February. An earlier manual import also establishes a first
 appearance.</p>
-<div class="sourceCode" id="cb6"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--latest</span> <span class="at">--level</span> simple <span class="at">--format</span> md</span>
-<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
-<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
+<div class="sourceCode" id="cb7"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--latest</span> <span class="at">--level</span> simple <span class="at">--format</span> md</span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
 <p>Enter observed screening totals in <code>prisma.json</code> for a run
 or <code>screening.json</code> for the project. Regenerate the
 unfiltered report for that population. Filtered reports leave screening

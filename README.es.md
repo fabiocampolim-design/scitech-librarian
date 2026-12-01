@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 28ba1e6b8a87a13e -->
+<!-- source-digest: 0f90854bd3822458 -->
 
 [English](README.md) · [Português (Brasil)](README.pt-BR.md) · **Español** · [Deutsch](README.de.md) · [Français](README.fr.md)
 
@@ -7,7 +7,7 @@ Busca en bases académicas, guarda la consulta enviada a cada una y vuelve a las
 
 ## Ejecuta tu primera búsqueda
 
-Usa Python 3.9 o posterior. Este ejemplo recupera hasta cinco registros de arXiv para el bloque sobre células solares del archivo de consultas incluido. Ejecuta los comandos en una terminal.
+Usa Python 3.9 o posterior. Este ejemplo recupera hasta cinco registros de arXiv para el bloque sobre células solares del archivo de consultas incluido. Ejecuta los comandos en una terminal. arXiv funciona sin clave de API.
 
 ```sh
 git clone https://github.com/fabiocampolim-design/scitech-librarian
@@ -20,6 +20,20 @@ python report.py --project --format html
 Abre el informe HTML en el directorio indicado por el último comando. Cada búsqueda guarda en `lit/runs/` sus consultas, recuentos y registros recuperados. Abre `all_records.ris` en tu gestor bibliográfico.
 
 Para tu revisión, copia `queries.example.json`, edita los términos e indica la copia con `--queries`. Selecciona las bases con `--backends`. Utiliza el mismo `--outdir` para las búsquedas e importaciones del proyecto.
+
+### Configura las claves y comprueba el acceso
+
+Para una base que requiera clave, copia la [plantilla de credenciales](.env.example) a `.env` junto a `librarian.py`. Usa `cp .env.example .env` en macOS/Linux o `Copy-Item .env.example .env` en PowerShell. En la copia privada, sustituye los valores de ejemplo solo para los servicios que uses. Las variables de entorno ya definidas tienen prioridad. La plantilla enlaza las páginas para obtener las claves.
+
+```dotenv
+SCOPUS_API_KEY=your-scopus-key
+WOS_STARTER_KEY=your-web-of-science-key
+ADS_TOKEN=your-nasa-ads-token
+OPENALEX_API_KEY=your-openalex-key
+CONTACT_EMAIL=you@example.org
+```
+
+Comprueba el acceso con, por ejemplo, `python librarian.py --selftest --backends scopus`. Si la suscripción exige acceso desde el campus, conéctate primero a la VPN institucional. Librarian informa de claves ausentes, denegaciones de acceso y fallos de red. No puede detectar el estado de la VPN. Una denegación también puede deberse a una clave inválida o a la falta de permiso para la API.
 
 ## Cómo dar continuidad a una revisión
 
@@ -41,7 +55,7 @@ El ejemplo usa el número de registros únicos como total provisional de registr
 
 - [Manual de uso](docs/USER_MANUAL.es.md) ([HTML](docs/USER_MANUAL.es.html) · [PDF](docs/USER_MANUAL.es.pdf)) · [Ejemplo de búsqueda](docs/WALKTHROUGH.md)
 - [Instrucciones para agentes](SKILL.md) · [CLI](AGENTS.md)
-- [Ejemplo de informe de proyecto](samples/project/report.md). Los informes de ejemplo se generaron con la versión 3.6.0.
+- [Ejemplo de informe de proyecto](samples/project/report.md). Los informes ilustrados se generaron con la versión 3.6.0. El [ejemplo de actualización de febrero](samples/project/report_diff.md) usa registros ficticios.
 
 ## Próximas fuentes
 

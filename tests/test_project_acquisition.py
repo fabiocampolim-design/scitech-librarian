@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -102,6 +103,45 @@ class AcquisitionTests(unittest.TestCase):
         self.assertEqual(read(run / "backends.json")["ads"]["auth"]["env"], "ADS_TOKEN")
         self.assertEqual(read(run / "counts.json")["A"]["ads"], 350)
         self.assertEqual(len(read(run / "records/A_ads.json")), 200)
+
+    def test_bad_oa_cache_preserves_acquisition_and_the_original_cache(self):
+        cache = self.out / "unpaywall_cache.json"
+        cache.write_text("[", encoding="utf-8")
+        page = {"response": {"numFound": 1, "docs": [{"title": ["Example"], "doi": ["10.5555/one"]}]}}
+        with patch.object(librarian, "CONTACT", "researcher@example.org"):
+            status, console = self.search([page], self.args + ["--pdfs"])
+        self.assertEqual(status, 1, console)
+        member, = project.run_members(self.out)
+        run = member["path"]
+        self.assertEqual(read(run / "state.json")["status"], "partial")
+        self.assertEqual(read(run / "counts.json"), {"A": {"ads": 1}})
+        self.assertEqual(len(project.member_records(member)), 1)
+        self.assertEqual(cache.read_text(encoding="utf-8"), "[")
+        oa = read(run / "oa.json")
+        self.assertEqual(oa["unresolved"]["10.5555/one"]["kind"], "cache")
+        self.assertIn(cache.name, oa["error"])
+        self.assertIn(cache.name, console)
+        self.assertTrue((self.out / "counts_history.csv").is_file())
+
+    def test_interrupt_reading_oa_cache_still_finalizes_the_search(self):
+        page = {"response": {"numFound": 1, "docs": [{"title": ["Example"], "doi": ["10.5555/one"]}]}}
+        with patch.object(librarian, "CONTACT", "researcher@example.org"), \
+                patch.object(librarian, "read_oa_cache", side_effect=KeyboardInterrupt):
+            status, console = self.search([page], self.args + ["--pdfs"])
+        self.assertEqual(status, 130, console)
+        member, = project.run_members(self.out)
+        self.assertEqual(read(member["path"] / "oa.json")["unresolved"]["10.5555/one"]["kind"], "interrupted")
+
+    def test_interrupted_acquisition_does_not_start_oa_requests(self):
+        page = ads_page()
+        page["response"]["docs"][0]["doi"] = ["10.5555/one"]
+        with patch.object(librarian, "CONTACT", "researcher@example.org"), \
+                patch.object(librarian, "unpaywall", return_value={"is_oa": True}) as oa:
+            status, console = self.search([page, KeyboardInterrupt()], self.args + ["--pdfs"])
+        self.assertEqual(status, 130, console)
+        oa.assert_not_called()
+        run, = (self.out / "runs").iterdir()
+        self.assertEqual(read(run / "oa.json")["unresolved"]["10.5555/one"]["kind"], "interrupted")
 
     def test_killed_search_keeps_whole_first_page_and_exact_query(self):
         # Exit without unwinding any Python stack, immediately upon requesting page two.
@@ -388,6 +428,92 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         status, output = self.search(transport, self.args + ["--selftest"])
         self.assertEqual(status, 0, output)
         self.assertEqual(contacted, ["api.adsabs.harvard.edu"])
+
+    def test_selftest_uses_only_approved_project_sources_and_explicit_oa(self):
+        args = self.args[:self.args.index("--backends")] + ["--selftest"]
+        contacted = []
+        def offline(url, *args, **kwargs):
+            contacted.append(urlsplit(url).hostname)
+            return {"response": {"numFound": 0}}
+        with patch.object(librarian, "CONTACT", "researcher@example.org"):
+            status, console = self.search(offline, args)
+            self.assertEqual((status, contacted), (2, []), console)
+            self.assertIn("--backends", console)
+            (self.out / "project.json").write_text('{"approved_backends":["ads"]}', encoding="utf-8")
+            status, console = self.search(offline, args)
+            self.assertEqual((status, contacted), (0, ["api.adsabs.harvard.edu"]), console)
+            status, console = self.search([librarian.BackendError("timeout", "network")], args)
+            self.assertEqual(status, 1, console)
+
+    def test_invalid_groups_stop_before_acquisition_with_the_block_and_file(self):
+        for config in ({"groups": ["laser", "optics"]}, {"groups": [[]]}, {"groups": [[" "]]},
+                       {"groups": [["stars"]], "arxiv_groups": [-1]},
+                       {"groups": [["stars"]], "arxiv_groups": [1]}):
+            with self.subTest(config=config):
+                self.queries.write_text(json.dumps({"A": config}), encoding="utf-8")
+                status, console = self.search([], self.args)
+                self.assertEqual(status, 2, console)
+                self.assertIn(str(self.queries), console)
+                self.assertIn("A", console)
+                self.assertFalse((self.out / "runs").is_dir())
+
+    def test_closed_access_diagnostics_explain_vpn_as_one_possible_action(self):
+        args = [arg if arg != "ads" else "scopus" for arg in self.args]
+        with patch.dict(os.environ, SCOPUS_API_KEY="offline"):
+            for mode in ([], ["--selftest"]):
+                status, console = self.search([librarian.BackendError("Denied", "auth", 403)], args + mode)
+                self.assertNotEqual(status, 0)
+                self.assertIn("VPN", console)
+                self.assertNotIn("usually means", console)
+                self.assertIn("entitlement", console)
+
+    def test_modern_history_rejects_incomplete_block_matrix(self):
+        status, console = self.search([{"response": {"numFound": 0, "docs": []}}])
+        self.assertEqual(status, 0, console)
+        run, = (self.out / "runs").iterdir()
+        history = self.out / "counts_history.csv"
+        history.unlink()
+        for counts in ({}, {"A": {}}):
+            with self.subTest(counts=counts):
+                (run / "counts.json").write_text(json.dumps(counts), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "missing.*A/ads"):
+                    librarian.publish_run_history(run)
+                self.assertFalse(history.exists())
+
+    def test_archive_keeps_acquisition_settings_and_build_identity(self):
+        self.queries.write_text(json.dumps({b: {"groups": [[b]]} for b in ("A", "B")}), encoding="utf-8")
+        status, console = self.search([{"response": {"numFound": 0, "docs": []}}] * 2,
+                                      self.args + ["--pdfs", "--pdf-blocks", "A", "--timeout", "17"])
+        self.assertEqual(status, 0, console)
+        run, = (self.out / "runs").iterdir()
+        meta = read(run / "meta.json")
+        self.assertEqual((meta["timeout"], meta["pdf_blocks"]), (17, ["A"]))
+        self.assertEqual(read(run / "oa.json")["blocks"], ["A"])
+        self.assertRegex(meta["source_sha256"], "^[a-f0-9]{64}$")
+
+    def test_runtime_imports_do_not_require_live_overlay_to_read_evidence(self):
+        tools = self.out / "tools"
+        tools.mkdir()
+        for module in ROOT.glob("*.py"):
+            shutil.copyfile(module, tools / module.name)
+        (self.out / "backends.json").write_text("broken", encoding="utf-8")
+        status, console = self.search([{"response": {"numFound": 0, "docs": []}}])
+        self.assertEqual(status, 0, console)
+        run, = (self.out / "runs").iterdir()
+        for cmd in ([str(tools / "project.py"), "status", "--outdir", str(self.out)],
+                    [str(tools / "report.py"), str(run), "--format", "md"]):
+            result = subprocess.run([sys.executable, *cmd], cwd=self.out, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        script = "import librarian; print(librarian.BACKENDS['ads'])"
+        res = subprocess.run([sys.executable, "-c", script], cwd=tools, capture_output=True, text=True)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("backends.json", res.stderr)
+
+    def test_ris_exports_full_abstract(self):
+        row = librarian._rec("Title", "2020", "10.5555/one", "J", [], "", abstract="A" * 6020)
+        ris = self.out / "test.ris"
+        librarian.write_ris([row], ris)
+        self.assertEqual(project.parse_ris(ris.read_text(encoding="utf-8"))[0]["abstract"], row["abstract"])
 
     def test_standalone_preserves_ambiguous_title_prefix_matches(self):
         prefix = "a" * 100

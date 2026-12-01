@@ -162,12 +162,12 @@ rodada. Uma rodada parcial preserva as páginas recebidas. Consulte
 <code>errors.json</code> para falhas de recuperação e, se solicitou o
 Unpaywall, <code>oa.json</code> para consultas sem resposta
 conclusiva.</p>
-<p>Na versão em desenvolvimento, <code>meta.json</code> registra um ID
-composto por data, hora e UUID. O nome completo da pasta identifica a
-rodada mesmo após mover o projeto. Arquivos antigos identificados apenas
-pela data e hora continuam válidos. Em <code>counts_history.csv</code>,
-<code>timestamp</code> registra o início e <code>run_id</code> distingue
-buscas simultâneas.</p>
+<p><code>meta.json</code> registra um ID composto por data, hora e UUID.
+O nome completo da pasta identifica a rodada mesmo após mover o projeto.
+Arquivos antigos identificados apenas pela data e hora continuam
+válidos. Em <code>counts_history.csv</code>, <code>timestamp</code>
+registra o início e <code>run_id</code> distingue buscas
+simultâneas.</p>
 <p>Se a gravação do histórico falhar, corrija o problema indicado.
 Substitua <code>RUN_DIR</code> pelo caminho da rodada. O comando lê as
 contagens salvas sem acessar a rede e pode ser repetido.</p>
@@ -186,6 +186,11 @@ uma vez no total recuperado. Para registrar uma correção, use
 arquivo do projeto.</p>
 <div class="sourceCode" id="cb5"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py ingest references.ris <span class="at">--name</span> references-01 <span class="at">--method</span> citation</span>
 <span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py status</span></code></pre></div>
+<p>Se a base informou 37 resultados, registre esse total e a data da
+busca ao importar as linhas exportadas. O relatório distingue o total
+informado da quantidade efetivamente importada.</p>
+<div class="sourceCode" id="cb6"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py ingest wos.ris <span class="at">--method</span> database <span class="dt">\</span></span>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">--reported-hits</span> 37 <span class="at">--search-date</span> 2026-11-30</span></code></pre></div>
 <p>Para Web of Science, o provedor <code>wos</code> usa uma chave
 autorizada da API Starter. Na busca manual,
 <code>wos_manual.py prep</code> prepara as consultas, <code>walk</code>
@@ -202,9 +207,9 @@ mantêm o texto original.</p>
 todo o projeto foi em fevereiro. O total recuperado inclui os registros
 reencontrados nesse mês. Uma importação manual anterior também
 estabelece a data do primeiro registro.</p>
-<div class="sourceCode" id="cb6"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--latest</span> <span class="at">--level</span> simple <span class="at">--format</span> md</span>
-<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
-<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
+<div class="sourceCode" id="cb7"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--latest</span> <span class="at">--level</span> simple <span class="at">--format</span> md</span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
 <p>Registre os totais observados na triagem em <code>prisma.json</code>
 para uma rodada ou em <code>screening.json</code> para o projeto. Gere
 novamente o relatório sem filtros para essa população. Relatórios

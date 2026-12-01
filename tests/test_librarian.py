@@ -1815,12 +1815,15 @@ check("the README says which version produced the committed samples",
 # version, so the claim is checkable instead of trusted.
 _claimed = _re2.search(r"produced by\s+version ([0-9]+(?:\.[0-9]+)*)", _readme)
 _sample_versions = set()
+_update_version = None
 for _samp in sorted((HERE.parent / "samples").glob("*/report*.md")):
     _m = _re2.search(r"scitech-librarian ([0-9]+(?:\.[0-9]+)*)", _samp.read_text(encoding="utf-8"))
-    if _m:
+    if _m and _samp.name == "report_diff.md":
+        _update_version = _m.group(1)
+    elif _m:
         _sample_versions.add(_m.group(1))
-check("every committed sample report was produced by the version the README claims",
-      _claimed is not None and _sample_versions == {_claimed.group(1)},
+check("illustrated samples match their stated version and the synthetic update uses the current format",
+      _claimed is not None and _sample_versions == {_claimed.group(1)} and _update_version == lib.VERSION,
       f"README says {_claimed.group(1) if _claimed else '?'}, samples say {sorted(_sample_versions)}")
 # (g) dead code and per-record rework found by reading
 check("journals.py asks 'no subcommand?' once, not twice",

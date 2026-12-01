@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 28ba1e6b8a87a13e -->
+<!-- source-digest: 0f90854bd3822458 -->
 
 [English](README.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · **Deutsch** · [Français](README.fr.md)
 
@@ -7,7 +7,7 @@ Durchsuchen Sie wissenschaftliche Datenbanken und speichern Sie die jeweilige Su
 
 ## Die erste Suche starten
 
-Sie benötigen Python ab Version 3.9. Dieses Beispiel ruft für den Suchblock zu Solarzellen aus der mitgelieferten Datei bis zu fünf Datensätze von arXiv ab. Führen Sie die Befehle in einem Terminal aus.
+Sie benötigen Python ab Version 3.9. Dieses Beispiel ruft für den Suchblock zu Solarzellen aus der mitgelieferten Datei bis zu fünf Datensätze von arXiv ab. Führen Sie die Befehle in einem Terminal aus. arXiv funktioniert ohne API-Schlüssel.
 
 ```sh
 git clone https://github.com/fabiocampolim-design/scitech-librarian
@@ -20,6 +20,20 @@ python report.py --project --format html
 Öffnen Sie den HTML-Bericht im Verzeichnis, das der letzte Befehl ausgibt. Unter `lit/runs/` liegen für jeden Lauf die Suchanfragen, Trefferzahlen und abgerufenen Datensätze. Öffnen Sie `all_records.ris` in Ihrer Literaturverwaltung.
 
 Kopieren Sie für Ihre eigene Recherche `queries.example.json`, passen Sie die Suchbegriffe an und übergeben Sie die Kopie mit `--queries`. Wählen Sie Datenbanken mit `--backends`. Nutzen Sie für Suchen und Importe eines Projekts dasselbe `--outdir`.
+
+### Schlüssel einrichten und Zugriff prüfen
+
+Für Datenbanken mit Schlüssel kopieren Sie die [Zugangsdatenvorlage](.env.example) nach `.env` neben `librarian.py`. Verwenden Sie unter macOS/Linux `cp .env.example .env` und in PowerShell `Copy-Item .env.example .env`. Ersetzen Sie in der privaten Kopie die Platzhalter für die benötigten Dienste. Bereits gesetzte Umgebungsvariablen haben Vorrang. Die Vorlage verlinkt die Seiten der Anbieter für API-Schlüssel.
+
+```dotenv
+SCOPUS_API_KEY=your-scopus-key
+WOS_STARTER_KEY=your-web-of-science-key
+ADS_TOKEN=your-nasa-ads-token
+OPENALEX_API_KEY=your-openalex-key
+CONTACT_EMAIL=you@example.org
+```
+
+Prüfen Sie den Zugang etwa mit `python librarian.py --selftest --backends scopus`. Erfordert Ihr Abonnement einen Zugang über das Campusnetz, verbinden Sie sich zuerst mit dem VPN Ihrer Einrichtung. Librarian meldet fehlende Schlüssel, verweigerten Zugriff und Netzwerkfehler. Den VPN-Status kann das Programm nicht erkennen. Auch ein ungültiger Schlüssel oder eine fehlende API-Berechtigung kann zur Ablehnung führen.
 
 ## Eine Literaturrecherche fortführen
 
@@ -41,7 +55,7 @@ Im Beispiel dient die Zahl der eindeutigen Datensätze als vorläufige Screening
 
 - [Benutzerhandbuch](docs/USER_MANUAL.de.md) ([HTML](docs/USER_MANUAL.de.html) · [PDF](docs/USER_MANUAL.de.pdf)) · [Recherchebeispiel](docs/WALKTHROUGH.md)
 - [Anleitung für Agenten](SKILL.md) · [CLI](AGENTS.md)
-- [Beispiel eines Projektberichts](samples/project/report.md). Die Beispielberichte wurden mit Version 3.6.0 erstellt.
+- [Beispiel eines Projektberichts](samples/project/report.md). Die abgebildeten Berichte wurden mit Version 3.6.0 erstellt. Das [Beispiel für das Februar-Update](samples/project/report_diff.md) verwendet fiktive Datensätze.
 
 ## Geplante Erweiterungen
 

@@ -114,25 +114,29 @@ class ReportingTests(unittest.TestCase):
         report.apply_filters(data, blocks=["A"])
         self.assertEqual(0, report.stats(data)["n_identified"])
 
-    def test_malformed_search_metadata_names_input_before_writing_a_report(self):
+    def test_malformed_search_metadata_is_identified_in_a_project_draft(self):
         run = self.archive("20260101T000000", {"Q": {"ads": 4}})
         save(run / "meta.json", {"blocks": "wrong", "backends": ["ads"]})
-        for args in ((run,), ("--project",)):
-            result = self.cli(*args)
-            self.assertNotEqual(0, result.returncode)
-            self.assertIn(str(run / "meta.json"), result.stderr)
-            self.assertNotIn("Traceback", result.stderr)
+        result = self.cli(run)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn(str(run / "meta.json"), result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        draft = self.cli("--project")
+        self.assertEqual(0, draft.returncode, draft.stderr)
+        text = next(self.root.glob("reports/*/report.md")).read_text(encoding="utf-8")
+        self.assertIn(str(run / "meta.json"), text)
 
-    def test_damaged_history_aborts_report_before_writing(self):
+    def test_damaged_history_is_reported_without_speculative_discoveries(self):
         run = self.archive("20260101T000000", {"Q": {"ads": 1}}, paper("Q", "ads"))
         self.archive("20260201T000000", {"Q": {"ads": 1}}, paper("Q", "ads"))
         bad = run / "records" / "Q_ads.json"
         bad.write_text("[", encoding="utf-8")
         result = self.cli("--project", "--diff", "--since", "2026-02-01")
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn(str(bad), result.stderr)
+        self.assertEqual(0, result.returncode, result.stderr)
+        text = next(self.root.glob("reports/*/report.md")).read_text(encoding="utf-8")
+        self.assertIn(str(bad), text)
+        self.assertIn("| Total | 1 | 1 | 1 | 1 | -- |", text)
         self.assertEqual("[", bad.read_text())
-        self.assertFalse(list(self.root.glob("reports/*/report.md")))
 
     def test_running_archive_cannot_publish(self):
         old = self.archive("20260101T000000", {"Q": {"ads": 1}}, paper("Q", "ads"))
@@ -168,6 +172,83 @@ class ReportingTests(unittest.TestCase):
         ascii_flow = report._ascii_flow(pn)
         self.assertIn("IDENTIFICATION VIA OTHER METHODS", ascii_flow.splitlines()[0])
         self.assertEqual(1, ascii_flow.count("Studies included"))
+
+    def test_mixed_flow_reconciles_duplicates_in_each_route_and_across_routes(self):
+        self.archive("20260101T000000", {"Q": {"ads": 1}}, paper("Q", "ads"))
+        src = self.root / "cited.csv"
+        src.write_text("title,doi\nShared,10.1234/shared\nNew,10.1234/y\nNew,10.1234/y\n")
+        project.ingest(self.root, [src], "reference list", method="citation")
+        data = report.load_project(self.root)
+        md = report.render_md(*report.build(data))
+        for label, count in (("Unique records across all routes", 2),
+                             ("Database records available for screening", 1),
+                             ("Duplicates within other methods", 1),
+                             ("Other-method records also found in databases", 1),
+                             ("Unique records found only by other methods", 1)):
+            self.assertIn(f"| {label} | {count} |", md)
+        pn = report.prisma_numbers(data, report.stats(data))
+        self.assertIsNone(pn["screened"])
+        self.assertIn("Also found in databases (n = 1)", report._ascii_flow(pn))
+
+    def test_inconsistent_screening_form_keeps_verifiable_stages(self):
+        run = self.archive("20260101T000000", {"Q": {"ads": 3}}, paper("Q", "ads"))
+        save(run / "prisma.json", {"records_screened": 1, "records_excluded": 9})
+        data = report.load_run(run)
+        self.assertIsNone(report.prisma_numbers(data, report.stats(data))["excluded"])
+        md = report.render_md(*report.build(data))
+        self.assertIn("records_excluded=9", md)
+        self.assertIn("records_screened=1", md)
+        self.assertEqual(9, json.loads((run / "prisma.json").read_text())["records_excluded"])
+        for prefix in ("reports_", "other_"):
+            save(run / "prisma.json", {prefix + "sought": 5, prefix + "not_retrieved": 4,
+                                       prefix + "assessed": 2})
+            data = report.load_run(run)
+            numbers = report.prisma_numbers(data, report.stats(data))
+            self.assertIsNone(numbers["assessed" if prefix == "reports_" else "other_assessed"])
+            self.assertIn(prefix + "not_retrieved=4", " ".join(report.diagnostics(data)))
+
+    def test_project_summarizes_actual_search_modes(self):
+        run = self.archive("20260101T000000", {"Q": {"ads": 12}})
+        save(run / "meta.json", {"counts_only": True, "limit": 20})
+        md = report.render_md(*report.build(report.load_project(self.root)))
+        self.assertIn("| Mode | counts only (no records fetched) |", md)
+        other = self.archive("20260201T000000", {"Q": {"ads": 1}}, paper("Q", "ads"))
+        save(other / "meta.json", {"counts_only": False, "limit": 10})
+        md = report.render_md(*report.build(report.load_project(self.root)))
+        self.assertIn("Mixed acquisition settings", md)
+
+    def test_same_named_supplemental_files_keep_both_papers_and_method(self):
+        run = self.archive("20260101T000000", {"Q": {"ads": 1}}, paper("Q", "ads"))
+        files = [self.root / name / "export.csv" for name in ("one", "two")]
+        for path in files:
+            path.parent.mkdir()
+            path.write_text(f"title,doi\nExtra {path.parent.name},10.1111/{path.parent.name}\n")
+        for scope in ([run], ["--project"]):
+            out = self.root / ("single" if scope == [run] else "project")
+            result = self.cli(*scope, "--records", *files, "--out", out, "--level", "intermediate")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            md = (out / "report.md").read_text()
+            self.assertIn("Extra one", md)
+            self.assertIn("Extra two", md)
+            self.assertIn("| Records identified via other methods | 2 |", md)
+            self.assertIn("| Records identified from databases | 1 |", md)
+
+    def test_archived_cap_survives_venue_removal(self):
+        run = self.archive("20260101T000000", {"Q": {"ads": 12}})
+        save(run / "junk.json", [paper("Q", "ads")])
+        save(run / "meta.json", {"limit": 1, "acquisition": {"Q": {"ads": {
+            "reported_hits": 12, "retrieved": 1, "effective_limit": 1, "requested_limit": 1,
+            "ordering": "provider default", "stop_reason": "requested_limit"}}}})
+        for d in (report.load_run(run), report.load_project(self.root)):
+            self.assertIn(("Q", "ads", 12), report.stats(d)["capped"])
+            self.assertIn("requested_limit", report.render_md(*report.build(d)))
+
+    def test_builtin_pdf_supplies_original_scientific_text(self):
+        pdf = self.root / "paper.pdf"
+        report._pdf_builtin("β and Δ", pdf)
+        self.assertEqual("β and Δ", pdf.with_suffix(".txt").read_text(encoding="utf-8"))
+        self.assertIn(b"U+03B2", pdf.read_bytes())
+        self.assertIn(b"paper.txt", pdf.read_bytes())
 
     def test_missing_provider_counts_are_unknown_in_single_run(self):
         run = self.archive("20260101T000000", {"Q": {"ads": 4}})
