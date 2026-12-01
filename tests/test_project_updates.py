@@ -130,7 +130,7 @@ class ProjectUpdateTests(unittest.TestCase):
         self.manual_archive("citation-export", "2026-02-06", "catalogue", "B", "citation")
         self.manual_archive("friend", "2026-02-14", "friend", "C", "expert")
         md = self.report("--sources", "manual", "--backends", "manual:catalogue")
-        self.assertIn("| Records identified from databases | 1 |", md)
+        self.assertIn("| Records identified from databases | -- |", md)
         self.assertIn("| Records identified via other methods | 1 |", md)
         self.assertIn("| Records retrieved (downloaded / ingested) | 2 |", md)
         db_row = next(row for row in md.splitlines() if row.startswith("| db-export | manual |"))

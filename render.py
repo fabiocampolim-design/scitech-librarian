@@ -51,7 +51,7 @@ def _flow_boxes(pn: dict) -> list[tuple[str, list[str]]]:
         ("id-left", [_("Records identified from databases"), _("(n = {n})", n=m(pn["identified"]))] + ident),
         ("id-right", [_("Records removed before screening:"),
                       _("automation tools (venue filter) (n = {n})", n=m(pn["automation_removed"])),
-                      _("duplicates removed (n = {n})", n=m(pn["duplicates_removed"]))]),
+                      _("duplicates removed (n = {n})", n=m(pn.get("db_duplicates_removed", pn["duplicates_removed"])))]),
         ("sc-left", [_("Records screened (n = {n})", n=m(pn["screened"]))]),
         ("sc-right", [_("Records excluded (n = {n})", n=m(pn["excluded"]))]),
         ("sc-left2", [_("Reports sought for retrieval (n = {n})", n=m(pn["sought"]))]),
@@ -72,7 +72,34 @@ def _flow_boxes(pn: dict) -> list[tuple[str, list[str]]]:
                             + [_("excluded: {r} (n = {n})", r=r, n=m(k))
                                for r, k in pn["other_excluded_reasons"].items()]),
         ]
+    if pn.get("other_by") and not pn["identified_by"]:
+        boxes = [(key, lines) for key, lines in boxes if key.startswith("ot-") or key == "in-left"]
     return boxes
+
+
+# Database records and records identified through other methods follow
+# separate PRISMA routes. Only the included-studies node is shared.
+_FLOW_ROWS = (
+    ("id-left", "id-right", "ot-id"),
+    ("sc-left", "sc-right", None),
+    ("sc-left2", "sc-right2", "ot-sought"),
+    ("sc-left3", "sc-right3", "ot-assessed"),
+    ("in-left", None, None),
+)
+_FLOW_EDGES = (
+    ("id-left", "sc-left"), ("sc-left", "sc-left2"), ("sc-left2", "sc-left3"),
+    ("sc-left3", "in-left"), ("id-left", "id-right"), ("sc-left", "sc-right"),
+    ("sc-left2", "sc-right2"), ("sc-left3", "sc-right3"),
+    ("ot-id", "ot-sought"), ("ot-sought", "ot-assessed"), ("ot-assessed", "in-left"),
+)
+
+
+def _flow_layout(boxes):
+    columns = [i for i in range(3) if any(row[i] in boxes for row in _FLOW_ROWS)]
+    if "id-left" not in boxes:
+        return [(key,) for key in ("ot-id", "ot-sought", "ot-assessed", "in-left")]
+    return [tuple(key if key in boxes else None for key in (row[i] for i in columns))
+            for row in _FLOW_ROWS]
 
 
 def _ascii_flow(pn: dict) -> str:
@@ -98,20 +125,35 @@ def _ascii_flow(pn: dict) -> str:
         return out
 
     arrow = [" " * (W // 2) + "|", " " * (W // 2) + "v"]
-    lines = [_("IDENTIFICATION")]
-    lines += pair(boxes["id-left"], boxes["id-right"])
-    if "ot-id" in boxes:
-        lines += ["", _("IDENTIFICATION VIA OTHER METHODS")]
-        lines += pair(boxes["ot-id"], boxes["ot-sought"])
-        lines += pair(boxes["ot-assessed"], None, arrow=False)
-    lines += arrow + [_("SCREENING")]
-    lines += pair(boxes["sc-left"], boxes["sc-right"])
-    lines += arrow
-    lines += pair(boxes["sc-left2"], boxes["sc-right2"])
-    lines += arrow
-    lines += pair(boxes["sc-left3"], boxes["sc-right3"])
-    lines += arrow + [_("INCLUDED")]
-    lines += pair(boxes["in-left"], None, arrow=False)
+    if "ot-id" in boxes and "id-left" in boxes:
+        # Keep both routes visible within the 100-column plain-text PDF.
+        # A side outcome is shown inside the database lane with its own arrow.
+        def lanes(left, right):
+            size = max(len(left), len(right))
+            pipe = " " * (W // 2) + "|"
+            return [f"{(left[i] if i < len(left) else pipe):<{W}}     "
+                    + (right[i] if i < len(right) else pipe) for i in range(size)]
+        lines = lanes([_("IDENTIFICATION")], [_("IDENTIFICATION VIA OTHER METHODS")])
+        for primary, side, other in _FLOW_ROWS[:-1]:
+            left = box(boxes[primary] + ["--> " + line for line in boxes[side]])
+            if primary == "sc-left":
+                left.insert(0, _("SCREENING"))
+            lines += lanes(left, box(boxes[other]) if other else [])
+            if primary != "sc-left3":
+                lines += lanes(arrow, arrow if other != "ot-id" and other else [])
+        lines += [" " * (W // 2) + "+" + "-" * (W + 4) + "+",
+                  " " * (W // 2) + "v", _("INCLUDED")]
+    elif "id-left" in boxes:
+        lines = [_("IDENTIFICATION")] + pair(boxes["id-left"], boxes["id-right"])
+        lines += arrow + [_("SCREENING")] + pair(boxes["sc-left"], boxes["sc-right"])
+        lines += arrow + pair(boxes["sc-left2"], boxes["sc-right2"])
+        lines += arrow + pair(boxes["sc-left3"], boxes["sc-right3"])
+        lines += arrow + [_("INCLUDED")]
+    else:
+        lines = [_("IDENTIFICATION VIA OTHER METHODS")] + box(boxes["ot-id"])
+        lines += arrow + box(boxes["ot-sought"]) + arrow + box(boxes["ot-assessed"])
+        lines += arrow + [_("INCLUDED")]
+    lines += box(boxes["in-left"])
     return "\n".join(ln.rstrip() for ln in lines)
 
 
@@ -119,14 +161,10 @@ def _svg_flow(pn: dict) -> str:
     _ = _tr(pn)
     boxes = dict(_flow_boxes(pn))
     bw, lh, pad, gap = 300, 15, 10, 60
-    x_left, x_right = 110, 110 + bw + gap
+    x_left = 110
     y = 20
     els, positions = [], {}
-    order = [("id-left", "id-right")]
-    if "ot-id" in boxes:
-        order += [("ot-id", "ot-sought"), ("ot-assessed", None)]
-    order += [("sc-left", "sc-right"), ("sc-left2", "sc-right2"),
-              ("sc-left3", "sc-right3"), ("in-left", None)]
+    layout = _flow_layout(boxes)
     labels = {"id-left": _("Identification"), "ot-id": _("Other methods"),
               "sc-left": _("Screening"), "in-left": _("Included")}
 
@@ -141,25 +179,31 @@ def _svg_flow(pn: dict) -> str:
         positions[key] = (x, y0, h)
         return h
 
-    for left, right in order:
-        if left in labels:
-            els.append(f'<text x="10" y="{y + 14}" font-size="11" font-weight="bold" '
-                       f'fill="var(--fg)" transform="rotate(-90 10,{y + 14})" '
-                       f'text-anchor="end">{labels[left]}</text>')
-        h = draw(left, x_left, y)
-        if right:
-            hr = draw(right, x_right, y)
-            els.append(f'<line x1="{x_left + bw}" y1="{y + h // 2}" x2="{x_right}" '
-                       f'y2="{y + h // 2}" stroke="var(--line)" marker-end="url(#arr)"/>')
-            h = max(h, hr)
-        y += h + 30
-    lefts = [k for k, _ in order]
-    for a, b in zip(lefts, lefts[1:]):
-        xa, ya, ha = positions[a]
-        xb, yb, _h = positions[b]              # not `_`: that is the translator
-        els.append(f'<line x1="{xa + bw // 2}" y1="{ya + ha}" x2="{xb + bw // 2}" y2="{yb}" '
-                   f'stroke="var(--line)" marker-end="url(#arr)"/>')
-    width = x_right + bw + 20
+    for row in layout:
+        heights = []
+        for column, key in enumerate(row):
+            if not key:
+                continue
+            x = x_left + column * (bw + gap)
+            if key in labels:
+                els.append(f'<text x="{x}" y="{y - 4}" font-size="11" font-weight="bold" '
+                           f'fill="var(--fg)">{html.escape(labels[key])}</text>')
+            heights.append(draw(key, x, y))
+        y += max(heights) + 32
+    for start, end in _FLOW_EDGES:
+        if start not in positions or end not in positions:
+            continue
+        xa, ya, ha = positions[start]
+        xb, yb, hb = positions[end]
+        if ya == yb:
+            path = f"M{xa + bw},{ya + ha // 2} L{xb},{yb + hb // 2}"
+        elif xa == xb:
+            path = f"M{xa + bw // 2},{ya + ha} V{yb}"
+        else:
+            path = f"M{xa + bw // 2},{ya + ha} V{yb + hb // 2} H{xb + bw}"
+        els.append(f'<path data-from="{start}" data-to="{end}" d="{path}" fill="none" '
+                   'stroke="var(--line)" marker-end="url(#arr)"/>')
+    width = x_left + len(layout[0]) * (bw + gap) - gap + 20
     return (f'<svg class="prisma" viewBox="0 0 {width} {y}" width="100%" '
             f'style="max-width:{width}px" xmlns="http://www.w3.org/2000/svg">'
             f'<defs><marker id="arr" markerWidth="8" markerHeight="8" refX="7" refY="4" '
@@ -170,43 +214,40 @@ def _svg_flow(pn: dict) -> str:
 def _tikz_flow(pn: dict) -> str:
     _ = _tr(pn)
     boxes = dict(_flow_boxes(pn))
-    lab = {k: _tex(_(k)) for k in ("Identification", "Other methods", "Screening", "Included")}
-
-    def node(key):
-        return " \\\\ ".join(_tex(w) for ln in boxes[key] for w in textwrap.wrap(ln, 40))
-
+    layout = _flow_layout(boxes)
+    names = {"id-left": "id", "ot-id": "ot", "in-left": "inc"}
+    labels = {"id-left": "Identification", "ot-id": "Other methods",
+              "sc-left": "Screening", "in-left": "Included"}
+    width = 48 if len(layout[0]) == 3 else 62
     out = [
-        "\\begin{center}\\begin{tikzpicture}[node distance=9mm and 12mm,",
-        "  box/.style={draw, rounded corners=2pt, text width=62mm, align=left, font=\\scriptsize},",
-        "  lab/.style={rotate=90, font=\\scriptsize\\bfseries}]",
-        f"\\node[box] (id) {{{node('id-left')}}};",
-        f"\\node[box, right=of id] (idr) {{{node('id-right')}}};",
+        "\\begin{center}\\begin{tikzpicture}[",
+        f"  box/.style={{draw, rounded corners=2pt, text width={width}mm, align=left, font=\\scriptsize}},",
+        "  lab/.style={font=\\scriptsize\\bfseries}]",
+        "\\matrix[row sep=8mm, column sep=4mm, ampersand replacement=\\&] {",
     ]
-    prev = "id"
-    if "ot-id" in boxes:
-        out += [f"\\node[box, below=of id] (ot) {{{node('ot-id')}}};",
-                f"\\node[box, right=of ot] (otr) {{{node('ot-sought')}}};",
-                f"\\node[box, below=of ot] (ota) {{{node('ot-assessed')}}};",
-                f"\\node[lab, left=3mm of ot] {{{lab['Other methods']}}};",
-                "\\draw[->] (ot) -- (otr); \\draw[->] (ot) -- (ota); \\draw[->] (id) -- (ot);"]
-        prev = "ota"
-    out += [
-        f"\\node[box, below=of {prev}] (sc) {{{node('sc-left')}}};",
-        f"\\node[box, right=of sc] (scr) {{{node('sc-right')}}};",
-        f"\\node[box, below=of sc] (sc2) {{{node('sc-left2')}}};",
-        f"\\node[box, right=of sc2] (sc2r) {{{node('sc-right2')}}};",
-        f"\\node[box, below=of sc2] (sc3) {{{node('sc-left3')}}};",
-        f"\\node[box, right=of sc3] (sc3r) {{{node('sc-right3')}}};",
-        f"\\node[box, below=of sc3] (inc) {{{node('in-left')}}};",
-        f"\\node[lab, left=3mm of id] {{{lab['Identification']}}};",
-        f"\\node[lab, left=3mm of sc2] {{{lab['Screening']}}};",
-        f"\\node[lab, left=3mm of inc] {{{lab['Included']}}};",
-        "\\draw[->] (id) -- (idr); \\draw[->] (sc) -- (scr); \\draw[->] (sc2) -- (sc2r);",
-        "\\draw[->] (sc3) -- (sc3r);",
-        f"\\draw[->] ({prev}) -- (sc); \\draw[->] (sc) -- (sc2); \\draw[->] (sc2) -- (sc3);",
-        "\\draw[->] (sc3) -- (inc);",
-        "\\end{tikzpicture}\\end{center}",
-    ]
+    for row in layout:
+        cells = []
+        for key in row:
+            if key:
+                name = names.get(key, key)
+                content = " \\\\ ".join(_tex(line) for line in boxes[key])
+                cells.append(f"\\node[box] ({name}) {{{content}}};")
+            else:
+                cells.append("")
+        out.append(" \\& ".join(cells) + r" \\")
+    out.append("};")
+    for key, label in labels.items():
+        if key in boxes:
+            out.append(f"\\node[lab, above=0mm of {names.get(key, key)}.north west, anchor=south west]"
+                       f" {{{_tex(_(label))}}};")
+    for start, end in _FLOW_EDGES:
+        if start in boxes and end in boxes:
+            a, b = names.get(start, start), names.get(end, end)
+            if start == "ot-assessed" and "id-left" in boxes:
+                out.append(f"\\draw[->] ({a}.south) |- ({b}.east);")
+            else:
+                out.append(f"\\draw[->] ({a}) -- ({b});")
+    out.append("\\end{tikzpicture}\\end{center}")
     return "\n".join(out)
 
 

@@ -25,13 +25,59 @@ class ImportCountsTests(unittest.TestCase):
             data = report.load_project(root)
             counts = report.stats(data)
 
-            self.assertEqual(40, counts["n_identified"])
+            self.assertIsNone(counts["n_identified"])
             self.assertEqual(40, counts["n_fetched"])
             self.assertEqual(20, counts["n_unique"])
             self.assertEqual(20, counts["n_dupes"])
             self.assertEqual({first["import_id"], repeat["import_id"], third["import_id"]},
                              {m["id"] for m in data["members"]})
             self.assertEqual(3, len(data["unique"][0]["found_by"]))
+
+    def test_linked_imports_use_the_researchers_only_recorded_count(self):
+        for first_has_count in (False, True):
+            with self.subTest(first_has_count=first_has_count), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                file = root / "export.csv"
+                file.write_text("title,doi\nPaper,10.5555/1\n", encoding="utf-8")
+                first = project.ingest(root, [file], "database", block="A", method="database",
+                                       **({"reported_hits": 37} if first_has_count else {}))
+                project.ingest(root, [file], "database", block="A", method="database",
+                               same_search_as=first["import_id"],
+                               **({} if first_has_count else {"reported_hits": 37}))
+                data = report.load_project(root)
+                counts = report.stats(data)
+                self.assertEqual((37, 1), (counts["n_identified"], counts["n_retrieved"]))
+                project.ingest(root, [file], "database", block="A", method="database")
+                data = report.load_project(root)
+                md = report.render_md(*report.build(data))
+                self.assertIsNone(report.stats(data)["n_identified"])
+                self.assertIn("37 known", md)
+
+    def test_unanswered_checklist_fields_and_explicit_negative_answers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            file = root / "export.csv"
+            file.write_text("title,doi\nPaper,10.5555/1\n", encoding="utf-8")
+            src = project.ingest(root, [file], "database", method="database")
+
+            def checklist():
+                data = report.load_project(root)
+                return {item: answer for item, _, answer in report._prisma_s_rows(data, report.stats(data))}
+            rows = checklist()
+            self.assertNotIn("public APIs", rows["1"])
+            self.assertNotIn("archived in queries.json", rows["8"])
+            self.assertEqual(rows["9"], "not recorded")
+            for item in ("5", "7", "11", "14"):
+                self.assertEqual(rows[item], "not recorded")
+            self.assertIn("not recorded", rows["13"])
+            self.assertNotIn(src["ingested"][:10], rows["13"])
+            (root / "screening.json").write_text(json.dumps({
+                "peer_review": "No external peer review", "prior_work": "   ",
+                "citation_searching": "Not performed"}), encoding="utf-8")
+            rows = checklist()
+            self.assertEqual(rows["14"], "No external peer review")
+            self.assertEqual(rows["5"], "Not performed")
+            self.assertEqual(rows["11"], "not recorded")
 
     def test_repeated_file_in_a_batch_preserves_other_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -59,7 +105,7 @@ class ImportCountsTests(unittest.TestCase):
                 with self.subTest(scope=scope):
                     data = report.apply_filters(report.load_project(root), **scope)
                     counts = report.stats(data)
-                    self.assertEqual((1, 1, 1), (counts["n_fetched"], counts["n_identified"],
+                    self.assertEqual((1, None, 1), (counts["n_fetched"], counts["n_identified"],
                                                  counts["n_unique"]))
                     self.assertEqual(2, len(data["unique"][0]["found_by"]))
 
@@ -71,7 +117,7 @@ class ImportCountsTests(unittest.TestCase):
             project.ingest(root, [export], "provider", method="database")
             project.ingest(root, [export], "provider", method="citation")
             counts = report.stats(report.load_project(root))
-            self.assertEqual((1, 1, 2), (counts["n_identified"], counts["n_other"],
+            self.assertEqual((None, 1, 2), (counts["n_identified"], counts["n_other"],
                                          counts["n_fetched"]))
 
 

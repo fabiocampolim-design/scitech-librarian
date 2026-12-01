@@ -32,7 +32,11 @@ Stdlib only.
 
 from __future__ import annotations
 
-import json
+import hashlib
+import re
+import shutil
+import tempfile
+import uuid
 import subprocess
 import sys
 from pathlib import Path
@@ -43,7 +47,11 @@ except ImportError:                       # drop-in installs may keep the old na
     import litscan as librarian           # type: ignore
 OUTDIR, load_blocks, q_wos, q_wos_bare, write_csv = (
     librarian.OUTDIR, librarian.load_blocks, librarian.q_wos, librarian.q_wos_bare, librarian.write_csv)
-from project import ingest as project_ingest, parse_ris  # noqa: F401  (parse_ris re-exported)
+from project import (close_logging, file_lock, ingest as project_ingest, load_project, member_records,
+                     members, merge, read_json, resolve_outdir, setup_logging, write_json, _is_date)
+from project import parse_ris as _parse_ris
+
+parse_ris = _parse_ris  # historical public parser
 
 # librarian.py populates its module-level BLOCKS only inside main(), so importing
 # that name would bind an empty dict. The query file is loaded lazily (first
@@ -149,17 +157,52 @@ def prep() -> None:
           "maintain\nhand-tuned proximity queries for the paper, keep those authoritative.")
 
 
-def walk() -> None:
+def _count(value):
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
+        return int(value.strip())
+    raise ValueError(f"invalid reported hit count {value!r}")
+
+
+def _evidence():
+    """Read both original scalar counts and dated guided-search entries."""
+    path = BASE / "counts.json"
+    result = {}
+    for block, value in read_json(path, {}).items():
+        if not block or Path(block).name != block or "\\" in block or block in (".", ".."):
+            raise ValueError(f"{path}: invalid block ID {block!r}")
+        if not isinstance(value, dict):
+            value = {"reported_hits": value}
+        try:
+            hits = _count(value["reported_hits"])
+            day = value.get("search_date", "")
+            if day != "" and not _is_date(day):
+                raise ValueError(f"invalid search date {day!r}")
+            token, query = value.get("search_id", ""), value.get("query", "")
+            if not isinstance(token, str) or not isinstance(query, str):
+                raise ValueError("expected text for the search ID and query")
+        except (ValueError, KeyError) as e:
+            raise ValueError(f"{path}: {block}: {e}") from e
+        info = dict(reported_hits=hits, search_date=day, acquisition_id=token, search_query=query)
+        if value.get("separate_export_dir"):
+            if not re.fullmatch(r"[a-zA-Z0-9-]+", token):
+                raise ValueError(f"{path}: invalid export directory for {block}")
+            info["ris_path"] = RDIR / token / (block + ".ris")
+        result[block] = info
+    return result
+
+
+def walk(new_search=False) -> None:
     prep()
-    counts: dict[str, str] = {}
     cfile = BASE / "counts.json"
-    if cfile.exists():
-        counts = json.loads(cfile.read_text())
+    counts = read_json(cfile, {})
+    evidence = _evidence()
     print(f"\nOpen {UI_URL}\n(Core Collection + Advanced search + SCI-EXPANDED/ESCI)\n")
     print("Enter = copy next query.  s = skip.  q = quit (progress is saved).\n")
     for name, blk in BLOCKS.items():
-        if name in counts:
-            print(f"  {name:4s} already recorded: {counts[name]} hits — skipping")
+        if name in counts and not new_search:
+            print(f"  {name:4s} already recorded: {evidence[name]['reported_hits']} hits — skipping")
             continue
         print(f"\n--- Block {name}: {blk['title']}")
         cmd = input("    [Enter=tagged / b=bare / s=skip / q=quit] ").strip().lower()
@@ -177,56 +220,128 @@ def walk() -> None:
             print(f"    {q}")
         n = input("    hits (Enter to skip): ").strip()
         if n:
-            counts[name] = n
-            cfile.write_text(json.dumps(counts, indent=2), encoding="utf-8")
-            print(f"    recorded. Now Export → RIS → {RDIR / (name + '.ris')}")
+            hits = _count(n)
+            day = input("    actual search date YYYY-MM-DD (Enter if unknown): ").strip()
+            if day and not _is_date(day):
+                raise ValueError(f"invalid search date {day!r}")
+            token = str(uuid.uuid4())
+            record = {"reported_hits": hits, "search_date": day, "search_id": token, "query": q}
+            destination = RDIR / (name + ".ris")
+            if new_search:
+                # A previous export can remain in place without becoming evidence
+                # for this new search before the operator has exported it.
+                record["separate_export_dir"] = True
+                destination = RDIR / token / destination.name
+                destination.parent.mkdir(exist_ok=True)
+            with file_lock(cfile):
+                counts = read_json(cfile, {})
+                if name in counts:
+                    previous = counts[name]
+                    previous = dict(previous) if isinstance(previous, dict) else {"reported_hits": previous}
+                    history = previous.pop("previous_searches", [])
+                    if not isinstance(history, list):
+                        raise ValueError(f"{cfile}: invalid previous searches for {name}")
+                    record["previous_searches"] = history + [previous]
+                counts[name] = record
+                write_json(cfile, counts)
+            print(f"    recorded. Now Export → RIS → {destination}")
     print(f"\nCounts saved to {cfile}")
 
 
+_ORIGIN = "Web of Science Core Collection, web UI export"
+_NOTE = "manual UI run via wos_manual.py"
+
+
+def _archive(block, file, info, previous):
+    # Snapshot the bytes once for the hash check, archive and parsed exports.
+    with tempfile.TemporaryDirectory(prefix=".wos-", dir=BASE) as tmp:
+        snapshot = None
+        digest = ""
+        if file:
+            snapshot = Path(tmp) / file.name
+            shutil.copyfile(file, snapshot)
+            digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+        prior = ""
+        for m in previous:
+            src = m["source"]
+            if src.get("block") != block or src.get("origin") != _ORIGIN or src.get("note") != _NOTE:
+                continue
+            inputs = src.get("inputs", [])
+            same_bytes = (not file and not inputs) or any(item.get("sha256") == digest for item in inputs)
+            token = info["acquisition_id"]
+            if token:
+                same_search = token == src.get("acquisition_id")
+            else:
+                # Legacy scalar counts did not identify a specific search session.
+                # Different file contents alone do not establish the same search.
+                same_search = (not src.get("acquisition_id") and same_bytes
+                               and src.get("reported_hits") in (None, info["reported_hits"])
+                               and src.get("search_date", "") in ("", info["search_date"]))
+            if same_search:
+                prior = src.get("import_id") or m["id"]
+                if (same_bytes and "reported_hits" in src
+                        and src["reported_hits"] == info["reported_hits"]
+                        and src.get("search_date", "") == info["search_date"]
+                        and src.get("search_query", "") == info["search_query"]):
+                    print(f"  {block}: export already archived as {prior}")
+                    return m
+        src = project_ingest(OUTDIR, [snapshot] if snapshot else [], f"wos-{block}", block=block,
+                             kind="ris", origin=_ORIGIN, method="database", note=_NOTE,
+                             same_search_as=prior, **info)
+        return {"id": src["import_id"], "kind": "manual", "date": src["ingested"], "source": src,
+                "path": OUTDIR / "manual" / src["import_id"]}
+
+
 def ingest() -> None:
-    if not RDIR.exists():
+    evidence = _evidence()
+    if not RDIR.exists() and not evidence:
         print(f"No {RDIR} — run `prep` first, then export RIS files there.")
         return
-    files = sorted(RDIR.glob("*.ris"))
-    if not files:
+    files = {}
+    for file in sorted(RDIR.glob("*.ris")):
+        block = file.stem.upper()
+        if block in files:
+            raise ValueError(f"{file}: multiple exports named for block {block}")
+        files[block] = file
+    blocks = dict.fromkeys(list(files) + list(evidence))
+    if not blocks:
         print(f"No .ris files in {RDIR}. Export from WoS as RIS, named <BLOCK>.ris")
         return
-    allrecs = []
-    for f in files:
-        block = f.stem.upper()
-        recs = parse_ris(f.read_text(encoding="utf-8", errors="replace"))
-        for r in recs:
-            r["block"], r["backend"] = block, "wos_manual"
-        (BASE / f"{block}_wos.json").write_text(
-            json.dumps(recs, indent=1, ensure_ascii=False), encoding="utf-8")
-        allrecs.extend(recs)
-        print(f"  {block:5s} {len(recs):4d} records  <- {f.name}")
-    seen, uniq = set(), []
-    for r in allrecs:
-        k = r["doi"].lower() or r["title"].lower()[:90]
-        if k and k not in seen:
-            seen.add(k)
-            uniq.append(r)
-    (BASE / "all_wos.json").write_text(json.dumps(uniq, indent=1, ensure_ascii=False),
-                                       encoding="utf-8")
-    write_csv(uniq, BASE / "all_wos.csv")
-    print(f"\n{len(allrecs)} records, {len(uniq)} unique -> {BASE / 'all_wos.json'}")
-    # Register each block's export as a manual source of the research
-    # directory, so report.py --project sees Web of Science like any backend.
-    for f in files:
-        project_ingest(OUTDIR, [f], f"wos-{f.stem.upper()}", block=f.stem.upper(), kind="ris",
-                       origin="Web of Science Core Collection, web UI export",
-                       method="database", note="manual UI run via wos_manual.py")
-    print(f"registered as manual sources under {OUTDIR / 'manual'} (report.py --project)")
+    # A second helper arriving during the first import must see its published action.
+    with file_lock(BASE / "ingest.json"):
+        previous = [m for m in members(OUTDIR, dict(load_project(OUTDIR), exclude=[])) if m["kind"] == "manual"]
+        allrecs = []
+        for block in blocks:
+            info = dict(evidence.get(block, dict(reported_hits=None, search_date="", acquisition_id="", search_query="")))
+            file = info.pop("ris_path", files.get(block))
+            if file is not None and not file.is_file():
+                file = None
+            if file is None and info["reported_hits"] != 0:
+                print(f"  {block}: {info['reported_hits']} reported hits, RIS export pending")
+                continue
+            member = _archive(block, file, info, previous)
+            recs = member_records(member)
+            for r in recs:
+                r.update(block=block, backend="wos_manual")
+            if file:
+                write_json(BASE / f"{block}_wos.json", recs, indent=1)
+            allrecs.extend(recs)
+            print(f"  {block}: reported hits {info['reported_hits'] if info['reported_hits'] is not None else 'unknown'}, "
+                  f"retrieved {len(recs)}")
+        unique = merge(allrecs)
+        write_json(BASE / "all_wos.json", unique, indent=1)
+        write_csv(unique, BASE / "all_wos.csv")
+        print(f"{len(allrecs)} retrieved records, {len(unique)} unique -> {BASE / 'all_wos.json'}")
 
 
 def status() -> None:
-    cfile = BASE / "counts.json"
-    counts = json.loads(cfile.read_text()) if cfile.exists() else {}
-    print(f"{'Block':6s} {'Hits':>8s}  RIS")
+    evidence = _evidence()
+    print(f"{'Block':6s} {'Hits':>8s}  Search date  RIS")
     for name in BLOCKS:
-        ris = RDIR / f"{name}.ris"
-        print(f"{name:6s} {counts.get(name, '-'):>8s}  {'yes' if ris.exists() else 'no'}")
+        info = evidence.get(name, {})
+        ris = info.get("ris_path", RDIR / f"{name}.ris")
+        print(f"{name:6s} {str(info.get('reported_hits', '-')):>8s}  "
+              f"{info.get('search_date') or 'unknown':11s}  {'yes' if ris.exists() else 'no'}")
 
 
 def main() -> int:
@@ -235,6 +350,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", nargs="?", default="prep", choices=("prep", "walk", "ingest", "status"))
+    ap.add_argument("--new-search", action="store_true",
+                    help="in walk, record a separate search, including for previously searched blocks")
     ap.add_argument("--queries", default=None, help="query JSON (default: queries.json)")
     ap.add_argument("--outdir", default=None, help="research directory (default: ./lit)")
     ap.add_argument("--verbose", "-v", action="store_true")
@@ -242,22 +359,26 @@ def main() -> int:
     ap.add_argument("--log-dir", default=None)
     ap.add_argument("--version", action="version", version=f"scitech-librarian {librarian.VERSION}")
     args = ap.parse_args()
-    outdir = Path(args.outdir).resolve() if args.outdir else OUTDIR
+    if args.new_search and args.cmd != "walk":
+        ap.error("--new-search applies to walk")
+    outdir = resolve_outdir(args.outdir)
     BASE = outdir / "manual_wos"
     QDIR, RDIR = BASE / "queries", BASE / "ris"
     if args.queries:
         BLOCKS = _LazyBlocks(load_blocks(args.queries))
         BLOCKS._loaded = True
-    log = None
-    try:
-        import project
-        log = project.setup_logging("wos_manual", args, outdir)
-    except ImportError:
-        project = None
+    log = setup_logging("wos_manual", args, outdir)
     OUTDIR = outdir
-    {"prep": prep, "walk": walk, "ingest": ingest, "status": status}[args.cmd]()
-    if log is not None:
-        project.close_logging(log)
+    try:
+        if args.cmd == "walk":
+            walk(args.new_search)
+        else:
+            {"prep": prep, "ingest": ingest, "status": status}[args.cmd]()
+    except (OSError, ValueError) as e:
+        log.error("%s", e)
+        return 2
+    finally:
+        close_logging(log)
     return 0
 
 

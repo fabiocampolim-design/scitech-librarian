@@ -161,7 +161,11 @@ preuve</h1>
 <code>errors.json</code> les erreurs. Les notices conservées figurent
 dans <code>records/</code>, celles écartées dans <code>junk.json</code>
 si ce fichier existe. Importez <code>all_records.ris</code> dans Zotero,
-Mendeley ou EndNote.</p>
+Mendeley ou EndNote. Vérifiez <code>state.json</code> avant
+d’interpréter une recherche. Une recherche partielle conserve les pages
+reçues. Consultez <code>errors.json</code> pour les échecs de
+récupération et, si vous avez demandé Unpaywall, <code>oa.json</code>
+pour les DOI sans réponse concluante.</p>
 <p>Dans la version de développement, <code>meta.json</code> contient
 l’horodatage et l’UUID de la recherche. Le nom du dossier reste son
 identifiant après déplacement. Les anciennes archives restent lisibles.
@@ -205,11 +209,10 @@ récupéré inclut les notices retrouvées en février.</p>
 <span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
 <span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
 <p>Consignez les effectifs de sélection observés dans
-<code>prisma.json</code> pour une exécution ou
-<code>screening.json</code> pour le projet, puis régénérez le rapport.
-L’effectif examiné par défaut peut correspondre au nombre de notices
-uniques. Vérifiez-le à partir des décisions de sélection avant
-publication.</p>
+<code>prisma.json</code> pour une recherche ou dans
+<code>screening.json</code> pour le projet. Régénérez le rapport sans
+filtre pour cette population. Dans les rapports filtrés, les effectifs
+de sélection restent inconnus.</p>
 <p>Pour les liens en accès ouvert, utilisez <code>project.py oa</code>
 avec <code>CONTACT_EMAIL</code>. Pour les indicateurs, utilisez
 <code>journals.py fetch</code> ou importez les données JCR sous licence.

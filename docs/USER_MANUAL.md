@@ -41,7 +41,7 @@ python librarian.py --queries queries.json --blocks SOLAR --backends arxiv --lim
 
 # 3. Find the evidence
 
-Open the run directory printed on completion. Use `queries.json` for the strings sent, `counts.json` for reported hits and `errors.json` for failed calls. `records/` contains retrieved records that passed the venue filter. `junk.json` holds removed records when present. Open `all_records.ris` in Zotero, Mendeley or EndNote.
+Open the run directory printed on completion. Use `queries.json` for the strings sent, `counts.json` for reported hits and `errors.json` for failed calls. `records/` contains retrieved records that passed the venue filter. `junk.json` holds removed records when present. Open `all_records.ris` in Zotero, Mendeley or EndNote. Check `state.json` before using a run. A partial run keeps the pages received. Inspect `errors.json` for retrieval failures and `oa.json` for unresolved Unpaywall lookups when requested.
 
 On the development branch, `meta.json` records a timestamp-plus-UUID run ID. The full folder name identifies the run even after moving the project. Older timestamp-only archives still work. In `counts_history.csv`, `timestamp` records the start time and `run_id` distinguishes simultaneous searches.
 
@@ -76,7 +76,7 @@ python report.py --project --level intermediate --format html pdf
 python report.py --project --since 2026-02-01 --until 2026-02-28 --diff
 ```
 
-Enter observed screening totals in `prisma.json` for a run or `screening.json` for the project, then regenerate the report. A default screened count can reflect the number of unique records. Verify it against screening decisions before publication.
+Enter observed screening totals in `prisma.json` for a run or `screening.json` for the project. Regenerate the unfiltered report for that population. Filtered reports leave screening stages unknown.
 
 Use `project.py oa` with `CONTACT_EMAIL` for open-access links. Use `journals.py fetch` for venue metrics or import licensed JCR data. Keep the provider and year with any value you cite.
 

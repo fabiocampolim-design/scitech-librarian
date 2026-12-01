@@ -19,4 +19,4 @@ Use this workflow with a CSV exported from your licensed Journal Citation Report
 
 Librarian reads the year from a column such as `2024 JIF`. Supply `--year 2024` only when you have verified the year. Use the same `--outdir` on each command for a project outside the default `lit/` directory.
 
-Values are stored in `journals/metrics.json`. Importing the same journal, metric and year again can replace its value. Quartiles from different providers currently share a year slot, so check the original export before citing a quartile. [Metric storage and review findings](CODE_REVIEW_v3.6.1.md)
+Values are stored in `journals/metrics.json`. Importing the same journal, metric and year again can replace its value. JCR and SCImago quartiles are stored separately by metric and year. Older archives can contain a quartile with an unknown provider. Reimport the relevant source export to recover a provider-specific value. [Metric storage and review findings](CODE_REVIEW_v3.6.1.md)

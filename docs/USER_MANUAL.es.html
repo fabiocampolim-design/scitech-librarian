@@ -156,7 +156,11 @@ en la literatura.</p>
 para los fallos. <code>records/</code> contiene los registros que
 superaron el filtro de fuentes. Si se descartaron registros, aparecen en
 <code>junk.json</code>. Abre <code>all_records.ris</code> en Zotero,
-Mendeley o EndNote.</p>
+Mendeley o EndNote. Comprueba <code>state.json</code> antes de usar una
+búsqueda. Una ejecución parcial conserva las páginas recibidas. Consulta
+<code>errors.json</code> para los fallos de recuperación y, si
+solicitaste Unpaywall, <code>oa.json</code> para las consultas sin
+resolver.</p>
 <p>En la versión de desarrollo, <code>meta.json</code> registra un
 identificador formado por la fecha, la hora y un UUID. El nombre
 completo de la carpeta identifica la ejecución incluso tras mover el
@@ -203,10 +207,9 @@ manual anterior también establece la fecha del primer hallazgo.</p>
 <span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
 <span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
 <p>Anota los totales de cribado observados en <code>prisma.json</code>
-para una ejecución o <code>screening.json</code> para el proyecto y
-regenera el informe. El total cribado por defecto puede corresponder a
-los registros únicos. Compruébalo con las decisiones de cribado antes de
-publicar.</p>
+para una ejecución o en <code>screening.json</code> para el proyecto.
+Regenera el informe sin filtros para esa población. Los informes
+filtrados dejan sin determinar las etapas de cribado.</p>
 <p>Usa <code>project.py oa</code> con <code>CONTACT_EMAIL</code> para
 obtener enlaces de acceso abierto. Usa <code>journals.py fetch</code>
 para consultar métricas de revistas o importa datos JCR con licencia.

@@ -154,7 +154,11 @@ research gap.</p>
 for reported hits and <code>errors.json</code> for failed calls.
 <code>records/</code> contains retrieved records that passed the venue
 filter. <code>junk.json</code> holds removed records when present. Open
-<code>all_records.ris</code> in Zotero, Mendeley or EndNote.</p>
+<code>all_records.ris</code> in Zotero, Mendeley or EndNote. Check
+<code>state.json</code> before using a run. A partial run keeps the
+pages received. Inspect <code>errors.json</code> for retrieval failures
+and <code>oa.json</code> for unresolved Unpaywall lookups when
+requested.</p>
 <p>On the development branch, <code>meta.json</code> records a
 timestamp-plus-UUID run ID. The full folder name identifies the run even
 after moving the project. Older timestamp-only archives still work. In
@@ -198,9 +202,9 @@ appearance.</p>
 <span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
 <span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
 <p>Enter observed screening totals in <code>prisma.json</code> for a run
-or <code>screening.json</code> for the project, then regenerate the
-report. A default screened count can reflect the number of unique
-records. Verify it against screening decisions before publication.</p>
+or <code>screening.json</code> for the project. Regenerate the
+unfiltered report for that population. Filtered reports leave screening
+stages unknown.</p>
 <p>Use <code>project.py oa</code> with <code>CONTACT_EMAIL</code> for
 open-access links. Use <code>journals.py fetch</code> for venue metrics
 or import licensed JCR data. Keep the provider and year with any value

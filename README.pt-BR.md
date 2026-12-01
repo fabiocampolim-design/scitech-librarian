@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 95d6fa3ec52d05d3 -->
+<!-- source-digest: 28ba1e6b8a87a13e -->
 
 [English](README.md) · **Português (Brasil)** · [Español](README.es.md) · [Deutsch](README.de.md) · [Français](README.fr.md)
 
@@ -35,7 +35,7 @@ Guarde a pasta para retomar a revisão. Você pode repetir a busca ou importar r
 
 No exemplo de uma rodada, as bases informaram **5.722 resultados** nas consultas. O Librarian recuperou **1.325 registros** dentro dos limites da busca. Após a filtragem dos veículos de publicação e a deduplicação, restaram **1.230 registros únicos** para triagem. O fluxograma do projeto inclui também **oito referências** identificadas por busca de citações. Selecione uma figura para abrir o relatório completo em PDF.
 
-O exemplo usa o número de registros únicos como total provisório de registros triados. Informe os totais reais de triagem, exclusão e inclusão em `prisma.json` para uma rodada ou em `screening.json` para o projeto e gere o relatório novamente. A lista PRISMA-S registra como a busca foi conduzida. [Fluxogramas PRISMA 2020](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [Orientações PRISMA-S](https://www.prisma-statement.org/prisma-search)
+O exemplo usa o número de registros únicos como total provisório de registros triados. Nos novos relatórios, o total triado fica desconhecido até o registro das contagens observadas para a população apresentada. Informe os totais reais de triagem, exclusão e inclusão em `prisma.json` para uma rodada ou em `screening.json` para o projeto e gere o relatório novamente. A lista PRISMA-S registra como a busca foi conduzida. [Fluxogramas PRISMA 2020](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [Orientações PRISMA-S](https://www.prisma-statement.org/prisma-search)
 
 ## Para continuar
 

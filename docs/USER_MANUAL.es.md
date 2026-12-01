@@ -3,7 +3,7 @@ title: "scitech-librarian — Manual del usuario"
 subtitle: "versión 3.6.1"
 date: "2026-09-07"
 lang: "es"
-source-digest: "7c0265a85d3bfbbb"
+source-digest: "c7aa91b5772137c5"
 ---
 
 [English](USER_MANUAL.md) · [Português (Brasil)](USER_MANUAL.pt-BR.md) · **Español** · [Deutsch](USER_MANUAL.de.md) · [Français](USER_MANUAL.fr.md)
@@ -42,7 +42,7 @@ python librarian.py --queries queries.json --blocks SOLAR --backends arxiv --lim
 
 # 3. Localiza las evidencias
 
-Abre el directorio indicado al terminar la búsqueda. Consulta `queries.json` para las consultas enviadas, `counts.json` para los recuentos y `errors.json` para los fallos. `records/` contiene los registros que superaron el filtro de fuentes. Si se descartaron registros, aparecen en `junk.json`. Abre `all_records.ris` en Zotero, Mendeley o EndNote.
+Abre el directorio indicado al terminar la búsqueda. Consulta `queries.json` para las consultas enviadas, `counts.json` para los recuentos y `errors.json` para los fallos. `records/` contiene los registros que superaron el filtro de fuentes. Si se descartaron registros, aparecen en `junk.json`. Abre `all_records.ris` en Zotero, Mendeley o EndNote. Comprueba `state.json` antes de usar una búsqueda. Una ejecución parcial conserva las páginas recibidas. Consulta `errors.json` para los fallos de recuperación y, si solicitaste Unpaywall, `oa.json` para las consultas sin resolver.
 
 En la versión de desarrollo, `meta.json` registra un identificador formado por la fecha, la hora y un UUID. El nombre completo de la carpeta identifica la ejecución incluso tras mover el proyecto. Los archivos antiguos identificados solo por la marca temporal siguen siendo válidos. En `counts_history.csv`, `timestamp` indica el inicio y `run_id` distingue búsquedas simultáneas.
 
@@ -77,7 +77,7 @@ python report.py --project --level intermediate --format html pdf
 python report.py --project --since 2026-02-01 --until 2026-02-28 --diff
 ```
 
-Anota los totales de cribado observados en `prisma.json` para una ejecución o `screening.json` para el proyecto y regenera el informe. El total cribado por defecto puede corresponder a los registros únicos. Compruébalo con las decisiones de cribado antes de publicar.
+Anota los totales de cribado observados en `prisma.json` para una ejecución o en `screening.json` para el proyecto. Regenera el informe sin filtros para esa población. Los informes filtrados dejan sin determinar las etapas de cribado.
 
 Usa `project.py oa` con `CONTACT_EMAIL` para obtener enlaces de acceso abierto. Usa `journals.py fetch` para consultar métricas de revistas o importa datos JCR con licencia. Indica el proveedor y el año al citar un valor.
 

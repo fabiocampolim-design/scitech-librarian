@@ -96,4 +96,11 @@ The main design question is how to keep the observations made at search time dis
 
 The maintainer approved the [run archive design](superpowers/specs/2026-11-30-run-archive-identity-design.md)
 and its [implementation plan](superpowers/plans/2026-11-30-run-archive-identity.md).
-The development version gives each search and import a permanent ID, preserves original exports and publishes recoverable count history. Researchers can link an import to the same search or record a correction. Update reports use project-wide first appearance. Optional per-record screening and the broader action history remain open. [Current design](DESIGN.md)
+The development version gives each search and import a permanent ID, preserves original exports and publishes recoverable count history. Researchers can link an import to the same search or record a correction. Update reports use project-wide first appearance. [Current design](DESIGN.md)
+
+## Approved work parked for a later release
+
+| Capability | Acceptance example |
+| --- | --- |
+| Complete decision history | A researcher can reconstruct who changed a project exclusion, label, approved database or screening total, when it changed and why. Preserve corrections, support optional per-paper decisions by a reviewer or an explicitly authorized agent, reconcile conflicting totals, and record confirmed links between publications from one study. |
+| Linked retries after an interruption | A first attempt saves 200 records. A linked retry returns those same 200 plus 150 more. Both attempts and their source evidence remain inspectable, and the report counts 350 retrieved across the linked attempts. |

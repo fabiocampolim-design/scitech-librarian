@@ -34,7 +34,7 @@ Keep the folder when you return to the question. You can add another search or i
 
 In the single-run example, the databases reported **5,722 hits** across the queries. Librarian retrieved **1,325 records** within the search limits. After venue filtering and deduplication, **1,230 unique records** were available for screening. The project figure also shows **eight references** found through citation searching. Select either figure to read the full sample PDF.
 
-The sample uses the unique-record count as a provisional screened total. Enter your actual screening, exclusion and inclusion figures in `prisma.json` for a run or `screening.json` for a project, then regenerate the report. The accompanying PRISMA-S checklist records how the search was conducted. [PRISMA 2020 flow diagrams](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [PRISMA-S guidance](https://www.prisma-statement.org/prisma-search)
+The sample uses the unique-record count as a provisional screened total. New reports leave screening unknown until you enter observed totals for the population shown. Enter your actual screening, exclusion and inclusion figures in `prisma.json` for a run or `screening.json` for a project, then regenerate the report. The accompanying PRISMA-S checklist records how the search was conducted. [PRISMA 2020 flow diagrams](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [PRISMA-S guidance](https://www.prisma-statement.org/prisma-search)
 
 ## Where to go next
 

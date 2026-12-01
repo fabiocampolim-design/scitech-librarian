@@ -46,7 +46,8 @@ import sys
 import tempfile
 import time
 import uuid
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import date, datetime
 from pathlib import Path
 
 try:
@@ -59,7 +60,7 @@ except ImportError:
 METHODS = ("database", "citation", "website", "organisation", "expert", "other")
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent if HERE.name == "tools" else HERE
-DEFAULT_OUTDIR = ROOT / "lit"
+_UNSET = object()
 
 
 # ---------------------------------------------------------------------------
@@ -68,8 +69,8 @@ DEFAULT_OUTDIR = ROOT / "lit"
 
 def add_common_args(ap: argparse.ArgumentParser, outdir_help: str = "research directory") -> None:
     ap.add_argument("--outdir", default=None,
-                    help=f"{outdir_help} (default: ./lit next to the scripts, or the "
-                         f"project root when installed under tools/)")
+                    help=f"{outdir_help} (default: ./lit, or the project root's lit/ when "
+                         f"running inside a project with a tools/ installation)")
     ap.add_argument("--verbose", "-v", action="store_true", help="chatty console output")
     ap.add_argument("--quiet", "-q", action="store_true", help="errors only on the console")
     ap.add_argument("--log-dir", default=None,
@@ -77,7 +78,10 @@ def add_common_args(ap: argparse.ArgumentParser, outdir_help: str = "research di
 
 
 def resolve_outdir(value) -> Path:
-    return Path(value).resolve() if value else DEFAULT_OUTDIR
+    if value:
+        return Path(value).resolve()
+    cwd = Path.cwd()
+    return (ROOT if HERE.name == "tools" and cwd.is_relative_to(ROOT) else cwd) / "lit"
 
 
 def setup_logging(script: str, args, outdir: Path | None = None) -> logging.Logger:
@@ -152,15 +156,26 @@ def norm_rec(r: dict) -> dict:
             "block": r.get("block", ""), "backend": r.get("backend", "")}
 
 
+def _ris_fields(text: str):
+    """Yield complete tag values, joining lines wrapped by the exporter."""
+    tag_re = re.compile(r"^\ufeff?([A-Z][A-Z0-9])  -\s?(.*)$")
+    tag, parts = None, []
+    for raw in text.splitlines():
+        m = tag_re.match(raw)
+        if m:
+            if tag is not None:
+                yield tag, " ".join(parts).strip()
+            tag, parts = m.group(1), [m.group(2).strip()]
+        elif tag is not None and raw.strip():
+            parts.append(raw.strip())
+    if tag is not None:
+        yield tag, " ".join(parts).strip()
+
+
 def parse_ris(text: str) -> list[dict]:
     """RIS -> common schema (Zotero, Mendeley, EndNote, Web of Science)."""
     recs, cur, authors = [], {}, []
-    tag_re = re.compile(r"^﻿?([A-Z][A-Z0-9])  -\s?(.*)$")
-    for raw in text.splitlines():
-        m = tag_re.match(raw)
-        if not m:          # continuation lines and blanks; "ER  -" without a trailing space counts
-            continue
-        tag, val = m.group(1), m.group(2).strip()
+    for tag, val in _ris_fields(text):
         if tag == "TY":
             cur, authors = {}, []
         elif tag in ("AU", "A1", "A2"):
@@ -248,7 +263,7 @@ _CSV_ALIASES = {"title": ("title", "article title", "document title", "ti"),
 def parse_csv(text: str) -> list[dict]:
     """CSV with a header row; column names matched case-insensitively against
     common aliases (Scopus and WoS exports included)."""
-    rd = csv.DictReader(io.StringIO(text))
+    rd = csv.DictReader(io.StringIO(text.removeprefix("\ufeff")))
     if not rd.fieldnames:
         return []
     cols = {c.lower().strip(): c for c in rd.fieldnames}
@@ -264,8 +279,10 @@ def parse_csv(text: str) -> list[dict]:
 def parse_json(text: str) -> list[dict]:
     data = json.loads(text)
     if isinstance(data, dict):
-        data = data.get("records") or data.get("items") or list(data.values())
-    return [norm_rec(r) for r in data if isinstance(r, dict)]
+        data = data.get("records", data.get("items", list(data.values())))
+    if not isinstance(data, list) or any(not isinstance(r, dict) for r in data):
+        raise ValueError("expected an array of record objects")
+    return [norm_rec(r) for r in data]
 
 
 PARSERS = {"ris": parse_ris, "bib": parse_bibtex, "bibtex": parse_bibtex,
@@ -280,7 +297,11 @@ def _parse_input(path: Path, kind: str) -> tuple[bytes, str, list]:
                          f"(use --kind ris|bibtex|csv|json)")
     data = path.read_bytes()
     with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace") as stream:
-        return data, parser, PARSERS[parser](stream.read())
+        try:
+            records = PARSERS[parser](stream.read())
+        except (ValueError, TypeError, AttributeError) as e:
+            raise ValueError(f"{path}: cannot parse {parser} records: {e}") from e
+        return data, parser, records
 
 
 def parse_records(path: Path, kind: str = "auto") -> list[dict]:
@@ -344,10 +365,7 @@ def _prior_import(manual: Path, prior: str) -> dict:
     path = manual / prior
     if not (path / "records.json").is_file():
         raise ValueError(f"unknown prior import: {prior}")
-    src = json.loads((path / "source.json").read_text(encoding="utf-8"))
-    if not isinstance(src, dict) or src.get("import_id", prior) != prior:
-        raise ValueError(f"{path / 'source.json'}: invalid prior import")
-    return src
+    return _source(path)
 
 
 def _import_links(manual: Path, who: str, same_search_as: str, supersedes: str) -> dict:
@@ -359,12 +377,19 @@ def _import_links(manual: Path, who: str, same_search_as: str, supersedes: str) 
 def ingest(outdir: Path, files: list, name: str, block: str = "MANUAL", kind: str = "auto",
            who: str = "", origin: str = "", method: str = "other", note: str = "",
            log: logging.Logger | None = None, *, same_search_as: str = "", supersedes: str = "",
-           inbox_claim: str = "") -> dict:
+           inbox_claim: str = "", reported_hits=_UNSET, search_date: str = "",
+           acquisition_id: str = "", search_query: str = "") -> dict:
     """Publish one manual import action and return its portable source manifest."""
     log = log or logging.getLogger("project")
     if method not in METHODS:
         raise ValueError(f"--method must be one of {METHODS}")
-    if not files:
+    if reported_hits is not _UNSET and method != "database":
+        raise ValueError("--reported-hits applies to --method database")
+    if reported_hits is not _UNSET and reported_hits is not None and not _nonnegative(reported_hits):
+        raise ValueError("--reported-hits must be a nonnegative integer")
+    if search_date and not _is_date(search_date):
+        raise ValueError("--search-date must be a valid YYYY-MM-DD date")
+    if not files and (method != "database" or reported_hits != 0):
         raise ValueError("give at least one input file")
     manual = Path(outdir) / "manual"
     linked = _import_links(manual, who, same_search_as, supersedes)
@@ -390,6 +415,13 @@ def ingest(outdir: Path, files: list, name: str, block: str = "MANUAL", kind: st
                "files": [x["name"] for x in inputs], "who": who, "origin": origin,
                "method": method, "note": note, "block": block, "n_records": len(recs),
                "ingested": started.isoformat(" ", timespec="microseconds"), "tool_version": VERSION}
+        if reported_hits is not _UNSET or search_date:
+            src["reported_hits"] = None if reported_hits is _UNSET else reported_hits
+            src["search_date"] = search_date
+        if acquisition_id:
+            src["acquisition_id"] = acquisition_id
+        if search_query:
+            src["search_query"] = search_query
         if supersedes:
             src["supersedes"] = supersedes
         if same_search_as:
@@ -491,29 +523,116 @@ def ingest_inbox(outdir: Path, log: logging.Logger | None = None, *, name: str =
 # Project index and members
 # ---------------------------------------------------------------------------
 
-def _json(path: Path, default):
+def read_json(path: Path, default, *, required=False):
+    """Read archive evidence. Only an absent optional file gets a default."""
     try:
-        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
-    except (OSError, ValueError):
-        return default
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as e:
+        if not required and not path.is_symlink():
+            return default
+        raise ValueError(f"{path}: required evidence is missing") from e
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{path}: unreadable evidence: {e}") from e
+    if not isinstance(value, type(default)):
+        raise ValueError(f"{path}: expected a JSON {type(default).__name__}")
+    if isinstance(value, list):
+        for row, r in enumerate(value, 1):
+            if not isinstance(r, dict):
+                raise ValueError(f"{path}: expected a record object at row {row}")
+            for field in ("title", "doi", "journal", "url", "abstract", "block", "backend", "issn", "occurrence_id"):
+                if r.get(field) is not None and not isinstance(r[field], str):
+                    raise ValueError(f"{path}: invalid {field} at row {row}")
+            for field in ("authors", "blocks", "found_by"):
+                if r.get(field) is not None and not _strings(r[field]):
+                    raise ValueError(f"{path}: invalid {field} at row {row}")
+            if r.get("cited_by") is not None and not _nonnegative(r["cited_by"]):
+                raise ValueError(f"{path}: invalid citation count at row {row}")
+    return value
 
 
-def load_project(outdir: Path) -> dict:
-    p = _json(Path(outdir) / "project.json", {})
+@contextmanager
+def file_lock(path):
+    """Serialize changes across processes. The OS releases the lock on exit."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        from librarian import _history_lock
+    except ImportError:
+        try:
+            from litscan import _history_lock
+        except ImportError:
+            _history_lock = None
+    if _history_lock is not None:
+        with _history_lock(path):
+            yield
+        return
+    # project.py also supports standalone installation without the search client.
+    with path.with_suffix(".lock").open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def write_json(path: Path, value, *, indent=2) -> None:
+    """Replace a JSON file only after its full replacement has been written."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     prefix="." + path.name + "-", delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(value, f, indent=indent, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            f.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _strings(value):
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
+def _nonnegative(value):
+    return type(value) is int and value >= 0
+
+
+def load_project(outdir: Path, *, editing=False) -> dict:
+    path = Path(outdir) / "project.json"
+    p = read_json(path, {})
     p.setdefault("name", Path(outdir).resolve().name)
     p.setdefault("description", "")
     p.setdefault("exclude", [])
     p.setdefault("labels", {})
     p.setdefault("block_aliases", {})
     p.setdefault("defaults", {})
-    if not isinstance(p["defaults"], dict):     # "defaults": null / "pt-BR" (hand edits)
-        p["defaults"] = {}
+    for key in ("labels", "block_aliases"):
+        if not isinstance(p[key], dict) or any(not isinstance(v, str) for v in p[key].values()):
+            raise ValueError(f"{path}: invalid {key} (expected a mapping to strings)")
+    for key in ("exclude", "approved_backends"):
+        if key in p and not _strings(p[key]):
+            raise ValueError(f"{path}: invalid {key} (expected a list of strings)")
+    for key in ("name", "description"):
+        if not isinstance(p[key], str):
+            raise ValueError(f"{path}: invalid {key} (expected a string)")
+    if not isinstance(p["defaults"], dict):
+        if editing:
+            raise ValueError(f"{path}: invalid defaults (expected a JSON object)")
+        p["defaults"] = {}  # legacy display-only fallback for hand-edited preferences
     return p
 
 
 def save_project(outdir: Path, p: dict) -> None:
-    (Path(outdir) / "project.json").write_text(json.dumps(p, indent=2, ensure_ascii=False),
-                                               encoding="utf-8")
+    load_project(outdir, editing=True)
+    write_json(Path(outdir) / "project.json", p)
 
 
 def _stamp_to_date(stamp: str) -> str:
@@ -521,48 +640,175 @@ def _stamp_to_date(stamp: str) -> str:
     return "{}-{}-{} {}:{}:{}".format(*m.groups()) if m else stamp
 
 
+def run_ready(path: Path, meta=None) -> bool:
+    """Modern writers publish state last. A pre-marker archive is still readable."""
+    state_path = path / "state.json"
+    state = read_json(state_path, {})
+    if state or state_path.exists():
+        status = state.get("status")
+        if status == "running":
+            return False
+        if status not in ("complete", "partial"):
+            raise ValueError(f"{state_path}: invalid finalization status")
+        meta = read_json(path / "meta.json", {}, required=True) if meta is None else meta
+        if meta.get("archive_version") != 2:
+            raise ValueError(f"{path / 'meta.json'}: missing or unsupported finalized archive version")
+        if not _nonnegative(meta.get("junk_count")):
+            raise ValueError(f"{path / 'meta.json'}: missing or invalid junk_count")
+    else:
+        meta = meta if meta is not None else read_json(path / "meta.json", {})
+        if "archive_version" in meta:
+            raise ValueError(f"{state_path}: finalization marker missing")
+    return True
+
+
 def run_members(outdir: Path) -> list[dict]:
-    """Automated archives with saved counts, ordered by start time and ID."""
+    """Discover finalized archives, including legacy archives with counts."""
     runs = []
     for path in (outdir / "runs").glob("*"):
-        if (path / "counts.json").is_file():
-            meta = _json(path / "meta.json", {})
-            runs.append({"id": path.name, "kind": "run", "path": path, "meta": meta,
-                         "date": meta.get("started") or _stamp_to_date(path.name),
-                         "method": "database"})
+        if not path.is_dir() or path.name.startswith("."):
+            continue
+        if not run_ready(path):
+            print(f"Skipping unfinished run: {path}", file=sys.stderr)
+            continue
+        meta = read_json(path / "meta.json", {})
+        if not (path / "counts.json").is_file():
+            if meta or any(path.glob("*.json")) or any((path / "records").glob("*.json")):
+                raise ValueError(f"{path / 'counts.json'}: required evidence is missing")
+            continue
+        date = meta.get("started") or _stamp_to_date(path.name)
+        if not isinstance(date, str):
+            raise ValueError(f"{path / 'meta.json'}: invalid start date")
+        runs.append({"id": path.name, "kind": "run", "path": path, "meta": meta,
+                     "date": date, "method": "database"})
     return sorted(runs, key=lambda m: (m["date"], m["id"]))
 
 
+def _is_date(value):
+    try:
+        return isinstance(value, str) and date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
+def _source(path):
+    file = path / "source.json"
+    src = read_json(file, {}, required=True)
+    for k in ("name", "display_name", "block", "ingested", "search_id", "method"):
+        if k in src and not isinstance(src[k], str):
+            raise ValueError(f"{file}: invalid {k}")
+    if any(not _nonnegative(src[k]) for k in ("n_records", "same_time_order") if k in src):
+        raise ValueError(f"{file}: invalid record count or timestamp ordering")
+    if "reported_hits" in src and src["reported_hits"] is not None and not _nonnegative(src["reported_hits"]):
+        raise ValueError(f"{file}: invalid reported_hits")
+    if "search_date" in src and src["search_date"] != "" and not _is_date(src["search_date"]):
+        raise ValueError(f"{file}: invalid search_date")
+    if (path / "originals").is_dir() and "import_id" not in src:
+        raise ValueError(f"{file}: missing import identity for archived originals")
+    if "import_id" in src:
+        inputs = src.get("inputs")
+        if (src["import_id"] != path.name or not isinstance(inputs, list)
+                or (not inputs and (src.get("reported_hits") != 0 or src.get("method") != "database"))
+                or not src.get("search_id")):
+            raise ValueError(f"{file}: invalid import identity or inputs")
+        for item in inputs:
+            if (not isinstance(item, dict) or not _nonnegative(item.get("n_records"))
+                    or not isinstance(item.get("sha256"), str)
+                    or not re.fullmatch("[0-9a-f]{64}", item["sha256"])
+                    or not isinstance(item.get("kind"), str)
+                    or not isinstance(item.get("path"), str)):
+                raise ValueError(f"{file}: invalid input-file manifest")
+        if sum(i["n_records"] for i in inputs) != src.get("n_records"):
+            raise ValueError(f"{file}: input-file counts disagree with n_records")
+    return src
+
+
 def members(outdir: Path, project: dict | None = None) -> list[dict]:
-    """Every run and manual source in the directory, oldest first, minus
-    project.json's exclusions."""
+    """Included completed runs and archived manual sources, oldest first."""
     outdir = Path(outdir)
     p = project or load_project(outdir)
     out = [m for m in run_members(outdir) if m["id"] not in p["exclude"]]
     for m in out:
         m["label"] = p["labels"].get(m["id"], "")
-    for d in sorted((outdir / "manual").glob("*")) if (outdir / "manual").exists() else []:
-        if not (d / "records.json").exists() or d.name in p["exclude"]:
+    for d in sorted((outdir / "manual").glob("*")):
+        if not d.is_dir() or d.name.startswith(".") or d.name in p["exclude"]:
             continue
-        src = _json(d / "source.json", {})
+        if not (d / "records.json").is_file():
+            raise ValueError(f"{d / 'records.json'}: required evidence is missing")
+        src = _source(d)
         out.append({"id": d.name, "kind": "manual", "path": d,
                     "date": src.get("ingested", ""), "label": p["labels"].get(d.name, ""),
                     "source": src, "method": src.get("method", "other")})
     return sorted(out, key=lambda m: (m["date"], m.get("source", {}).get("same_time_order", 0)))
 
 
+def tag_occurrences(records, prefix):
+    for index, r in enumerate(records):
+        r.setdefault("occurrence_id", f"{prefix}/{index}")
+
+
 def member_records(m: dict, aliases: dict | None = None) -> list[dict]:
-    """Raw (pre-dedup) records of one member, block aliases applied."""
+    """Raw records with stable occurrence IDs. Check expected evidence before merging."""
     aliases = aliases or {}
+    path = m["path"]
     recs = []
     if m["kind"] == "run":
-        for f in sorted((m["path"] / "records").glob("*.json")):
-            for r in _json(f, []):
+        meta = m.get("meta", {})
+        modern = "archive_version" in meta
+        expected = meta.get("record_files", {})
+        if modern and (not isinstance(expected, dict) or "record_files" not in meta
+                       or any(not _nonnegative(n) for n in expected.values())):
+            raise ValueError(f"{path / 'meta.json'}: missing or invalid record_files")
+        files = sorted((path / "records").glob("*.json"))
+        if modern:
+            disagrees = set(expected).symmetric_difference(f.name for f in files)
+            if disagrees:
+                raise ValueError(f"{path / 'records'}: files disagree with meta.json: {', '.join(sorted(disagrees))}")
+        for f in files:
+            batch = read_json(f, [], required=True)
+            if modern and len(batch) != expected[f.name]:
+                raise ValueError(f"{f}: row count disagrees with meta.json")
+            tag_occurrences(batch, f"{m['id']}/{f.stem}")
+            for r in batch:
                 r.setdefault("block", f.stem.rsplit("_", 1)[0])
                 r.setdefault("backend", f.stem.rsplit("_", 1)[-1])
-                recs.append(r)
+            recs.extend(batch)
+        combined = read_json(path / "all_records.json", [], required=modern)
+        if combined:
+            # Old combined records may enrich author/year metadata or use the old
+            # title rule. Their DOI or whole retained title must still appear in raw evidence.
+            raw_dois = {rec_key(r) for r in recs if r.get("doi")}
+            raw_titles = {(r.get("title") or "").casefold() for r in recs}
+            for item in combined:
+                present = (rec_key(item) in raw_dois if item.get("doi")
+                           else (item.get("title") or "").casefold() in raw_titles)
+                if not present:
+                    raise ValueError(f"{path / 'records'}: raw occurrence missing for a record in all_records.json")
     else:
-        recs = _json(m["path"] / "records.json", [])
+        f = path / "records.json"
+        src = m["source"]
+        recs = read_json(f, [], required=True)
+        if src.get("n_records", len(recs)) != len(recs):
+            raise ValueError(f"{f}: row count disagrees with source.json")
+        inputs = manual_inputs(m)
+        start = 0
+        for item in inputs:
+            if "import_id" in src:
+                rel = Path(item["path"])
+                if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] != "originals":
+                    raise ValueError(f"{path / 'source.json'}: invalid original path")
+                original = path / rel
+                try:
+                    digest = hashlib.sha256(original.read_bytes()).hexdigest()
+                except OSError as e:
+                    raise ValueError(f"{original}: cannot read archived input: {e}") from e
+                if digest != item["sha256"]:
+                    raise ValueError(f"{original}: SHA-256 disagrees with source.json")
+            end = start + item["n_records"]
+            tag_occurrences(recs[start:end], f"{src.get('search_id') or m['id']}/{item['sha256']}/{item['kind']}")
+            start = end
+        if not inputs:
+            tag_occurrences(recs, m["id"])
     for r in recs:
         r["block"] = aliases.get(r.get("block", ""), r.get("block", ""))
         r["member"] = m["id"]
@@ -571,7 +817,19 @@ def member_records(m: dict, aliases: dict | None = None) -> list[dict]:
 
 
 def rec_key(r: dict) -> str:
-    return (r.get("doi") or "").lower() or (r.get("title") or "").lower()[:90]
+    """DOI, full title/year/authors, or an individual archived occurrence."""
+    doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", (r.get("doi") or "").strip(), flags=re.I)
+    if doi:
+        return doi.casefold()
+    title = " ".join((r.get("title") or "").casefold().split())
+    year = str(r.get("year") or "").strip()
+    authors = r.get("authors") or []
+    if isinstance(authors, str):
+        authors = [authors]
+    authors = [" ".join(author.casefold().split()) for author in authors if author and author.strip()]
+    if title and re.fullmatch(r"\d{4}", year) and authors:
+        return "bibliography:" + json.dumps([title, year, authors], ensure_ascii=False)
+    return "occurrence:" + r["occurrence_id"] if r.get("occurrence_id") else ""
 
 
 def merge(records: list[dict]) -> list[dict]:
@@ -579,16 +837,23 @@ def merge(records: list[dict]) -> list[dict]:
     highest citation count, first DOI seen) and records provenance:
     found_by = ["backend@member", ...], first_seen = earliest member date."""
     by = {}
+    titles = {}
     for r in records:
         k = rec_key(r)
         if not k:
-            continue
+            r = dict(r, occurrence_id=f"unarchived/{uuid.uuid4()}")
+            k = rec_key(r)
+        title = " ".join((r.get("title") or "").casefold().split())
+        if title:
+            titles.setdefault(title, set()).add(k)
         tags = list(r.get("found_by") or [f"{r.get('backend', '?')}@{r.get('member', '?')}"])
         if k not in by:
             c = dict(r)
             c["found_by"] = tags                      # an already-merged record keeps its provenance
             c["first_seen"] = r.get("first_seen") or r.get("member_date", "")
             c["blocks"] = list(r.get("blocks") or [r.get("block", "")])
+            if k.startswith("occurrence:"):
+                c["match_review"] = "insufficient bibliographic metadata"
             by[k] = c
         else:
             c = by[k]
@@ -610,6 +875,11 @@ def merge(records: list[dict]) -> list[dict]:
                 c["journal"] = r["journal"]
             if r.get("member_date", "") and (not c["first_seen"] or r["member_date"] < c["first_seen"]):
                 c["first_seen"] = r["member_date"]
+    for keys in titles.values():
+        if len(keys) > 1:
+            for k in keys:
+                if not by[k].get("doi"):
+                    by[k]["match_review"] = "title shared by distinct occurrences"
     return sorted(by.values(), key=lambda x: -(x.get("cited_by") or 0))
 
 
@@ -624,7 +894,8 @@ def oa_pass(outdir: Path, member_ids=None, log: logging.Logger | None = None) ->
     except ImportError:
         import litscan as librarian  # type: ignore
     cfile = Path(outdir) / "unpaywall_cache.json"
-    stats = {"members": 0, "dois": 0, "fetched": 0, "oa": 0}
+    stats = {"members": 0, "dois": 0, "fetched": 0, "oa": 0, "unresolved": 0}
+    checked, opened, failures = set(), set(), {}
     for m in members(outdir):
         if member_ids and m["id"] not in member_ids:
             continue
@@ -632,28 +903,31 @@ def oa_pass(outdir: Path, member_ids=None, log: logging.Logger | None = None) ->
             if m["kind"] == "run" else [m["path"] / "records.json"]
         files = [f for f in files if f.exists()]
         loaded = [(f, json.loads(f.read_text(encoding="utf-8"))) for f in files]
-        dois = {(r.get("doi") or "").strip() for _, recs in loaded for r in recs
+        dois = {librarian.doi_key(r.get("doi")) for _, recs in loaded for r in recs
                 if (r.get("doi") or "").strip() and "is_oa" not in r}
-        before = json.loads(cfile.read_text(encoding="utf-8")) if cfile.exists() else {}
-        cache = librarian.unpaywall_cached(sorted(dois), cfile)
+        before = librarian.read_oa_cache(cfile)
+        cache = librarian.unpaywall_cached(sorted(dois - checked), cfile, errors=failures)
+        checked.update(dois)
         stats["fetched"] += sum(1 for d in dois if d in cache and d not in before)
         touched = False
         for f, recs in loaded:
             changed = False
             for r in recs:
-                d = (r.get("doi") or "").strip()
+                d = librarian.doi_key(r.get("doi"))
                 if d and "is_oa" not in r and cache.get(d):
                     r.update(cache[d])
                     changed = True
             if changed:
-                f.write_text(json.dumps(recs, indent=1, ensure_ascii=False), encoding="utf-8")
+                write_json(f, recs, indent=1)
                 touched = True
         stats["members"] += 1
-        stats["dois"] += len(dois)
-        stats["oa"] += sum(1 for d in dois if cache.get(d, {}).get("is_oa"))
+        opened.update(d for d in dois if cache.get(d, {}).get("is_oa"))
         log.info("  %-24s %s", m["id"], "updated" if touched else "nothing to add")
-    log.info("%d members, %d DOIs looked at, %d fetched, %d open access",
-             stats["members"], stats["dois"], stats["fetched"], stats["oa"])
+    stats.update(dois=len(checked), oa=len(opened), unresolved=len(failures))
+    for doi, error in failures.items():
+        log.warning("Unresolved Unpaywall DOI %s (%s, %s)", doi, error["kind"], error["code"])
+    log.info("%d members, %d distinct DOIs, %d fetched, %d open access, %d unresolved",
+             stats["members"], stats["dois"], stats["fetched"], stats["oa"], stats["unresolved"])
     return stats
 
 
@@ -693,6 +967,7 @@ def main() -> int:
     s = sub.add_parser("init", help="write project.json")
     s.add_argument("--name", required=True)
     s.add_argument("--description", default="")
+    s.add_argument("--backends", nargs="+", help="record the databases approved for this project")
     sub.add_parser("status", help="members, counts, inbox, last report")
     s = sub.add_parser("ingest", help="bring external records in as a manual source")
     s.add_argument("files", nargs="*", help="RIS / BibTeX / CSV / JSON files")
@@ -705,6 +980,8 @@ def main() -> int:
     s.add_argument("--method", default="other", choices=METHODS,
                    help="PRISMA 2020 identification method (default: other)")
     s.add_argument("--note", default="")
+    s.add_argument("--reported-hits", type=int, default=_UNSET, help="database hit count recorded by the operator")
+    s.add_argument("--search-date", default="", help="operator-recorded database search date (YYYY-MM-DD)")
     s.add_argument("--same-search-as", metavar="IMPORT_ID", default="",
                    help="link these exports to a prior manual search for repeat retrieval accounting")
     s.add_argument("--supersedes", metavar="IMPORT_ID", default="",
@@ -728,8 +1005,11 @@ def main() -> int:
     outdir = resolve_outdir(args.outdir)
     log = setup_logging("project", args, outdir)
     try:
+        if args.cmd in ("init", "label", "exclude", "include", "alias"):
+            with file_lock(outdir / "project.json"):
+                return _dispatch(args, outdir, log)
         return _dispatch(args, outdir, log)
-    except RuntimeError as e:
+    except (RuntimeError, ValueError, OSError) as e:
         # a refusal from the tool itself (no CONTACT_EMAIL for the Unpaywall
         # pass, say) is a message, not a traceback -- librarian.py --pdfs has
         # said so since 3.5.1 and this second caller had been left behind
@@ -740,8 +1020,10 @@ def main() -> int:
 
 
 def _dispatch(args, outdir: Path, log: logging.Logger) -> int:
-    p = load_project(outdir)
+    p = load_project(outdir, editing=args.cmd in ("init", "label", "exclude", "include", "alias"))
     if args.cmd == "init":
+        if args.backends:
+            p["approved_backends"] = list(dict.fromkeys(args.backends))
         outdir.mkdir(parents=True, exist_ok=True)
         p.update({"name": args.name, "description": args.description,
                   "created": p.get("created") or time.strftime("%Y-%m-%d")})
@@ -754,7 +1036,8 @@ def _dispatch(args, outdir: Path, log: logging.Logger) -> int:
     elif args.cmd == "ingest":
         options = dict(block=args.block, kind=args.kind, who=args.who, origin=args.origin,
                        method=args.method, note=args.note, log=log,
-                       supersedes=args.supersedes, same_search_as=args.same_search_as)
+                       supersedes=args.supersedes, same_search_as=args.same_search_as,
+                       reported_hits=args.reported_hits, search_date=args.search_date)
         try:
             if args.inbox:
                 done = ingest_inbox(outdir, name=args.name, **options)
@@ -767,7 +1050,7 @@ def _dispatch(args, outdir: Path, log: logging.Logger) -> int:
         except (ValueError, OSError) as e:
             raise RuntimeError(f"could not archive import: {e}") from e
     elif args.cmd == "oa":
-        oa_pass(outdir, args.members, log)
+        return int(bool(oa_pass(outdir, args.members, log)["unresolved"]))
     elif args.cmd in ("exclude", "include"):
         ex = set(p["exclude"])
         (ex.add if args.cmd == "exclude" else ex.discard)(args.member)
