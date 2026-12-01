@@ -886,8 +886,13 @@ def load_backends(path: str | Path | None = None) -> dict[str, dict]:
     overlay = Path(path) if path is not None else next(
         (p for p in (HERE / "backends.json", ROOT / "backends.json") if p.exists()), None)
     if overlay is not None:
-        data = overlay.read_text(encoding="utf-8")
-        definitions = json.loads(data)
+        try:
+            data = overlay.read_text(encoding="utf-8")
+            definitions = json.loads(data)
+        except OSError as error:
+            raise ValueError(f"{overlay}: {error.strerror}") from error
+        except ValueError as error:
+            raise ValueError(f"{overlay}: {error}") from error
         if not isinstance(definitions, dict) or not all(isinstance(v, dict) for v in definitions.values()):
             raise ValueError(f"{overlay}: expected an object of provider definitions")
         if "[redacted]" in data:

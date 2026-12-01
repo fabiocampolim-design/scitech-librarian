@@ -27,7 +27,7 @@ class ReportingTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
 
     def archive(self, ident, counts, *rows):
         run = self.root / "runs" / ident
