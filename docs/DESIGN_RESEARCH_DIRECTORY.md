@@ -1,7 +1,6 @@
 # Design: the research directory (v3.2)
 
-Status: approved 2026-08-28, implemented in v3.2. This document is the spec;
-`docs/USER_MANUAL.md` is the user-facing description.
+Historical design for v3.2, approved 28 August 2026. For current archive identities, record matching and metrics, see the [current design](DESIGN.md) and the [researcher’s manual](USER_MANUAL.md).
 
 ## Problem
 

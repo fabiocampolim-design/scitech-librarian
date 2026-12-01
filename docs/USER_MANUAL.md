@@ -43,7 +43,7 @@ python librarian.py --queries queries.json --blocks SOLAR --backends arxiv --lim
 
 Open the run directory printed on completion. Use `queries.json` for the strings sent, `counts.json` for reported hits and `errors.json` for failed calls. `records/` contains retrieved records that passed the venue filter. `junk.json` holds removed records when present. Open `all_records.ris` in Zotero, Mendeley or EndNote. Check `state.json` before using a run. A partial run keeps the pages received. Inspect `errors.json` for retrieval failures and `oa.json` for unresolved Unpaywall lookups when requested.
 
-On the development branch, `meta.json` records a timestamp-plus-UUID run ID. The full folder name identifies the run even after moving the project. Older timestamp-only archives still work. In `counts_history.csv`, `timestamp` records the start time and `run_id` distinguishes simultaneous searches.
+`meta.json` records a timestamp-plus-UUID run ID. The full folder name identifies the run even after moving the project. Older timestamp-only archives still work. In `counts_history.csv`, `timestamp` records the start time and `run_id` distinguishes simultaneous searches.
 
 If writing history fails, correct the reported problem. Replace `RUN_DIR` below with the archive path. The command reads saved counts offline and can be repeated.
 
@@ -60,6 +60,13 @@ For another export from the same search, pass `--same-search-as ID`. Identical f
 ```sh
 python project.py ingest references.ris --name references-01 --method citation
 python project.py status
+```
+
+For a database that reported 37 hits, record the count and search date when importing the rows you exported. The report shows the observed hits and the number of records actually imported separately.
+
+```sh
+python project.py ingest wos.ris --method database \
+  --reported-hits 37 --search-date 2026-11-30
 ```
 
 For Web of Science, the `wos` backend uses an entitled Starter API key. For a manual search, `wos_manual.py prep` prepares queries, `walk` guides entry in the interface and `ingest` imports the exported RIS.

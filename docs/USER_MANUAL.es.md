@@ -3,7 +3,7 @@ title: "scitech-librarian — Manual del usuario"
 subtitle: "versión 3.6.1"
 date: "2026-09-07"
 lang: "es"
-source-digest: "c7aa91b5772137c5"
+source-digest: "25eab9eec181dbb1"
 ---
 
 [English](USER_MANUAL.md) · [Português (Brasil)](USER_MANUAL.pt-BR.md) · **Español** · [Deutsch](USER_MANUAL.de.md) · [Français](USER_MANUAL.fr.md)
@@ -44,7 +44,7 @@ python librarian.py --queries queries.json --blocks SOLAR --backends arxiv --lim
 
 Abre el directorio indicado al terminar la búsqueda. Consulta `queries.json` para las consultas enviadas, `counts.json` para los recuentos y `errors.json` para los fallos. `records/` contiene los registros que superaron el filtro de fuentes. Si se descartaron registros, aparecen en `junk.json`. Abre `all_records.ris` en Zotero, Mendeley o EndNote. Comprueba `state.json` antes de usar una búsqueda. Una ejecución parcial conserva las páginas recibidas. Consulta `errors.json` para los fallos de recuperación y, si solicitaste Unpaywall, `oa.json` para las consultas sin resolver.
 
-En la versión de desarrollo, `meta.json` registra un identificador formado por la fecha, la hora y un UUID. El nombre completo de la carpeta identifica la ejecución incluso tras mover el proyecto. Los archivos antiguos identificados solo por la marca temporal siguen siendo válidos. En `counts_history.csv`, `timestamp` indica el inicio y `run_id` distingue búsquedas simultáneas.
+`meta.json` registra un identificador formado por la fecha, la hora y un UUID. El nombre completo de la carpeta identifica la ejecución incluso tras mover el proyecto. Los archivos antiguos identificados solo por la marca temporal siguen siendo válidos. En `counts_history.csv`, `timestamp` indica el inicio y `run_id` distingue búsquedas simultáneas.
 
 Si falla la escritura del historial, corrige el problema indicado. Sustituye `RUN_DIR` por la ruta del archivo de la ejecución. El comando lee los recuentos guardados sin conexión y se puede repetir.
 
@@ -61,6 +61,13 @@ Para otra exportación de la misma búsqueda, usa `--same-search-as ID`. Los arc
 ```sh
 python project.py ingest references.ris --name references-01 --method citation
 python project.py status
+```
+
+Si la base indicó 37 resultados, registra esa cifra y la fecha de búsqueda al importar los registros exportados. El informe distingue el total observado del número de registros importados.
+
+```sh
+python project.py ingest wos.ris --method database \
+  --reported-hits 37 --search-date 2026-11-30
 ```
 
 Para Web of Science, `wos` utiliza una clave autorizada de la API Starter. En una búsqueda manual, `wos_manual.py prep` prepara las consultas, `walk` guía la introducción en la interfaz e `ingest` importa el RIS exportado.

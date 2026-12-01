@@ -3,7 +3,7 @@ title: "scitech-librarian — Manuel utilisateur"
 subtitle: "version 3.6.1"
 date: "2026-09-07"
 lang: "fr"
-source-digest: "c7aa91b5772137c5"
+source-digest: "25eab9eec181dbb1"
 ---
 
 [English](USER_MANUAL.md) · [Português (Brasil)](USER_MANUAL.pt-BR.md) · [Español](USER_MANUAL.es.md) · [Deutsch](USER_MANUAL.de.md) · **Français**
@@ -44,7 +44,7 @@ python librarian.py --queries queries.json --blocks SOLAR --backends arxiv --lim
 
 Dans le dossier indiqué en fin de recherche, `queries.json` contient les requêtes envoyées, `counts.json` les résultats chiffrés et `errors.json` les erreurs. Les notices conservées figurent dans `records/`, celles écartées dans `junk.json` si ce fichier existe. Importez `all_records.ris` dans Zotero, Mendeley ou EndNote. Vérifiez `state.json` avant d’interpréter une recherche. Une recherche partielle conserve les pages reçues. Consultez `errors.json` pour les échecs de récupération et, si vous avez demandé Unpaywall, `oa.json` pour les DOI sans réponse concluante.
 
-Dans la version de développement, `meta.json` contient l’horodatage et l’UUID de la recherche. Le nom du dossier reste son identifiant après déplacement. Les anciennes archives restent lisibles. Dans `counts_history.csv`, `timestamp` indique le début et `run_id` distingue les recherches simultanées.
+`meta.json` contient l’horodatage et l’UUID de la recherche. Le nom du dossier reste son identifiant après déplacement. Les anciennes archives restent lisibles. Dans `counts_history.csv`, `timestamp` indique le début et `run_id` distingue les recherches simultanées.
 
 En cas d’échec, corrigez l’erreur signalée puis remplacez `RUN_DIR` par le dossier de la recherche. Cette commande peut relire plusieurs fois les décomptes hors ligne.
 
@@ -61,6 +61,13 @@ Reliez les exports d’une même recherche avec `--same-search-as ID` pour compt
 ```sh
 python project.py ingest references.ris --name references-01 --method citation
 python project.py status
+```
+
+Si la base a indiqué 37 résultats, consignez ce total et la date de recherche lors de l’import des notices exportées. Le rapport distingue le total observé du nombre de notices importées.
+
+```sh
+python project.py ingest wos.ris --method database \
+  --reported-hits 37 --search-date 2026-11-30
 ```
 
 Pour Web of Science, `wos` utilise une clé autorisée de l’API Starter. En recherche manuelle, `wos_manual.py prep` prépare les requêtes, `walk` guide la saisie dans l’interface et `ingest` importe le RIS exporté.

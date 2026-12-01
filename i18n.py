@@ -136,6 +136,70 @@ def missing(lang: str) -> list:
 # ---------------------------------------------------------------------------
 
 _C = {
+    "The built-in Crossref search uses the first term in each group. "
+    "Its reported hits describe the archived query sent to Crossref.": (
+        "A busca padrão do Crossref usa o primeiro termo de cada grupo. O total se refere à consulta arquivada enviada ao Crossref.",
+        "La búsqueda predeterminada de Crossref usa el primer término de cada grupo. El total corresponde a la consulta archivada enviada a Crossref.",
+        "Die integrierte Crossref-Suche verwendet den ersten Begriff jeder Gruppe. Die Trefferzahl bezieht sich auf die archivierte Anfrage an Crossref.",
+        "La recherche intégrée de Crossref utilise le premier terme de chaque groupe. Le total correspond à la requête archivée envoyée à Crossref."),
+    "Effective limit": ("Limite efetivo", "Límite efectivo", "Wirksame Obergrenze", "Limite effective"),
+    "Ordering": ("Ordenação", "Ordenación", "Reihenfolge", "Ordre"),
+    "Stop reason": ("Motivo da parada", "Motivo de finalización", "Endgrund", "Motif d’arrêt"),
+    "Provisional screening figure in {file}: {conflict}.": (
+        "Contagem de triagem provisória em {file}: {conflict}.",
+        "Cifra de cribado provisional en {file}: {conflict}.",
+        "Vorläufige Screeningzahl in {file}: {conflict}.",
+        "Chiffre de sélection provisoire dans {file} : {conflict}."),
+    "Database records available for screening": (
+        "Registros das bases disponíveis para triagem",
+        "Registros de bases disponibles para cribado",
+        "Datenbanktreffer für das Screening",
+        "Notices des bases disponibles pour la sélection"),
+    "Duplicates within other methods": (
+        "Duplicatas entre os outros métodos",
+        "Duplicados entre otros métodos",
+        "Dubletten innerhalb der anderen Methoden",
+        "Doublons parmi les autres méthodes"),
+    "Other-method records also found in databases": (
+        "Registros de outros métodos também encontrados nas bases",
+        "Registros de otros métodos también encontrados en bases",
+        "Auch in Datenbanken gefundene Treffer anderer Methoden",
+        "Notices des autres méthodes aussi trouvées dans les bases"),
+    "Unique records found only by other methods": (
+        "Registros únicos encontrados apenas por outros métodos",
+        "Registros únicos encontrados solo por otros métodos",
+        "Eindeutige Treffer nur aus anderen Methoden",
+        "Notices uniques trouvées uniquement par les autres méthodes"),
+    "Unique records across all routes": (
+        "Registros únicos de todas as fontes",
+        "Registros únicos de todas las vías",
+        "Eindeutige Treffer über alle Suchwege",
+        "Notices uniques toutes voies confondues"),
+    "Within-route duplicates (n = {n})": (
+        "Duplicatas nesta via (n = {n})",
+        "Duplicados en esta vía (n = {n})",
+        "Dubletten in diesem Suchweg (n = {n})",
+        "Doublons dans cette voie (n = {n})"),
+    "Also found in databases (n = {n})": (
+        "Também encontrados nas bases (n = {n})",
+        "También encontrados en las bases (n = {n})",
+        "Auch in Datenbanken gefunden (n = {n})",
+        "Aussi trouvées dans les bases (n = {n})"),
+    "Unique to this route (n = {n})": (
+        "Exclusivos desta via (n = {n})",
+        "Exclusivos de esta vía (n = {n})",
+        "Nur über diesen Suchweg (n = {n})",
+        "Propres à cette voie (n = {n})"),
+    "Mixed acquisition settings (see individual runs)": (
+        "Configurações de busca diferentes (ver rodadas)",
+        "Opciones de búsqueda distintas (véanse las búsquedas)",
+        "Verschiedene Sucheinstellungen (siehe einzelne Läufe)",
+        "Paramètres de recherche différents (voir chaque recherche)"),
+    "Manual imports": (
+        "Importações manuais",
+        "Importaciones manuales",
+        "Manuelle Importe",
+        "Imports manuels"),
     "Run status": ("Estado da execução", "Estado de la ejecución", "Laufstatus", "État de l’exécution"),
     "Partial": ("Parcial", "Parcial", "Teilweise", "Partiel"),
     "Complete": ("Completa", "Completa", "Vollständig", "Complet"),
@@ -912,6 +976,16 @@ _C = {
     # --- diagnostics (3.6.0) --------------------------------------------------
     # Backend names, flags, HTTP codes and the hints that come from
     # backends.json are data: they appear verbatim inside these sentences.
+    "Earlier evidence is unreadable. Affected first-discovery dates and new-record counts are unknown.": (
+        "Há evidências anteriores ilegíveis. As datas de primeira ocorrência e as contagens de registros novos afetadas são desconhecidas.",
+        "Hay evidencia anterior ilegible. Se desconocen las fechas de primera aparición y los recuentos de registros nuevos afectados.",
+        "Frühere Belege sind unlesbar. Betroffene Erstfunddaten und die Anzahl neuer Datensätze sind unbekannt.",
+        "Des données antérieures sont illisibles. Les dates de première occurrence et les nombres de nouvelles références concernés restent inconnus."),
+    "This draft lists verified evidence. Project totals affected by damaged files are unknown.": (
+        "Este rascunho apresenta as evidências verificadas. Os totais do projeto afetados por arquivos danificados são desconhecidos.",
+        "Este borrador presenta la evidencia verificada. Se desconocen los totales del proyecto afectados por archivos dañados.",
+        "Dieser Entwurf führt die überprüften Belege auf. Betroffene Projektsummen sind wegen beschädigter Dateien unbekannt.",
+        "Ce brouillon présente les données vérifiées. Les totaux du projet affectés par des fichiers endommagés restent inconnus."),
     "Diagnostics": ("Diagnóstico", "Diagnóstico", "Diagnose", "Diagnostic"),
     "The run checked itself and found {n} problem(s). Each line below is computed from the "
     "hit counts and the failed calls, not from the records: a credential, a database, or the "
@@ -936,21 +1010,12 @@ _C = {
                        "alle Aufrufe wurden", "tous les appels ont été"),
     "{k} of {n} calls were": ("{k} de {n} chamadas foram", "{k} de {n} llamadas fueron",
                               "{k} von {n} Aufrufen wurden", "{k} appels sur {n} ont été"),
-    "{b}: {scope} refused as unauthorised (HTTP {code}). That is a credential or entitlement "
-    "problem, not the query: on a VPN-gated database (Scopus) it usually means you are off your "
-    "institution's network.": (
-        "{b}: {scope} recusadas como não autorizadas (HTTP {code}). Isso é problema de "
-        "credencial ou de direito de acesso, não da consulta: numa base protegida por VPN "
-        "(Scopus) costuma significar que você está fora da rede da sua instituição.",
-        "{b}: {scope} rechazadas por falta de autorización (HTTP {code}). Es un problema de "
-        "credencial o de derecho de acceso, no de la consulta: en una base protegida por VPN "
-        "(Scopus) suele significar que está fuera de la red de su institución.",
-        "{b}: {scope} als nicht autorisiert abgewiesen (HTTP {code}). Das ist ein Zugangs- oder "
-        "Lizenzproblem, nicht die Suchanfrage: bei einer VPN-geschützten Datenbank (Scopus) "
-        "heißt es meist, dass Sie außerhalb des Netzes Ihrer Einrichtung sind.",
-        "{b} : {scope} refusés comme non autorisés (HTTP {code}). C'est un problème "
-        "d'identifiant ou de droits d'accès, pas de requête : sur une base protégée par VPN "
-        "(Scopus), cela signifie en général que vous êtes hors du réseau de votre établissement."),
+    "{b}: {scope} refused as unauthorised (HTTP {code}). Check the API key and entitlement. "
+    "If your institution requires campus access, check its VPN connection.": (
+        "{b}: {scope} recusadas por falta de autorização (HTTP {code}). Confira a chave e a permissão para a API. Se sua instituição exigir acesso pela rede do campus, verifique a conexão VPN.",
+        "{b}: {scope} rechazadas por falta de autorización (HTTP {code}). Revisa la clave y el permiso de la API. Si tu institución exige acceso desde el campus, comprueba la conexión VPN.",
+        "{b}: {scope} als unberechtigt abgewiesen (HTTP {code}). Prüfen Sie API-Schlüssel und Zugriffsrechte. Ist ein Zugang über das Campusnetz erforderlich, prüfen Sie die VPN-Verbindung.",
+        "{b} : {scope} refusés faute d’autorisation (HTTP {code}). Vérifiez la clé API et vos droits. Si votre établissement exige un accès depuis le campus, vérifiez la connexion VPN."),
     "{b}: {scope} rate-limited (HTTP {code}). The database works; the calls came too fast or "
     "without a key.": (
         "{b}: {scope} limitadas por taxa (HTTP {code}). A base funciona; as chamadas vieram "
@@ -1079,4 +1144,10 @@ _C = {
         "{n} appel(s) de base en échec ({bad}) ; le Diagnostic ci-dessus en donne la raison pour "
         "chacun. Relancez-les avec `--backends {flags}` ou écartez-les avec `--skip` pour que le "
         "tableau des comptages soit complet."),
+    "Conflicting open-access observations for {records}. Status is unknown.": (
+        "Há observações conflitantes de acesso aberto para {records}. O estado é desconhecido.",
+        "Hay observaciones contradictorias de acceso abierto para {records}. El estado es desconocido.",
+        "Widersprüchliche Open-Access-Angaben für {records}. Der Status ist unbekannt.",
+        "Indications contradictoires sur le libre accès pour {records}. Le statut est inconnu."),
+
 }

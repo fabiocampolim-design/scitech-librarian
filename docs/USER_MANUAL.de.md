@@ -3,7 +3,7 @@ title: "scitech-librarian — Benutzerhandbuch"
 subtitle: "Version 3.6.1"
 date: "2026-09-07"
 lang: "de"
-source-digest: "c7aa91b5772137c5"
+source-digest: "25eab9eec181dbb1"
 ---
 
 [English](USER_MANUAL.md) · [Português (Brasil)](USER_MANUAL.pt-BR.md) · [Español](USER_MANUAL.es.md) · **Deutsch** · [Français](USER_MANUAL.fr.md)
@@ -44,7 +44,7 @@ python librarian.py --queries queries.json --blocks SOLAR --backends arxiv --lim
 
 Öffnen Sie das am Ende ausgegebene Laufverzeichnis. `queries.json` enthält die gesendeten Abfragen, `counts.json` die gemeldeten Trefferzahlen und `errors.json` fehlgeschlagene Aufrufe. Unter `records/` liegen die abgerufenen Datensätze nach dem Quellenfilter. Entfernte Datensätze stehen gegebenenfalls in `junk.json`. Öffnen Sie `all_records.ris` in Zotero, Mendeley oder EndNote. Prüfen Sie vor der Auswertung `state.json`. Bei einem Teilergebnis bleiben die empfangenen Seiten erhalten. Abruffehler stehen in `errors.json`, ungeklärte Unpaywall-Abfragen bei angeforderter Abfrage in `oa.json`.
 
-In der Entwicklungsversion führt `meta.json` eine Lauf-ID aus Zeitstempel und UUID. Der vollständige Ordnername identifiziert den Lauf auch nach einem Umzug. Ältere Archive mit reinem Zeitstempel bleiben lesbar. In `counts_history.csv` gibt `timestamp` den Startzeitpunkt an, `run_id` unterscheidet gleichzeitige Suchen.
+`meta.json` führt eine Lauf-ID aus Zeitstempel und UUID. Der vollständige Ordnername identifiziert den Lauf auch nach einem Umzug. Ältere Archive mit reinem Zeitstempel bleiben lesbar. In `counts_history.csv` gibt `timestamp` den Startzeitpunkt an, `run_id` unterscheidet gleichzeitige Suchen.
 
 Schlägt das Speichern des Verlaufs fehl, beheben Sie den gemeldeten Fehler. Ersetzen Sie unten `RUN_DIR` durch den Archivpfad. Der Befehl liest die gespeicherten Trefferzahlen offline und kann wiederholt werden.
 
@@ -61,6 +61,13 @@ Für einen weiteren Export derselben Suche verwenden Sie `--same-search-as ID`. 
 ```sh
 python project.py ingest references.ris --name references-01 --method citation
 python project.py status
+```
+
+Hat die Datenbank 37 Treffer gemeldet, geben Sie beim Import der exportierten Datensätze die Trefferzahl und das Suchdatum an. Der Bericht weist gemeldete Treffer und tatsächlich importierte Datensätze getrennt aus.
+
+```sh
+python project.py ingest wos.ris --method database \
+  --reported-hits 37 --search-date 2026-11-30
 ```
 
 Für Web of Science nutzt `wos` einen berechtigten Schlüssel der Starter API. Für die manuelle Suche bereitet `wos_manual.py prep` die Abfragen vor, `walk` führt durch die Eingabe und `ingest` importiert die exportierte RIS-Datei.

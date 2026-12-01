@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 28ba1e6b8a87a13e -->
+<!-- source-digest: 0f90854bd3822458 -->
 
 [English](README.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [Deutsch](README.de.md) · **Français**
 
@@ -7,7 +7,7 @@ Interrogez les bases bibliographiques et conservez la requête envoyée à chacu
 
 ## Lancer une première recherche
 
-Utilisez Python 3.9 ou ultérieur. Cet exemple récupère jusqu’à cinq notices dans arXiv pour le bloc sur les cellules solaires du fichier de requêtes fourni. Exécutez les commandes dans un terminal.
+Utilisez Python 3.9 ou ultérieur. Cet exemple récupère jusqu’à cinq notices dans arXiv pour le bloc sur les cellules solaires du fichier de requêtes fourni. Exécutez les commandes dans un terminal. arXiv fonctionne sans clé API.
 
 ```sh
 git clone https://github.com/fabiocampolim-design/scitech-librarian
@@ -20,6 +20,20 @@ python report.py --project --format html
 Ouvrez le rapport HTML dans le répertoire indiqué par la dernière commande. Sous `lit/runs/`, chaque recherche conserve ses requêtes, ses décomptes et les notices récupérées. Ouvrez `all_records.ris` dans votre logiciel de gestion bibliographique.
 
 Pour votre revue, copiez `queries.example.json`, adaptez les termes et indiquez la copie avec `--queries`. Choisissez les bases avec `--backends`. Utilisez le même `--outdir` pour les recherches et les imports du projet.
+
+### Configurer les clés et vérifier l’accès
+
+Pour une base nécessitant une clé, copiez le [modèle d’identifiants](.env.example) vers `.env` à côté de `librarian.py`. Utilisez `cp .env.example .env` sous macOS/Linux ou `Copy-Item .env.example .env` sous PowerShell. Dans la copie privée, remplacez les valeurs d’exemple pour les services utilisés. Les variables d’environnement déjà définies ont priorité. Le modèle fournit les liens pour obtenir les clés.
+
+```dotenv
+SCOPUS_API_KEY=your-scopus-key
+WOS_STARTER_KEY=your-web-of-science-key
+ADS_TOKEN=your-nasa-ads-token
+OPENALEX_API_KEY=your-openalex-key
+CONTACT_EMAIL=you@example.org
+```
+
+Vérifiez l’accès avec, par exemple, `python librarian.py --selftest --backends scopus`. Si votre abonnement exige un accès depuis le campus, connectez-vous d’abord au VPN de votre établissement. Librarian signale les clés manquantes, les refus d’accès et les pannes réseau. Il ne détecte pas l’état du VPN. Un refus peut aussi indiquer une clé invalide ou une autorisation API manquante.
 
 ## Reprendre et enrichir une revue
 
@@ -41,7 +55,7 @@ L’exemple utilise le nombre de notices uniques comme effectif provisoire des n
 
 - [Manuel d’utilisation](docs/USER_MANUAL.fr.md) ([HTML](docs/USER_MANUAL.fr.html) · [PDF](docs/USER_MANUAL.fr.pdf)) · [Exemple de recherche](docs/WALKTHROUGH.md)
 - [Instructions pour agents](SKILL.md) · [CLI](AGENTS.md)
-- [Exemple de rapport de projet](samples/project/report.md). Les rapports d’exemple ont été produits avec la version 3.6.0.
+- [Exemple de rapport de projet](samples/project/report.md). Les rapports illustrés ont été produits avec la version 3.6.0. L’[exemple de mise à jour de février](samples/project/report_diff.md) utilise des notices fictives.
 
 ## Évolutions envisagées
 

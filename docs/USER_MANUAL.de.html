@@ -166,12 +166,12 @@ Zotero, Mendeley oder EndNote. Prüfen Sie vor der Auswertung
 Seiten erhalten. Abruffehler stehen in <code>errors.json</code>,
 ungeklärte Unpaywall-Abfragen bei angeforderter Abfrage in
 <code>oa.json</code>.</p>
-<p>In der Entwicklungsversion führt <code>meta.json</code> eine Lauf-ID
-aus Zeitstempel und UUID. Der vollständige Ordnername identifiziert den
-Lauf auch nach einem Umzug. Ältere Archive mit reinem Zeitstempel
-bleiben lesbar. In <code>counts_history.csv</code> gibt
-<code>timestamp</code> den Startzeitpunkt an, <code>run_id</code>
-unterscheidet gleichzeitige Suchen.</p>
+<p><code>meta.json</code> führt eine Lauf-ID aus Zeitstempel und UUID.
+Der vollständige Ordnername identifiziert den Lauf auch nach einem
+Umzug. Ältere Archive mit reinem Zeitstempel bleiben lesbar. In
+<code>counts_history.csv</code> gibt <code>timestamp</code> den
+Startzeitpunkt an, <code>run_id</code> unterscheidet gleichzeitige
+Suchen.</p>
 <p>Schlägt das Speichern des Verlaufs fehl, beheben Sie den gemeldeten
 Fehler. Ersetzen Sie unten <code>RUN_DIR</code> durch den Archivpfad.
 Der Befehl liest die gespeicherten Trefferzahlen offline und kann
@@ -192,6 +192,12 @@ Suche einmal zum Abruf. Eine Korrektur kennzeichnen Sie mit
 Archiv.</p>
 <div class="sourceCode" id="cb5"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py ingest references.ris <span class="at">--name</span> references-01 <span class="at">--method</span> citation</span>
 <span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py status</span></code></pre></div>
+<p>Hat die Datenbank 37 Treffer gemeldet, geben Sie beim Import der
+exportierten Datensätze die Trefferzahl und das Suchdatum an. Der
+Bericht weist gemeldete Treffer und tatsächlich importierte Datensätze
+getrennt aus.</p>
+<div class="sourceCode" id="cb6"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py ingest wos.ris <span class="at">--method</span> database <span class="dt">\</span></span>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">--reported-hits</span> 37 <span class="at">--search-date</span> 2026-11-30</span></code></pre></div>
 <p>Für Web of Science nutzt <code>wos</code> einen berechtigten
 Schlüssel der Starter API. Für die manuelle Suche bereitet
 <code>wos_manual.py prep</code> die Abfragen vor, <code>walk</code>
@@ -209,9 +215,9 @@ Datensätze und Suchanfragen behalten ihren Originaltext.</p>
 Projekt erstmals im Februar auftauchten. Die Abrufzahlen enthalten auch
 im Februar erneut gefundene Datensätze. Ein früherer manueller Import
 bestimmt ebenfalls das Datum des Erstfunds.</p>
-<div class="sourceCode" id="cb6"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--latest</span> <span class="at">--level</span> simple <span class="at">--format</span> md</span>
-<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
-<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
+<div class="sourceCode" id="cb7"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--latest</span> <span class="at">--level</span> simple <span class="at">--format</span> md</span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
 <p>Tragen Sie beobachtete Screeningzahlen für einen Lauf in
 <code>prisma.json</code> oder projektweit in <code>screening.json</code>
 ein. Erstellen Sie den ungefilterten Bericht für diese Population

@@ -29,10 +29,12 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+import hashlib
 import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import time
 import uuid
@@ -44,7 +46,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 VERSION = "3.6.1"
 
@@ -150,9 +152,20 @@ def load_blocks(path: str | Path | None = None) -> dict[str, dict]:
         if p and p.exists():
             QUERY_FILE = str(p)          # provenance: the file READ, not the one assumed
             blocks = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(blocks, dict) or not blocks:
+                raise ValueError(f"{p}: expected an object of named query blocks")
             for name, b in blocks.items():
-                if "groups" not in b:
-                    raise ValueError(f"block {name!r} has no 'groups' key")
+                groups = b.get("groups") if isinstance(b, dict) else None
+                if not isinstance(groups, list) or not groups or any(
+                        not isinstance(group, list) or not group or
+                        any(not isinstance(term, str) or not term.strip() for term in group)
+                        for group in groups):
+                    raise ValueError(f"{p}: block {name!r} needs 'groups' as nonempty lists of terms")
+                if "arxiv_groups" in b:
+                    indices = b["arxiv_groups"]
+                    if not isinstance(indices, list) or not indices or any(
+                            type(i) is not int or not 0 <= i < len(groups) for i in indices):
+                        raise ValueError(f"{p}: block {name!r} has invalid arxiv_groups indices")
                 b.setdefault("title", name)
                 b.setdefault("note", "")
             return blocks
@@ -225,6 +238,7 @@ def build_query(groups, syntax: dict, blk: dict | None = None) -> str:
 
 
 def _syntax(backend: str) -> dict:
+    _ensure_backends()
     return BACKENDS_CFG[backend].get("syntax", {})
 
 
@@ -914,16 +928,43 @@ def compile_backends(cfg: dict[str, dict]) -> dict:
     return out
 
 
-# Library callers can use their local overlay directly. The CLI loads it after
-# parsing, so offline history recovery also works with a broken overlay.
-BACKENDS_CFG = DEFAULT_BACKENDS if __name__ == "__main__" else load_backends()
-BACKENDS = compile_backends(BACKENDS_CFG)
-NOKEY = [b for b, (_, _, k) in BACKENDS.items() if k is None]
-DEFAULT_EXCLUDE = {b for b, e in BACKENDS_CFG.items() if e.get("default_exclude")}
+# Importing record and archive helpers must work independently of the current
+# live configuration. Keep the public library registries available on demand.
+if TYPE_CHECKING:
+    BACKENDS_CFG = dict()
+    BACKENDS = dict()
+    NOKEY = list()
+    DEFAULT_EXCLUDE = set()
 
-# Aliases kept for tests and importers of the old function names.
+
+def _configure_backends(path=None):
+    global BACKENDS_CFG, BACKENDS, NOKEY, DEFAULT_EXCLUDE
+    settings = load_backends(path)
+    backends = compile_backends(settings)
+    BACKENDS_CFG, BACKENDS = settings, backends
+    NOKEY = [b for b, (_, _, key) in backends.items() if key is None]
+    DEFAULT_EXCLUDE = {b for b, entry in settings.items() if entry.get("default_exclude")}
+
+
+def _ensure_backends():
+    if "BACKENDS" not in globals():
+        _configure_backends()
+
+
+def __getattr__(name):
+    if name in ("BACKENDS_CFG", "BACKENDS", "NOKEY", "DEFAULT_EXCLUDE"):
+        _ensure_backends()
+        return globals()[name]
+    raise AttributeError(name)
+
+
+# Aliases kept for importers of the old function names.
 def _alias(name):
-    return lambda q, want: BACKENDS[name][0](q, want)
+    def fetch(query, want):
+        _ensure_backends()
+        return BACKENDS[name][0](query, want)
+    return fetch
+
 bk_openalex = _alias("openalex")
 bk_inspire = _alias("inspire")
 bk_semanticscholar = _alias("semanticscholar")
@@ -1165,7 +1206,7 @@ def write_ris(recs, path: Path):
             if r["url"]:
                 f.write(f"UR  - {r['url']}\n")
             if r["abstract"]:
-                f.write(f"AB  - {r['abstract'][:6000]}\n")
+                f.write(f"AB  - {r['abstract']}\n")
             f.write("ER  - \n\n")
 
 
@@ -1349,6 +1390,14 @@ def publish_run_history(run: Path) -> None:
     for field in ("blocks", "backends"):
         if not isinstance(meta.get(field), list) or not all(isinstance(n, str) and n for n in meta[field]):
             raise ValueError(f"{run}: invalid metadata field {field}")
+    if meta.get("archive_version") == 2:
+        for block in meta["blocks"]:
+            row = counts.get(block, {})
+            if not isinstance(row, dict):
+                raise ValueError(f"{run}: invalid counts for {block}")
+            for backend in meta["backends"]:
+                if backend not in row:
+                    raise ValueError(f"{run}: missing count for {block}/{backend}")
     pending = {}
     for block, backend_counts in counts.items():
         if (block not in meta["blocks"] or not isinstance(backend_counts, dict)
@@ -1410,10 +1459,35 @@ def reserve_run(outdir: Path, stamp: str) -> Path:
         return run
 
 
+def _source_identity() -> dict:
+    """Fingerprint the installed runtime, including local edits and standalone copies."""
+    source = {}
+    digest = hashlib.sha256()
+    try:
+        for module in ("librarian", "project", "report", "render", "i18n", "journals", "wos_manual"):
+            path = HERE / (module + ".py")
+            if path.is_file():
+                digest.update(module.encode("ascii") + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+        source["source_sha256"] = digest.hexdigest()
+    except OSError:
+        pass  # An unavailable source fingerprint must not prevent finalizing the acquired data.
+    if (HERE / ".git").exists():
+        try:
+            result = subprocess.run(["git", "-C", str(HERE), "rev-parse", "--verify", "HEAD"],
+                                    capture_output=True, text=True, timeout=2)
+            if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{40,64}", result.stdout.strip()):
+                source["source_revision"] = result.stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return source
+
+
 def run_meta(stamp: str, args, backends: list, t_start: float, interrupted: bool,
              run_id: str = "", definitions=None) -> dict:
     """Everything report.py needs to describe the run that is not in the
     counts/records themselves."""
+    if definitions is None:
+        _ensure_backends()
     cfg = {}
     for b in backends:
         e = definitions[b] if definitions is not None else _archived_backend(BACKENDS_CFG.get(b, {}))
@@ -1421,12 +1495,13 @@ def run_meta(stamp: str, args, backends: list, t_start: float, interrupted: bool
         cfg[b] = {"url": e.get("request", {}).get("url", "(driver: %s)" % e.get("driver", "?")),
                   "auth": auth.get("env", "none"),
                   "paging": e.get("request", {}).get("paging", {}).get("style", "-")}
-    return {"version": VERSION, "stamp": stamp, "run_id": run_id or stamp,
+    return {"version": VERSION, **_source_identity(), "stamp": stamp, "run_id": run_id or stamp,
             "started": time.strftime("%Y-%m-%d %H:%M:%S", time.strptime(stamp, "%Y%m%dT%H%M%S")),
             "duration_s": round(time.time() - t_start, 1),
             "query_file": query_file_label(),
             "blocks": list(args.blocks), "backends": list(backends),
-            "counts_only": bool(args.counts_only), "limit": args.limit,
+            "counts_only": bool(args.counts_only), "limit": args.limit, "timeout": getattr(args, "timeout", TIMEOUT),
+            "pdf_blocks": list(getattr(args, "pdf_blocks", None) or args.blocks) if args.pdfs else [],
             "keep_junk": bool(args.keep_junk), "pdfs": bool(args.pdfs),
             "interrupted": interrupted, "backend_config": cfg, "backend_config_file": "backends.json",
             "outdir": str(OUTDIR),
@@ -1448,6 +1523,10 @@ def run_meta(stamp: str, args, backends: list, t_start: float, interrupted: bool
 # The renderers live elsewhere: librarian.py prints these in English (its logs
 # are never translated), report.py translates them into the report language.
 # Both call this one function, so the rules exist once.
+
+INSTITUTIONAL_ACCESS_HINT = ("Check your API key and institutional entitlement. If your institution "
+                             "requires on-campus access, connect its VPN and retry.")
+
 
 DIAG_CAUSE_TEXT = {
     "auth": "refused as unauthorised (HTTP {code})",
@@ -1489,7 +1568,7 @@ def diagnose(counts: dict, errors: dict, backends: list, blocks: list,
 
     kinds: backend_failed (cause=auth|rate|query|server|network|config|other),
            regression, silent_zero, vocabulary."""
-    cfg = BACKENDS_CFG if cfg is None else cfg
+    cfg = DEFAULT_BACKENDS if cfg is None else cfg
     blocks = [n for n in blocks if n in counts]
     db = [b for b in backends if not str(b).startswith("manual:")]
     out: list[dict] = []
@@ -1570,9 +1649,11 @@ def diagnosis_lines(findings: list) -> list[str]:
                      else f"{f['n_failed']} of {f['n_total']} calls were")
             line = f"{f['backend']}: {scope} {what}."
             if f["cause"] == "auth":
-                line += (" That is a credential or entitlement problem, not the query: for a"
-                         " VPN-gated database (Scopus) it usually means you are off your"
-                         " institution's network.")
+                line += " This response concerns authorisation, not the query."
+                if f["backend"] in ("scopus", "wos"):
+                    line += " " + INSTITUTIONAL_ACCESS_HINT
+                else:
+                    line += " Check the API key and provider entitlement."
             elif f["cause"] == "rate":
                 line += (" The database works; the calls came too fast or without a key."
                          " Rerun the affected blocks when it lets you.")
@@ -1580,7 +1661,9 @@ def diagnosis_lines(findings: list) -> list[str]:
                 line += (" This engine parsed the generated string and refused it -- check the"
                          " block's synonyms for characters it treats as operators, or --skip it.")
             elif f["cause"] in ("server", "network"):
-                line += " That is the database or the connection, not your query."
+                line += " Check the database and network connection."
+                if f["cause"] == "network" and f["backend"] in ("scopus", "wos"):
+                    line += " " + INSTITUTIONAL_ACCESS_HINT
             if f.get("hint"):
                 line += f" Hint: {f['hint']}."
             if not f["all_failed"]:
@@ -1612,7 +1695,7 @@ def diagnosis_lines(findings: list) -> list[str]:
 # ---------------------------------------------------------------------------
 
 def main() -> int:
-    global TIMEOUT, BLOCKS, BACKENDS_CFG, BACKENDS, NOKEY, DEFAULT_EXCLUDE, OUTDIR
+    global TIMEOUT, BLOCKS, OUTDIR
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--publish-history", type=Path, metavar="RUN_DIR",
@@ -1634,7 +1717,7 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=300, help="max records per block/backend")
     ap.add_argument("--list", action="store_true", help="show blocks and backend status, then exit")
     ap.add_argument("--selftest", action="store_true",
-                    help="ping every backend with a trivial query; report what works")
+                    help="probe explicitly selected or project-approved databases; add --pdfs to test Unpaywall")
     ap.add_argument("--timeout", type=int, default=TIMEOUT, help="per-request timeout, seconds")
     ap.add_argument("--pdfs", action="store_true",
                     help="after fetching, look up legal open-access PDFs via Unpaywall")
@@ -1682,82 +1765,19 @@ def main() -> int:
               f"overlaid on the embedded defaults at startup.")
         return 0
 
-    if args.backends_file is not None or __name__ == "__main__":
-        try:
-            settings = load_backends(args.backends_file)
-            BACKENDS = compile_backends(settings)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-            print(f"Cannot load provider configuration: {e}", file=sys.stderr)
-            return 2
-        BACKENDS_CFG = settings
-        NOKEY = [b for b, (_, _, k) in BACKENDS.items() if k is None]
-        DEFAULT_EXCLUDE = {b for b, e in BACKENDS_CFG.items() if e.get("default_exclude")}
-
-    BLOCKS = load_blocks(args.queries)
-
-    if args.selftest:
-        probes = args.backends or list(BACKENDS)
-        bad_names = [b for b in probes if b not in BACKENDS]
-        if bad_names:
-            print(f"Unknown backend(s): {', '.join(bad_names)}", file=sys.stderr)
-            return 2
-        print("Pinging the selected backends with a trivial query "
-              f"(timeout {TIMEOUT}s). This checks keys, entitlement and reachability.\n")
-        probe = [["topological insulator"], ["Wilson term"]]
-        ok, bad = [], []
-        for b, (fn, qgen, keyname) in BACKENDS.items():
-            if b not in probes or b in args.skip:
-                continue
-            if keyname and not os.environ.get(keyname):
-                print(f"  {b:16s} SKIP     no {keyname} in environment or .env")
-                bad.append((b, f"no {keyname}"))
-                continue
-            print(f"  {b:16s} ...", end="", flush=True)
-            t0 = time.time()
-            try:
-                total, _ = fn(qgen(probe), 0)
-                print(f"\r  {b:16s} OK       {total:>8,} hits   ({time.time()-t0:.1f}s)")
-                ok.append(b)
-            except Exception as e:  # noqa: BLE001
-                msg = _redact(str(e), _provider_secrets(BACKENDS_CFG[b])).replace("\n", " ")[:150]
-                print(f"\r  {b:16s} FAIL     {msg}")
-                bad.append((b, msg))
-        if "openalex" in probes and "openalex" not in args.skip and os.environ.get("OPENALEX_API_KEY"):
-            try:
-                rl = _json("https://api.openalex.org/rate-limit?api_key="
-                           + os.environ["OPENALEX_API_KEY"])
-                print(f"  {'openalex key':16s} OK       daily budget: "
-                      f"{rl.get('dailyRemainingUsd', rl.get('remaining', '?'))} remaining "
-                      f"(resets {rl.get('resetsAt', rl.get('reset', 'midnight UTC'))})")
-            except Exception as e:  # noqa: BLE001
-                message = _redact(str(e), _provider_secrets(BACKENDS_CFG["openalex"]))[:120]
-                print(f"  {'openalex key':16s} FAIL     {message}")
-                bad.append(("openalex key", message))
-        elif "openalex" in probes and "openalex" not in args.skip:
-            print(f"  {'openalex key':16s} none     keyless daily budget; set OPENALEX_API_KEY "
-                  f"for cursor pages after page one (https://openalex.org/settings/api)")
-        if CONTACT and (args.pdfs or not args.backends):
-            print(f"  {'unpaywall':16s} ...", end="", flush=True)
-            try:
-                r = unpaywall("10.1103/PhysRevLett.62.2747")
-                print(f"\r  {'unpaywall':16s} OK       is_oa={r.get('is_oa')}")
-                ok.append("unpaywall")
-            except Exception as e:  # noqa: BLE001
-                message = _redact(str(e), (CONTACT,))[:120]
-                print(f"\r  {'unpaywall':16s} FAIL     {message}")
-                bad.append(("unpaywall", message))
-        elif args.pdfs or not args.backends:
-            # every other credential reports itself when it is missing; this one
-            # used to stay silent, so --pdfs refused later with no warning here
-            print(f"  {'unpaywall':16s} none     no CONTACT_EMAIL in the environment or .env; "
-                  f"--pdfs cannot run (any address you can be reached at)")
-            bad.append(("unpaywall", "no CONTACT_EMAIL"))
-        print(f"\nworking: {', '.join(ok) or 'none'}")
-        if bad:
-            print("not working:")
-            for b, m in bad:
-                print(f"  {b}: {m}")
-        return 0 if ok and (not args.backends or not bad) else 1
+    try:
+        if args.backends_file is not None or __name__ == "__main__":
+            _configure_backends(args.backends_file)
+        else:
+            _ensure_backends()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        print(f"Cannot load provider configuration: {e}", file=sys.stderr)
+        return 2
+    try:
+        BLOCKS = load_blocks(args.queries)
+    except (ValueError, OSError) as e:
+        print(f"Cannot load queries from {args.queries or 'queries.json'}: {e}", file=sys.stderr)
+        return 2
 
     if args.list:
         print(f"BLOCKS  (from {query_file_label()}):")
@@ -1802,6 +1822,68 @@ def main() -> int:
     if bad:
         print(f"unknown: {bad}", file=sys.stderr)
         return 2
+
+    if args.selftest:
+        probes = backends
+        print("Pinging the selected backends with a trivial query "
+              f"(timeout {TIMEOUT}s). This checks keys, entitlement and reachability.\n")
+        probe = [["topological insulator"], ["Wilson term"]]
+        ok, bad = [], []
+        for b, (fn, qgen, keyname) in BACKENDS.items():
+            if b not in probes:
+                continue
+            if keyname and not os.environ.get(keyname):
+                print(f"  {b:16s} SKIP     no {keyname} in environment or .env")
+                bad.append((b, f"no {keyname}"))
+                continue
+            print(f"  {b:16s} ...", end="", flush=True)
+            t0 = time.time()
+            try:
+                total, _ = fn(qgen(probe), 0)
+                print(f"\r  {b:16s} OK       {total:>8,} hits   ({time.time()-t0:.1f}s)")
+                ok.append(b)
+            except Exception as e:  # noqa: BLE001
+                msg = _redact(str(e), _provider_secrets(BACKENDS_CFG[b])).replace("\n", " ")[:150]
+                if b in ("scopus", "wos") and getattr(e, "kind", "") in ("auth", "network"):
+                    msg += " " + INSTITUTIONAL_ACCESS_HINT
+                print(f"\r  {b:16s} FAIL     {msg}")
+                bad.append((b, msg))
+        if "openalex" in probes and os.environ.get("OPENALEX_API_KEY"):
+            try:
+                rl = _json("https://api.openalex.org/rate-limit?api_key="
+                           + os.environ["OPENALEX_API_KEY"])
+                print(f"  {'openalex key':16s} OK       daily budget: "
+                      f"{rl.get('dailyRemainingUsd', rl.get('remaining', '?'))} remaining "
+                      f"(resets {rl.get('resetsAt', rl.get('reset', 'midnight UTC'))})")
+            except Exception as e:  # noqa: BLE001
+                message = _redact(str(e), _provider_secrets(BACKENDS_CFG["openalex"]))[:120]
+                print(f"  {'openalex key':16s} FAIL     {message}")
+                bad.append(("openalex key", message))
+        elif "openalex" in probes:
+            print(f"  {'openalex key':16s} none     keyless daily budget; set OPENALEX_API_KEY "
+                  f"for cursor pages after page one (https://openalex.org/settings/api)")
+        if args.pdfs and CONTACT:
+            print(f"  {'unpaywall':16s} ...", end="", flush=True)
+            try:
+                r = unpaywall("10.1103/PhysRevLett.62.2747")
+                print(f"\r  {'unpaywall':16s} OK       is_oa={r.get('is_oa')}")
+                ok.append("unpaywall")
+            except Exception as e:  # noqa: BLE001
+                message = _redact(str(e), (CONTACT,))[:120]
+                print(f"\r  {'unpaywall':16s} FAIL     {message}")
+                bad.append(("unpaywall", message))
+        elif args.pdfs:
+            # every other credential reports itself when it is missing; this one
+            # used to stay silent, so --pdfs refused later with no warning here
+            print(f"  {'unpaywall':16s} none     no CONTACT_EMAIL in the environment or .env; "
+                  f"--pdfs cannot run (any address you can be reached at)")
+            bad.append(("unpaywall", "no CONTACT_EMAIL"))
+        print(f"\nworking: {', '.join(ok) or 'none'}")
+        if bad:
+            print("not working:")
+            for b, m in bad:
+                print(f"  {b}: {m}")
+        return 0 if ok and not bad else 1
 
     args.counts_only = args.counts_only or args.limit == 0
     want = 0 if args.counts_only else args.limit
@@ -1886,14 +1968,27 @@ def main() -> int:
         targets = args.pdf_blocks or args.blocks
         pool = sorted({doi_key(r["doi"]) for r in everything if r["doi"] and r["block"] in targets})
         cache, failures = {}, {}
-        if pool and not CONTACT:
+        cache_error = ""
+        if interrupted:
+            failures = {d: {"kind": "interrupted", "code": None} for d in pool}
+        elif pool and not CONTACT:
             log(f"\nUnpaywall: {NO_CONTACT_MSG}")
             failures = {d: {"kind": "missing_contact", "code": None} for d in pool}
         elif pool:
             log(f"\nUnpaywall: checking {len(pool)} distinct DOIs in blocks {' '.join(targets)}")
             cfile = OUTDIR / "unpaywall_cache.json"
-            cache = unpaywall_cached(pool, cfile, errors=failures,
-                                     progress=lambda i, n: print(f"    {i}/{n}", flush=True))
+            try:
+                cache = unpaywall_cached(pool, cfile, errors=failures,
+                                         progress=lambda i, n: print(f"    {i}/{n}", flush=True))
+            except KeyboardInterrupt:
+                for doi in pool:
+                    failures.setdefault(doi, {"kind": "interrupted", "code": None})
+            except (ValueError, OSError) as error:
+                cache_error = f"{cfile}: {error}"
+                log(f"Unpaywall cache unavailable: {cache_error}")
+                for doi in pool:
+                    failures.setdefault(doi, {"kind": "cache", "code": None})
+            interrupted = any(error["kind"] == "interrupted" for error in failures.values())
             changed_files = {}
             for r in everything:
                 path = run / "records" / f"{r['block']}_{r['backend']}.json"
@@ -1905,8 +2000,10 @@ def main() -> int:
                 if any("is_oa" in r for r in rows):
                     atomic_json(path, rows, indent=1)
         resolved = [cache[d] for d in pool if d in cache]
-        summary = {"dois": len(pool), "resolved": len(resolved),
+        summary = {"blocks": list(targets), "dois": len(pool), "resolved": len(resolved),
                    "open": sum(r["is_oa"] for r in resolved), "unresolved": failures}
+        if cache_error:
+            summary["error"] = cache_error
         atomic_json(run / "oa.json", summary)
         oa_partial = len(resolved) < len(pool)
         log(f"    {summary['open']} open, {len(resolved)} resolved, "

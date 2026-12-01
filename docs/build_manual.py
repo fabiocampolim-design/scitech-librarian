@@ -285,7 +285,11 @@ def build_one(src: Path, out_html: Path, out_pdf: Path, lang: str = "en") -> Non
         ok = False
     if not ok:
         import report
-        report._pdf_builtin(re.sub(r"<[^>]+>", "", md_to_html_min(text)), out_pdf)
+        body = md_to_html_min(text)
+        body = re.sub(r"</(?:pre|h[1-6]|p|li|tr)>", "\n", body)
+        body = re.sub(r"</(?:th|td)>", "  ", body)
+        report._pdf_builtin(html.unescape(re.sub(r"<[^>]+>", "", body)), out_pdf,
+                            unicode_source=src)
         print(f"{out_pdf.name} via builtin writer (install pandoc + a TeX engine for a typeset manual)")
 
 

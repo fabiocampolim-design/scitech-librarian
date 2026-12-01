@@ -98,8 +98,10 @@ Note `journalInfo.journal.title` — there is **no** `journalTitle` key in a
 ## Config-only, but `"default_exclude": true`
 
 These answer well and are worth having for a targeted record pull with
-`--backends`, but they ignore boolean operators, so their counts must never
-reach a novelty claim or a PRISMA number. Same treatment as `crossref`.
+`--backends`, but they simplify or ignore Boolean operators. With an explicitly selected
+source such as `crossref`, Librarian reports the hits for the query actually sent.
+Inspect that archived query before including the source in a review. Its hit
+count cannot establish coverage of the full Boolean strategy or support a novelty claim.
 
 | Backend | Endpoint | Why excluded |
 |---|---|---|

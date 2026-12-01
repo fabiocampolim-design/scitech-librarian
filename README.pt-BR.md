@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 28ba1e6b8a87a13e -->
+<!-- source-digest: 0f90854bd3822458 -->
 
 [English](README.md) · **Português (Brasil)** · [Español](README.es.md) · [Deutsch](README.de.md) · [Français](README.fr.md)
 
@@ -7,7 +7,7 @@ Pesquise em bases acadêmicas, guarde a consulta enviada a cada uma e consulte a
 
 ## Faça a primeira busca
 
-Use Python 3.9 ou superior. O exemplo recupera até cinco registros do arXiv para o bloco sobre células solares do arquivo fornecido. Execute os comandos em um terminal.
+Use Python 3.9 ou superior. O exemplo recupera até cinco registros do arXiv para o bloco sobre células solares do arquivo fornecido. Execute os comandos em um terminal. O arXiv funciona sem chave de API.
 
 ```sh
 git clone https://github.com/fabiocampolim-design/scitech-librarian
@@ -20,6 +20,20 @@ python report.py --project --format html
 Abra o relatório HTML no diretório indicado pelo último comando. Em `lit/runs/`, cada busca guarda as consultas, as contagens e os registros recuperados. Abra `all_records.ris` no seu gerenciador de referências.
 
 Para sua revisão, copie `queries.example.json`, edite os termos e indique a cópia com `--queries`. Escolha as bases com `--backends`. Use o mesmo `--outdir` nas buscas e importações do projeto.
+
+### Configure as chaves e teste o acesso
+
+Para bases que exigem chave, copie o [modelo de credenciais](.env.example) para `.env` ao lado de `librarian.py`. Use `cp .env.example .env` no macOS/Linux ou `Copy-Item .env.example .env` no PowerShell. Na cópia privada, substitua os valores de exemplo apenas nos serviços que usar. As variáveis de ambiente já definidas têm prioridade. O modelo contém os links para obter as chaves.
+
+```dotenv
+SCOPUS_API_KEY=your-scopus-key
+WOS_STARTER_KEY=your-web-of-science-key
+ADS_TOKEN=your-nasa-ads-token
+OPENALEX_API_KEY=your-openalex-key
+CONTACT_EMAIL=you@example.org
+```
+
+Teste o acesso à base escolhida com, por exemplo, `python librarian.py --selftest --backends scopus`. Se a assinatura exigir acesso pela rede do campus, conecte-se antes à VPN da instituição. O Librarian informa se faltam chaves, se o acesso foi negado ou se houve falha de rede. Ele não detecta o estado da VPN. Uma recusa também pode indicar chave inválida ou falta de permissão para a API.
 
 ## Como acompanhar uma revisão
 
@@ -41,7 +55,7 @@ O exemplo usa o número de registros únicos como total provisório de registros
 
 - [Manual de uso](docs/USER_MANUAL.pt-BR.md) ([HTML](docs/USER_MANUAL.pt-BR.html) · [PDF](docs/USER_MANUAL.pt-BR.pdf)) · [Exemplo de busca](docs/WALKTHROUGH.md)
 - [Instruções para agentes](SKILL.md) · [CLI](AGENTS.md)
-- [Exemplo de relatório de projeto](samples/project/report.md). Os relatórios de exemplo foram gerados com a versão 3.6.0.
+- [Exemplo de relatório de projeto](samples/project/report.md). Os relatórios ilustrados foram gerados com a versão 3.6.0. O [exemplo de atualização de fevereiro](samples/project/report_diff.md) usa registros fictícios.
 
 ## Próximas fontes
 
