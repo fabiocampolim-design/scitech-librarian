@@ -157,7 +157,11 @@ contagem baixa, por si só, não comprova uma lacuna.</p>
 para as falhas. <code>records/</code> contém os registros recuperados
 que passaram pelo filtro de fontes. Quando há exclusões, elas ficam em
 <code>junk.json</code>. Abra <code>all_records.ris</code> no Zotero,
-Mendeley ou EndNote.</p>
+Mendeley ou EndNote. Confira <code>state.json</code> antes de usar uma
+rodada. Uma rodada parcial preserva as páginas recebidas. Consulte
+<code>errors.json</code> para falhas de recuperação e, se solicitou o
+Unpaywall, <code>oa.json</code> para consultas sem resposta
+conclusiva.</p>
 <p>Na versão em desenvolvimento, <code>meta.json</code> registra um ID
 composto por data, hora e UUID. O nome completo da pasta identifica a
 rodada mesmo após mover o projeto. Arquivos antigos identificados apenas
@@ -202,10 +206,9 @@ estabelece a data do primeiro registro.</p>
 <span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
 <span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
 <p>Registre os totais observados na triagem em <code>prisma.json</code>
-para uma rodada ou em <code>screening.json</code> para o projeto e gere
-o relatório novamente. A contagem padrão de triados pode corresponder à
-quantidade de registros únicos. Confira as decisões antes da
-publicação.</p>
+para uma rodada ou em <code>screening.json</code> para o projeto. Gere
+novamente o relatório sem filtros para essa população. Relatórios
+filtrados deixam as etapas de triagem sem contagem.</p>
 <p>Use <code>project.py oa</code> com <code>CONTACT_EMAIL</code> para
 localizar cópias de acesso aberto. Use <code>journals.py fetch</code>
 para obter métricas de periódicos ou importe dados licenciados do JCR.

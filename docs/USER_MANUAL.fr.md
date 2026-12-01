@@ -3,7 +3,7 @@ title: "scitech-librarian — Manuel utilisateur"
 subtitle: "version 3.6.1"
 date: "2026-09-07"
 lang: "fr"
-source-digest: "7c0265a85d3bfbbb"
+source-digest: "c7aa91b5772137c5"
 ---
 
 [English](USER_MANUAL.md) · [Português (Brasil)](USER_MANUAL.pt-BR.md) · [Español](USER_MANUAL.es.md) · [Deutsch](USER_MANUAL.de.md) · **Français**
@@ -42,7 +42,7 @@ python librarian.py --queries queries.json --blocks SOLAR --backends arxiv --lim
 
 # 3. Retrouver les éléments de preuve
 
-Dans le dossier indiqué en fin de recherche, `queries.json` contient les requêtes envoyées, `counts.json` les résultats chiffrés et `errors.json` les erreurs. Les notices conservées figurent dans `records/`, celles écartées dans `junk.json` si ce fichier existe. Importez `all_records.ris` dans Zotero, Mendeley ou EndNote.
+Dans le dossier indiqué en fin de recherche, `queries.json` contient les requêtes envoyées, `counts.json` les résultats chiffrés et `errors.json` les erreurs. Les notices conservées figurent dans `records/`, celles écartées dans `junk.json` si ce fichier existe. Importez `all_records.ris` dans Zotero, Mendeley ou EndNote. Vérifiez `state.json` avant d’interpréter une recherche. Une recherche partielle conserve les pages reçues. Consultez `errors.json` pour les échecs de récupération et, si vous avez demandé Unpaywall, `oa.json` pour les DOI sans réponse concluante.
 
 Dans la version de développement, `meta.json` contient l’horodatage et l’UUID de la recherche. Le nom du dossier reste son identifiant après déplacement. Les anciennes archives restent lisibles. Dans `counts_history.csv`, `timestamp` indique le début et `run_id` distingue les recherches simultanées.
 
@@ -77,7 +77,7 @@ python report.py --project --level intermediate --format html pdf
 python report.py --project --since 2026-02-01 --until 2026-02-28 --diff
 ```
 
-Consignez les effectifs de sélection observés dans `prisma.json` pour une exécution ou `screening.json` pour le projet, puis régénérez le rapport. L’effectif examiné par défaut peut correspondre au nombre de notices uniques. Vérifiez-le à partir des décisions de sélection avant publication.
+Consignez les effectifs de sélection observés dans `prisma.json` pour une recherche ou dans `screening.json` pour le projet. Régénérez le rapport sans filtre pour cette population. Dans les rapports filtrés, les effectifs de sélection restent inconnus.
 
 Pour les liens en accès ouvert, utilisez `project.py oa` avec `CONTACT_EMAIL`. Pour les indicateurs, utilisez `journals.py fetch` ou importez les données JCR sous licence. Citez la source et l’année.
 

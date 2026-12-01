@@ -66,6 +66,7 @@ import json
 import platform
 import re
 import sys
+import tempfile
 import time
 from collections import Counter, defaultdict
 from itertools import chain
@@ -136,11 +137,94 @@ PRISMA_TEMPLATE = {
 # Loading: one run, or a research directory
 # ---------------------------------------------------------------------------
 
-def _json(path: Path, default):
+def _json(path: Path, default, required=False):
+    if _project:
+        return _project.read_json(path, default, required=required)
     try:
-        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
-    except (OSError, ValueError):
-        return default
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, type(default)):
+            raise ValueError(f"expected {type(default).__name__}")
+        return value
+    except FileNotFoundError:
+        if not required:
+            return default
+        raise ValueError(f"missing archive file: {path}") from None
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{path}: {e}") from e
+
+
+def _validate_meta(run, meta):
+    path = run / "meta.json"
+    for key in ("backends", "blocks"):
+        if key in meta and (not isinstance(meta[key], list) or not all(isinstance(s, str) for s in meta[key])):
+            raise ValueError(f"{path}: invalid {key}")
+    for key in ("run_id", "started", "stamp"):
+        if key in meta and not isinstance(meta[key], str):
+            raise ValueError(f"{path}: invalid {key}")
+    if "limit" in meta and (type(meta["limit"]) is not int or meta["limit"] < 0):
+        raise ValueError(f"{path}: invalid limit")
+    config = meta.get("backend_config", {})
+    if not isinstance(config, dict) or not all(isinstance(entry, dict) for entry in config.values()):
+        raise ValueError(f"{path}: invalid backend_config")
+
+
+def _run_map(run, name, modern):
+    path = run / (name + ".json")
+    value = _json(path, {}, required=modern or name == "counts")
+    for block, entries in value.items():
+        if not isinstance(entries, dict):
+            raise ValueError(f"{path}: expected an object for {block}")
+        if name == "queries" and not all(isinstance(q, str) for q in entries.values()):
+            raise ValueError(f"{path}: invalid query for {block}")
+        if name == "blocks":
+            groups = entries.get("groups", [])
+            if (not isinstance(groups, list) or any(not isinstance(group, list)
+                    or any(not isinstance(term, str) for term in group) for group in groups)):
+                raise ValueError(f"{path}: invalid query groups for {block}")
+        if name == "counts" and any(v not in ("ERR", None) and
+                (type(v) is not int or v < 0) for v in entries.values()):
+            raise ValueError(f"{path}: invalid provider count for {block}")
+        if name == "errors" and not all(isinstance(e, dict) for e in entries.values()):
+            raise ValueError(f"{path}: invalid provider error for {block}")
+    return value
+
+
+def _run_junk(run, meta):
+    expected = meta.get("junk_count")
+    path = run / "junk.json"
+    rows = _json(path, [], required=bool(expected))
+    if expected is not None and len(rows) != expected:
+        raise ValueError(f"{path}: expected {expected} records, read {len(rows)}")
+    if _project:
+        _project.tag_occurrences(rows, run.name + "/junk")
+    return rows
+
+
+def _run_oa(run, meta):
+    path = run / "oa.json"
+    data = _json(path, {}, required=bool(meta.get("archive_version") and meta.get("pdfs")))
+    if (path.exists() or data) and (any(type(data.get(key)) is not int or data[key] < 0 for key in ("dois", "resolved", "open"))
+                 or not isinstance(data.get("unresolved"), dict)
+                 or not all(isinstance(v, dict) for v in data["unresolved"].values())):
+        raise ValueError(f"{path}: invalid open-access lookup summary")
+    return data
+
+
+def _screening(path):
+    form = _json(path, {})
+    for key, default in PRISMA_TEMPLATE.items():
+        value = form.get(key)
+        if value is None:
+            continue
+        if isinstance(default, dict):
+            valid = isinstance(value, dict) and all(type(n) is int and n >= 0 for n in value.values())
+        elif default is None:
+            valid = type(value) is int and value >= 0
+        else:
+            valid = isinstance(value, str)
+        if not valid:
+            raise ValueError(f"{path}: invalid screening entry {key}")
+    return form
 
 
 def _int(v) -> int | None:
@@ -177,17 +261,41 @@ def load_run(run: Path) -> dict:
     """Everything the report needs, read from one archived run directory.
     Runs made before meta.json existed still load; missing pieces degrade."""
     run = Path(run)
-    meta = _json(run / "meta.json", {})
-    counts = _json(run / "counts.json", {})
-    errors = _json(run / "errors.json", {})     # runs made before 3.6.0 have none
-    queries = _json(run / "queries.json", {})
-    blocks = _json(run / "blocks.json", {})
-    uniq = _json(run / "all_records.json", [])
-    junk = _json(run / "junk.json", [])
-    prisma = _json(run / "prisma.json", {})
+    if _project and not _project.run_ready(run):
+        raise ValueError(f"{run}: acquisition has not finalized")
+    state = _json(run / "state.json", {})
+    if state and state.get("status") not in ("complete", "partial"):
+        raise ValueError(f"{run / 'state.json'}: acquisition has not finalized")
+    modern = bool(state)
+    meta = _json(run / "meta.json", {}, required=modern)
+    _validate_meta(run, meta)
+    counts = _run_map(run, "counts", modern)
+    errors = _run_map(run, "errors", modern)
+    queries = _run_map(run, "queries", modern)
+    blocks = _run_map(run, "blocks", modern)
+    uniq = _json(run / "all_records.json", [], required=modern)
+    junk = _run_junk(run, meta)
+    prisma = _screening(run / "prisma.json")
     raw = {}
-    for f in sorted((run / "records").glob("*.json")) if (run / "records").exists() else []:
-        raw[f.stem] = _json(f, [])
+    if _project:
+        member = {"path": run, "id": run.name, "kind": "run", "meta": meta,
+                  "date": meta.get("started") or _project._stamp_to_date(run.name)}
+        for r in _project.member_records(member):
+            raw.setdefault(f"{r['block']}_{r['backend']}", []).append(r)
+        # Legacy merged files may use an older matching rule. Recover the
+        # current bibliography from occurrences, preserving DOI-level OA data.
+        oa = {r["doi"].lower(): {k: r[k] for k in ("is_oa", "oa_pdf") if k in r}
+              for r in uniq if r.get("doi") and "is_oa" in r}
+        for r in chain.from_iterable(raw.values()):
+            r.update(oa.get((r.get("doi") or "").lower(), {}))
+        if uniq and not raw:
+            raise ValueError(f"{run / 'records'}: missing raw records for the archived bibliography")
+        uniq = _project.merge(chain.from_iterable(raw.values()))
+    else:
+        for f in sorted((run / "records").glob("*.json")):
+            raw[f.stem] = _json(f, [])
+        if raw and not (run / "all_records.json").exists():
+            raise ValueError(f"{run}: missing all_records.json")
     log = (run / "run.log").read_text(encoding="utf-8", errors="replace") \
         if (run / "run.log").exists() else ""
     outdir = run.parent.parent
@@ -196,10 +304,15 @@ def load_run(run: Path) -> dict:
         meta["started"] = "{}-{}-{} {}:{}:{}".format(*m.groups()) if m else run.name
     block_names = meta.get("blocks") or list(counts)
     backends = meta.get("backends") or sorted({b for c in counts.values() for b in c})
+    # A declared pair absent from an interrupted legacy archive has no measured total.
+    for n in meta.get("blocks", []):
+        for b in meta.get("backends", []):
+            if counts.setdefault(n, {}).get(b) is None:
+                counts[n][b] = "ERR"
     for r in uniq:
         r.setdefault("found_by", [r.get("backend", "?")])
     return {"run": run, "stamp": meta.get("run_id") or meta.get("stamp") or run.name, "meta": meta,
-            "counts": counts, "errors": errors, "queries": queries, "blocks": blocks,
+            "counts": counts, "errors": errors, "state": state.get("status"), "oa": _run_oa(run, meta), "queries": queries, "blocks": blocks,
             "block_names": block_names, "backends": backends,
             "unique": uniq, "raw": raw, "junk": junk, "prisma": prisma,
             "log": log, "history": _history(outdir), "project": None, "members": [],
@@ -207,10 +320,10 @@ def load_run(run: Path) -> dict:
             "prisma_file": run / "prisma.json", "outdir": outdir, "filters": {}}
 
 
-def _import_batches(member, records, linked_searches):
-    """Associate rows with their original file only for researcher-linked searches."""
+def _import_batches(member, records):
+    """Scope byte-identical exports to the same acquisition."""
     search_id = member.get("source", {}).get("search_id") or member["id"]
-    if search_id in linked_searches:
+    if "_records" not in member:
         inputs = _project.manual_inputs(member)
         if inputs and sum(item["n_records"] for item in inputs) == len(records):
             batches, offset = [], 0
@@ -223,11 +336,10 @@ def _import_batches(member, records, linked_searches):
     return [(None, records)]
 
 
-def _add_manual_rows(member, batches, seen, counts, raw, backends=None, blocks=None):
+def _add_manual_rows(member, seen, raw, backends=None, blocks=None):
     backend = _manual_backend(member)
     by_block = Counter()
-    counted = []
-    for export, rows in batches:
+    for export, rows in member["batches"]:
         for index, row in enumerate(rows):
             block = row.get("block") or "MANUAL"
             if (backends and backend not in backends) or (blocks and block not in blocks):
@@ -237,15 +349,64 @@ def _add_manual_rows(member, batches, seen, counts, raw, backends=None, blocks=N
                 if key in seen:
                     continue
                 seen.add(key)
-            counted.append(row)
             by_block[block] += 1
             raw.setdefault(f"{member['id']}/{block}_{backend}", []).append(row)
-    for block, n in by_block.items():
-        col = counts.setdefault(block, {})
-        col[backend] = col.get(backend, 0) + n
-    member["identified_by_block"] = by_block
-    member["n_records"] = len(counted)
-    return counted
+    return by_block
+
+
+def _manual_selection(d, backends=None, blocks=None):
+    """Re-credit repeated exports and operator counts within the selected view."""
+    raw = d["raw"]
+    counts = {n: dict(c) for n, c in d["automated_counts"].items()}
+    seen, searches = set(), {}
+    for m in d["members"]:
+        if m["kind"] != "manual":
+            continue
+        backend, src = _manual_backend(m), m["source"]
+        by_block = _add_manual_rows(m, seen, raw, backends, blocks)
+        m["n_records"] = sum(by_block.values())
+        m["identified_by_block"] = by_block
+        if m.get("method") != "database":
+            continue
+
+        # An export demonstrates how many rows were received. Only a recorded
+        # database hit count establishes how many records the search identified.
+        m["identified_by_block"] = {}
+        block = src.get("block") or "MANUAL"
+        block = d["project"]["block_aliases"].get(block, block)
+        if backends and backend not in backends:
+            continue
+        if blocks and block not in blocks:
+            # Records may carry their own block labels inside a larger export.
+            m["identified_by_block"] = dict.fromkeys(by_block)
+            continue
+        search = src.get("search_id") or m["id"]
+        value = src.get("reported_hits")
+        if search in searches:
+            previous = searches[search][2]
+            if value is None:
+                continue
+            if previous is not None and value != previous:
+                raise ValueError(f"{m['path'] / 'source.json'}: inconsistent reported_hits for {search}")
+            if previous is not None:
+                continue
+        searches[search] = (m, block, value)
+
+    for m, block, value in searches.values():
+        m["identified_by_block"][block] = value
+    manual_known = defaultdict(Counter)
+    for m in d["members"]:
+        if m["kind"] != "manual":
+            continue
+        backend = _manual_backend(m)
+        for block, value in m["identified_by_block"].items():
+            totals = counts.setdefault(block, {})
+            previous = totals.get(backend, 0)
+            if value is not None:
+                manual_known[block][backend] += value
+            totals[backend] = None if value is None or previous is None else previous + value
+    d["manual_known_counts"] = manual_known
+    d["counts"] = counts
 
 
 def _manual_backend(member):
@@ -288,6 +449,7 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
         if (since and date[:10] < since) or (until and date[:10] > until):
             continue
         recs = _project.parse_records(f)
+        _project.tag_occurrences(recs, "extra/" + str(f.resolve()))
         for r in recs:
             r["block"] = r.get("block") or "MANUAL"
             r["backend"] = f"manual:{f.stem}"
@@ -299,18 +461,14 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
         archive.append(extra)
     aliases = p["block_aliases"]
     raw, junk, counts, queries, blocks = {}, [], defaultdict(dict), {}, {}
-    errors: dict = defaultdict(dict)
-    all_recs, backends, cfg = [], [], {}
+    failed_calls, known_counts = [], defaultdict(Counter)
+    backends, cfg = [], {}
     limit, keep_junk, pdfs = 0, False, False
     selected_paths = {m["path"] for m in ms}
-    linked_searches = {m["source"]["search_id"] for m in ms if m.get("source", {}).get("search_id")
-                       and m["source"]["search_id"] != m["id"]}
-    seen_inputs = set()
-    linked_imports = []
     provenance = {}
     for m in archive:
         recs = m["_records"] if "_records" in m else _project.member_records(m, aliases)
-        dropped = _json(m["path"] / "junk.json", []) if m["kind"] == "run" else []
+        dropped = _run_junk(m["path"], m["meta"]) if m["kind"] == "run" else []
         for r in chain(recs, dropped):
             key = _project.rec_key(r)
             if not key:
@@ -330,48 +488,52 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
                 backends.append(backend)
             for block in dict.fromkeys(r.get("block") or "MANUAL" for r in recs):
                 blocks.setdefault(block, {"title": "records from manual sources", "note": "", "groups": []})
-            batches = _import_batches(m, recs, linked_searches)
-            if any(export is not None for export, rows in batches):
-                linked_imports.append((m, batches))
-            all_recs.extend(_add_manual_rows(m, batches, seen_inputs, counts, raw))
+            m["batches"] = _import_batches(m, recs)
+            if m["method"] == "database":
+                name = m["source"].get("block") or "MANUAL"
+                blocks.setdefault(aliases.get(name, name), {})
             continue
         m["n_records"] = len(recs)
-        all_recs.extend(recs)
         for r in recs:
             raw.setdefault(f"{m['id']}/{r.get('block', '')}_{r.get('backend', '')}", []).append(r)
         meta = m.get("meta", {})
+        _validate_meta(m["path"], meta)
         limit = max(limit, meta.get("limit") or 0)
         keep_junk = keep_junk or bool(meta.get("keep_junk"))
         pdfs = pdfs or bool(meta.get("pdfs"))
         cfg.update(meta.get("backend_config", {}))
-        run_counts = _json(m["path"] / "counts.json", {})
+        modern = meta.get("archive_version") == 2
+        run_counts = _run_map(m["path"], "counts", modern)
+        run_errors = _run_map(m["path"], "errors", modern)
+        m["state"] = _json(m["path"] / "state.json", {}).get("status")
+        m["oa"] = _run_oa(m["path"], meta)
         declared = meta.get("backends") or sorted({b for c in run_counts.values() for b in c})
         for b in declared:                 # pre-3.1 runs have no meta.json: infer from counts
             if b not in backends:
                 backends.append(b)
-        for n, c in run_counts.items():
-            n = aliases.get(n, n)
-            for b, v in c.items():
-                if _int(v) is not None:       # an earlier "ERR" is superseded by a number
-                    counts[n][b] = (_int(counts[n].get(b)) or 0) + _int(v)
-                elif b not in counts[n]:
-                    counts[n][b] = v
-        for n, c in _json(m["path"] / "errors.json", {}).items():
-            for b, e in c.items():      # the latest run's reason wins, as its count does
-                errors[aliases.get(n, n)][b] = e
-        m["queries"] = _json(m["path"] / "queries.json", {})
+        m["counts"] = defaultdict(dict)
+        for original in dict.fromkeys(list(meta.get("blocks") or []) + list(run_counts) + list(run_errors)):
+            n = aliases.get(original, original)
+            row = run_counts.get(original, {})
+            for b in dict.fromkeys(list(meta.get("backends") or []) + list(row) + list(run_errors.get(original, {}))):
+                v = row.get(b)
+                e = run_errors.get(original, {}).get(b)
+                if _int(v) is None or e is not None:
+                    failed_calls.append((m["id"], n, b, e or {}))
+                if _int(v) is not None:
+                    known_counts[n][b] += v
+                for totals in (counts[n], m["counts"].setdefault(n, {})):
+                    previous = totals.get(b, 0)
+                    totals[b] = "ERR" if _int(v) is None or previous == "ERR" else previous + v
+        m["queries"] = _run_map(m["path"], "queries", modern)
         for n, q in m["queries"].items():
             queries[aliases.get(n, n)] = q          # latest run wins (members are sorted)
-        for n, b in _json(m["path"] / "blocks.json", {}).items():
+        for n, b in _run_map(m["path"], "blocks", modern).items():
             blocks[aliases.get(n, n)] = b
         for r in dropped:
             r["member"] = m["id"]
             r["block"] = aliases.get(r.get("block"), r.get("block"))
             junk.append(r)
-    uniq = _project_unique(all_recs, provenance)
-    # a later run that answered supersedes an earlier one's failure
-    errors = {n: {b: e for b, e in c.items() if counts.get(n, {}).get(b) == "ERR"}
-              for n, c in errors.items()}
     block_names = list(blocks) + [n for n in counts if n not in blocks]
     dates = [m["date"][:10] for m in ms]
     meta = {"version": VERSION, "stamp": "project", "blocks": block_names, "backends": backends,
@@ -379,21 +541,40 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
             "limit": limit, "counts_only": False, "keep_junk": keep_junk, "pdfs": pdfs,
             "interrupted": False, "backend_config": cfg, "query_file": "per run",
             "environment": {"python": platform.python_version(), "platform": sys.platform}}
-    return {"run": outdir, "stamp": f"{p['name']}", "meta": meta, "counts": dict(counts),
-            "errors": errors, "queries": queries, "blocks": blocks, "block_names": block_names,
-            "backends": backends, "unique": uniq, "raw": raw, "junk": junk,
-            "prisma": _json(outdir / "screening.json", {}), "log": "",
+    errors = defaultdict(dict)
+    for member, block, backend, error in failed_calls:
+        errors[block][backend] = dict(error, member=member)
+    data = {"run": outdir, "stamp": p["name"], "meta": meta, "automated_counts": dict(counts),
+            "failed_calls": failed_calls, "known_counts": known_counts, "errors": dict(errors),
+            "queries": queries, "blocks": blocks, "block_names": block_names,
+            "backends": backends, "raw": raw, "junk": junk,
+            "prisma": _screening(outdir / "screening.json"), "log": "",
             "history": _history(outdir), "project": p, "members": ms,
-            "provenance": provenance, "linked_imports": linked_imports,
+            "provenance": provenance, "screening_scoped": bool(since or until or latest or sources != "all"
+                                                                 or extra_records or p["exclude"]),
             "journals": _journals.load_store(outdir) if _journals else {},
             "prisma_file": outdir / "screening.json", "outdir": outdir,
             "filters": {k: v for k, v in (("since", since), ("until", until),
                                           ("latest", latest), ("sources", sources)) if v}}
+    _manual_selection(data)
+    data["unique"] = _project_unique(chain.from_iterable(raw.values()), provenance)
+    return data
 
 
 # ---------------------------------------------------------------------------
 # Filters on records (both modes)
 # ---------------------------------------------------------------------------
+
+def _report_defaults(d: dict) -> dict:
+    proj = d.get("project")
+    if proj is None and _project and d.get("outdir"):
+        proj = _project.load_project(Path(d["outdir"]))
+    return (proj or {}).get("defaults") or {}
+
+
+def _report_metric(d: dict, metric: str | None) -> str:
+    return metric or d["filters"].get("metric") or _report_defaults(d).get("metric") or "openalex_2yr"
+
 
 def _metric_of(d: dict, r: dict, metric: str):
     if not d.get("journals") or not _journals:
@@ -409,17 +590,15 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
     """Restrict d['unique'] and d['raw'] in place; records the filters used."""
     f = d["filters"]
     project = bool(d.get("project"))
+    if min_metric is not None:
+        metric = _report_metric(d, metric)
+        f.update(metric=metric, min_metric=min_metric)
 
     def selected_occurrence(r):
         return ((not backends or r.get("backend") in backends)
                 and (not blocks or r.get("block") in blocks))
 
     def keep(r):
-        if backends and r.get("backend") not in backends and not (
-                r.get("found_by") and any(x.split("@")[0] in backends for x in r["found_by"])):
-            return False
-        if blocks and r.get("block") not in blocks and not set(r.get("blocks", [])) & set(blocks):
-            return False
         y = _int(r.get("year"))
         if year_from and (y is None or y < year_from):
             return False
@@ -430,7 +609,7 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
         if oa_only and not r.get("is_oa"):
             return False
         if min_metric is not None:
-            v, _ = _metric_of(d, r, metric or "openalex_2yr")
+            v, _ = _metric_of(d, r, metric)
             if v is None or v < min_metric:
                 return False
         if diff and not project:
@@ -441,24 +620,32 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
                 return False
         return True
 
-    if project and (backends or blocks):
-        # Credit the first matching copy of a repeated file in this view.
-        # A linked action can have a different source label or block.
-        seen = set()
-        for member, batches in d.get("linked_imports", ()):
-            backend = _manual_backend(member)
-            for block, n in member["identified_by_block"].items():
-                d["counts"][block][backend] -= n
-                d["raw"].pop(f"{member['id']}/{block}_{backend}", None)
-            _add_manual_rows(member, batches, seen, d["counts"], d["raw"], backends, blocks)
+    narrowed = bool(backends or blocks or year_from or year_to or min_citations is not None
+                    or oa_only or min_metric is not None or diff)
+    if narrowed:
+        d.pop("_findings", None)
+        d["screening_scoped"] = True
+    if backends or blocks:
+        if project:
+            # Credit a linked export to its first matching import in this view.
+            d["raw"] = {k: rows for k, rows in d["raw"].items()
+                        if rows and _occurrence_member(rows[0])[0] != "manual"}
+            _manual_selection(d, backends, blocks)
         d["raw"] = {k: [r for r in rs if selected_occurrence(r)] for k, rs in d["raw"].items()}
-        d["junk"] = [r for r in d["junk"] if selected_occurrence(r)]
-        d["unique"] = _project_unique(chain.from_iterable(d["raw"].values()), d["provenance"])
+        rows = chain.from_iterable(d["raw"].values())
+        if project:
+            d["unique"] = _project_unique(rows, d["provenance"])
+        elif _project:
+            d["unique"] = _project.merge(rows)
+        else:
+            keys = {_key(r) for r in rows}
+            d["unique"] = [r for r in d["unique"] if _key(r) in keys]
     d["unique"] = [r for r in d["unique"] if keep(r)]
+    if narrowed:
+        keys = {_key(r) for r in d["unique"]}
+        d["raw"] = {k: [r for r in rs if _key(r) in keys] for k, rs in d["raw"].items()}
+        d["junk"] = [r for r in d["junk"] if selected_occurrence(r) and keep(r)]
     if project:
-        if year_from or year_to or min_citations or oa_only or min_metric is not None:
-            keys = {_project.rec_key(r) for r in d["unique"]}
-            d["raw"] = {k: [r for r in rs if _project.rec_key(r) in keys] for k, rs in d["raw"].items()}
         if diff:
             # The bibliography shows discoveries. Retrieval and deduplication
             # totals continue to describe every selected occurrence.
@@ -470,8 +657,6 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
             else:
                 first = _first_in_selection(d)
                 d["unique"] = [r for r in d["unique"] if _project.rec_key(r) in first]
-    else:
-        d["raw"] = {k: [r for r in v if keep(r)] for k, v in d["raw"].items()}
     d["raw"] = {k: v for k, v in d["raw"].items() if v}
     if backends:
         d["backends"] = [b for b in d["backends"] if b in backends]
@@ -480,11 +665,9 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
         d["block_names"] = [b for b in d["block_names"] if b in blocks]
         f["blocks"] = " ".join(blocks)
     for k, v in (("year_from", year_from), ("year_to", year_to), ("min_citations", min_citations),
-                 ("oa_only", oa_only), ("min_metric", min_metric), ("diff", diff)):
+                 ("oa_only", oa_only), ("diff", diff)):
         if v:
             f[k] = v
-    if min_metric is not None:
-        f["metric"] = metric or "openalex_2yr"
     return d
 
 
@@ -492,8 +675,10 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
 # Statistics
 # ---------------------------------------------------------------------------
 
-def _key(r: dict) -> str:
-    return (r.get("doi") or "").lower() or (r.get("title") or "").lower()[:90]
+def _key(r: dict):
+    if _project:
+        return _project.rec_key(r)
+    return (r.get("doi") or "").lower() or r.get("occurrence_id") or id(r)
 
 
 def _occurrence_member(r):
@@ -511,18 +696,31 @@ def _first_in_selection(d):
     return first
 
 
+def _hit_sum(values):
+    values = list(values)
+    return None if any(_int(v) is None for v in values) else sum(int(v) for v in values)
+
+
+def _failed_calls(d):
+    if d.get("project"):
+        calls = d["failed_calls"]
+    else:
+        calls = []
+        for n in d["block_names"]:
+            for b in d["backends"]:
+                details = d.get("errors", {}).get(n, {}).get(b)
+                if details is not None or d["counts"].get(n, {}).get(b) == "ERR":
+                    calls.append((d["stamp"], n, b, details or {}))
+    return [(member, n, b, e) for member, n, b, e in calls
+            if n in d["block_names"] and b in d["backends"]]
+
+
 def stats(d: dict) -> dict:
     """Numbers every section and the PRISMA flow draw from."""
     counts, backends, blocks = d["counts"], d["backends"], d["block_names"]
-    identified = {b: 0 for b in backends}
-    errors = []
-    for n in blocks:
-        for b in backends:
-            v = counts.get(n, {}).get(b)
-            if v == "ERR":
-                errors.append((n, b))
-            elif _int(v) is not None:
-                identified[b] += _int(v)
+    identified = {b: _hit_sum(counts[n][b] for n in blocks if b in counts.get(n, {}))
+                  for b in backends}
+    errors = [(n, b) for _, n, b, _ in _failed_calls(d)]
     retrieved = {b: 0 for b in backends}
     retrieved_block = defaultdict(int)
     for stem, recs in d["raw"].items():
@@ -530,6 +728,8 @@ def stats(d: dict) -> dict:
             b = r.get("backend") or stem.rsplit("_", 1)[-1]
             retrieved[b] = retrieved.get(b, 0) + 1
             retrieved_block[r.get("block") or stem.rsplit("_", 1)[0]] += 1
+    for r in d["junk"]:
+        retrieved_block[r.get("block", "?")] += 1
     junk_by = Counter(r.get("backend", "?") for r in d["junk"])
     junk_pair = Counter((r.get("block", "?"), r.get("backend", "?")) for r in d["junk"])
     n_fetched = sum(retrieved.values())
@@ -572,11 +772,18 @@ def stats(d: dict) -> dict:
         else:
             n = sum(v for k, v in m["identified_by_block"].items() if k in blocks)
             other_by[m.get("method", "other")] += n
-            db_identified[b] -= n
+            if db_identified[b] is not None:
+                db_identified[b] -= n
             manual_other.add(b)
     db_backends = [b for b in backends if b not in manual_other or b in manual_db]
-    return {"identified": identified, "db_identified": db_identified,
-            "n_identified": sum(db_identified[b] for b in db_backends),
+    other_members = {("manual", m["id"]) for m in d.get("members", [])
+                     if m["kind"] == "manual" and m.get("method") != "database"}
+    db_rows = [r for rows in d["raw"].values() for r in rows
+               if _occurrence_member(r) not in other_members]
+    db_unique = len({_key(r) for r in db_rows})
+    return {"n_retrieved": n_fetched + len(d["junk"]), "identified": identified, "db_identified": db_identified,
+            "db_duplicates": len(db_rows) - db_unique, "db_unique": db_unique,
+            "n_identified": _hit_sum(db_identified[b] for b in db_backends),
             "db_backends": db_backends, "other_by": other_by, "n_other": sum(other_by.values()),
             "retrieved": retrieved, "retrieved_block": dict(retrieved_block),
             "n_fetched": n_fetched, "junk_by": junk_by, "n_junk": len(d["junk"]),
@@ -587,16 +794,16 @@ def stats(d: dict) -> dict:
 
 
 def prisma_numbers(d: dict, s: dict) -> dict:
-    p = d["prisma"]
+    p = {} if d.get("screening_scoped") else d["prisma"]
     g = lambda k: _int(p.get(k))  # noqa: E731
     return {
         "identified_by": {b: s["db_identified"][b] for b in s["db_backends"]},
         "identified": s["n_identified"],
         "other_by": dict(s["other_by"]), "other": s["n_other"],
-        "retrieved": s["n_fetched"] + s["n_junk"],
+        "retrieved": s["n_retrieved"],
         "automation_removed": s["n_junk"], "duplicates_removed": s["n_dupes"],
-        "to_screen": s["n_unique"],
-        "screened": g("records_screened") if g("records_screened") is not None else s["n_unique"],
+        "db_duplicates_removed": s["db_duplicates"], "to_screen": s["db_unique"],
+        "screened": g("records_screened"),
         "screened_manual": g("records_screened") is not None,
         "excluded": g("records_excluded"), "sought": g("reports_sought"),
         "not_retrieved": g("reports_not_retrieved"), "assessed": g("reports_assessed"),
@@ -633,6 +840,8 @@ def suggest(d: dict, s: dict, lang: str = "en") -> list[str]:
             out.append(_("Block {n}: {big} hits -- a generic term is probably driving this; "
                          "tighten a group or add a more specific one before reading.",
                          n=n, big=", ".join(f"{b} {_.num(vals[b])}" for b in big)))
+        if any(n == block for block, _backend in s["errors"]):
+            continue
         if tot == 0:
             out.append(_("Block {n}: zero hits on every backend. Either the intersection is "
                          "genuinely empty (a finding -- check the synonyms first) or one group "
@@ -669,10 +878,10 @@ def suggest(d: dict, s: dict, lang: str = "en") -> list[str]:
     if not citation_grade & set(backends) and not any(b.startswith("manual:wos") for b in backends):
         out.append(_("No citation-grade backend (Scopus, Web of Science, NASA ADS) was in this "
                      "search; add ADS (free token) or Scopus before quoting counts."))
-    if d["unique"] and not s["oa_checked"]:
+    if d["unique"] and not s["oa_checked"] and not meta.get("pdfs"):
         out.append(_("Open-access status was not looked up; rerun with `--pdfs` (optionally "
                      "`--pdf-blocks`) to collect legal OA PDF links via Unpaywall."))
-    if d["unique"] and d["prisma"].get("records_screened") is None:
+    if d["unique"] and not d.get("screening_scoped") and d["prisma"].get("records_screened") is None:
         out.append(_("The PRISMA flow's manual stages are empty: fill in {file} (screened / "
                      "excluded / assessed / included) and rerun report.py to complete the "
                      "diagram.", file=Path(d["prisma_file"]).name))
@@ -729,7 +938,7 @@ def _findings(d: dict) -> list[dict]:
     without librarian.py next to it. Cached on d -- suggest() and the
     Diagnostics section both need it."""
     if "_findings" not in d:
-        d["_findings"] = ([] if _lib is None or not hasattr(_lib, "diagnose") else
+        d["_findings"] = ([] if d.get("project") or _lib is None or not hasattr(_lib, "diagnose") else
                           _lib.diagnose(d["counts"], d.get("errors") or {}, d["backends"],
                                         d["block_names"], getattr(_lib, "BACKENDS_CFG", {}),
                                         [] if d.get("project") else d["history"], d["stamp"]))
@@ -741,9 +950,7 @@ def _vocab_blocks(d: dict) -> set:
 
 
 def diagnostics(d: dict, lang: str = "en") -> list[str]:
-    """The run's self-diagnosis (librarian.diagnose) in the report language.
-    Empty when nothing is wrong, and empty when report.py runs without
-    librarian.py next to it."""
+    """Show search, archive and matching diagnostics in the report language."""
     _ = _i18n.translator(lang)
     findings = _findings(d)
     out = []
@@ -777,6 +984,28 @@ def diagnostics(d: dict, lang: str = "en") -> list[str]:
                          "probably holds no term these databases use. Drop one group at a time "
                          "and rerun the block before reading this as a gap.",
                          n=f["block"], bs=", ".join(f["zero_on"]), max=_.num(f["healthy_max"])))
+    for member, n, b, error in _failed_calls(d):
+        if d.get("project") or error:
+            reason = error.get("message") or error.get("kind") or _("Incomplete")
+            out.append(f"{member} / {n} / {b}: {reason}")
+    for m in d.get("members", []) or [dict(id=d["stamp"], oa=d.get("oa", {}))]:
+        oa = m.get("oa", {})
+        unresolved = oa.get("unresolved", {})
+        if unresolved:
+            reasons = Counter(" ".join(str(value) for value in (details.get("kind"), details.get("code"))
+                                       if value) for details in unresolved.values())
+            summary = ", ".join(f"{k} ({count})" for k, count in sorted(reasons.items()))
+            out.append(_("{member}: Unpaywall, {n} unresolved of {total} DOIs ({reasons}); see oa.json.",
+                         member=m["id"], n=len(unresolved), total=oa["dois"], reasons=summary))
+        if m.get("state") == "partial" or m.get("meta", {}).get("interrupted"):
+            out.append(m["id"] + ": " + _("Partial"))
+    needs_review = [r for r in d.get("unique", ()) if r.get("match_review")]
+    if needs_review:
+        titles = list(dict.fromkeys(r.get("title") or r.get("occurrence_id", "") for r in needs_review))
+        out.append(_("{n} records retained for duplicate review. {titles}", n=len(needs_review),
+                     titles="; ".join(titles)))
+    if d.get("state") == "partial":
+        out.append(d["stamp"] + ": " + _("Partial"))
     return out
 
 
@@ -873,8 +1102,9 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
     s = stats(d)
     meta, blocks, backends = d["meta"], d["block_names"], d["backends"]
     proj = d.get("project")
-    metric = metric or (proj or {}).get("defaults", {}).get("metric") or "openalex_2yr"
+    metric = _report_metric(d, metric)
     have_metrics = bool(d.get("journals"))
+    oa_status = _("status saved in references") if s["oa_checked"] else _("not run")
     rec_hdr = [_(h) for h in REC_HDR] + ([_journals.METRICS.get(metric, metric)]
                                          if have_metrics and _journals else [])
     title = (_("Literature search report -- {name}", name=proj["name"]) if proj
@@ -904,12 +1134,14 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
              [_("Backends / sources"), ", ".join(backends)],
              [_("Mode"), mode],
              [_("Non-curated venue filter"), _("off (--keep-junk)") if meta.get("keep_junk") else _("on")],
-             [_("Open-access lookup"), "Unpaywall" if meta.get("pdfs") else _("not run")],
+             [_("Open-access lookup"), "Unpaywall" if meta.get("pdfs") else oa_status],
              [_("Journal metrics"), _("on file for {n} journals", n=len(d["journals"])) if have_metrics
               else _("none (journals.py fetch)")],
              [_("Filters"), ", ".join(f"{k}={v}" for k, v in d["filters"].items()) or _("none")]]
     if not proj:
-        rows.append([_("Interrupted"), _("yes -- partial run") if meta.get("interrupted") else _("no")])
+        rows.append([_("Interrupted"), _("yes") if meta.get("interrupted") else _("no")])
+        if d.get("state"):
+            rows.append([_("Run status"), _("Partial") if d["state"] == "partial" else _("Complete")])
     N.append(("table", [_("Item"), _("Value")], rows))
 
     # --- 1b. diagnostics ------------------------------------------------------
@@ -918,10 +1150,7 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
     diag = diagnostics(d, lang)
     if diag:
         N.append(("h", 2, _("Diagnostics")))
-        N.append(("p", _("The run checked itself and found {n} problem(s). Each line below is "
-                         "computed from the hit counts and the failed calls, not from the "
-                         "records: a credential, a database, or the query vocabulary. Read them "
-                         "before quoting any number in this report.", n=len(diag))))
+        N.append(("p", _("Review these archive diagnostics before interpreting the results.")))
         N.append(("ul", diag))
 
     # --- 2. sources (project) -------------------------------------------------
@@ -930,7 +1159,8 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
         N.append(("p", _("Every search that feeds this report, oldest first. 'New here' counts "
                          "unique records that no earlier source had found -- what each search added.")))
         first = Counter(_first_in_selection(d).values())
-        retrieved_by_member = Counter(_occurrence_member(r) for r in chain.from_iterable(d["raw"].values()))
+        retrieved_by_member = Counter(_occurrence_member(r) for r in chain(
+            chain.from_iterable(d["raw"].values()), d["junk"]))
         rows = []
         for m in d["members"]:
             desc = (m.get("meta", {}).get("query_file", "") if m["kind"] == "run"
@@ -939,6 +1169,9 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
             source_name = m.get("source", {}).get("name")
             if source_name and source_name != m["id"] and source_name != label:
                 label = f"{source_name} ({label})" if label else source_name
+            search_date = m.get("source", {}).get("search_date")
+            if search_date:
+                label += " (" + _("searched on {date}", date=search_date) + ")"
             member = (m["kind"], m["id"])
             rows.append([m["id"], m["kind"], m["date"][:16], m.get("method", ""),
                          str(retrieved_by_member[member]), str(first[member]), label])
@@ -963,6 +1196,12 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                                  groups=b["arxiv_groups"])))
         qrows = [[bk, d["queries"].get(n, {}).get(bk, "")] for bk in backends
                  if not bk.startswith("manual:")]
+        for member in d.get("members", []):
+            src = member.get("source", {})
+            block = src.get("block") or "MANUAL"
+            if (src.get("search_query") and _manual_backend(member) in backends
+                    and proj["block_aliases"].get(block, block) == n):
+                qrows.append([member["id"], src["search_query"]])
         if qrows:
             N.append(("table", [_("Backend"), _("Query string sent")], qrows))
 
@@ -980,22 +1219,28 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
         new_block = by_block(d["unique"])
     for n in blocks:
         c = d["counts"].get(n, {})
-        ident = sum(_int(c.get(bk)) or 0 for bk in backends)
-        rows.append([n] + [str(c.get(bk, "-")) for bk in backends]
-                    + [_.num(ident), str(s["retrieved_block"].get(n, 0)), str(uniq_block.get(n, 0))])
+        ident = _hit_sum(c[b] for b in backends if b in c)
+        cells = []
+        for bk in backends:
+            v = c.get(bk)
+            if bk in c and (v == "ERR" or v is None):
+                known = (d.get("known_counts", {}) if v == "ERR" else d.get("manual_known_counts", {})).get(n, {}).get(bk)
+                cells.append(_("Incomplete") if known is None else _("Incomplete ({n} known)", n=_.num(known)))
+            else:
+                cells.append(str(v) if v is not None else "-")
+        rows.append([n] + cells + [_.num(ident), str(s["retrieved_block"].get(n, 0)),
+                                   str(uniq_block.get(n, 0))])
         if update:
             rows[-1].append(str(new_block[n]))
     rows.append([_("Total")] + [_.num(s["identified"][bk]) for bk in backends]
-                + [_.num(s["n_identified"] + s["n_other"]), str(s["n_fetched"]), str(s["n_unique"])])
+                + [_.num(_hit_sum(s["identified"].values())), str(s["n_retrieved"]), str(s["n_unique"])])
     if update:
         rows[-1].append(str(len(d["unique"])))
     N.append(("table", hdr, rows))
-    N.append(("p", _("Identified = database hit counts (not comparable across backends: "
-                     "proximity operators are dropped and stemming differs){proj}. Retrieved = "
-                     "records actually downloaded after the venue filter, capped by `--limit`. "
-                     "Unique = after DOI/title deduplication across all sources.",
-                     proj=_("; summed over runs, and for manual sources the number of records "
-                            "ingested") if proj else "")))
+    N.append(("p", _("Identified counts depend on database coverage and query syntax{proj}. Retrieved counts "
+                     "downloaded or ingested records before the venue filter. Unique counts the retained "
+                     "references after deduplication.",
+                     proj=_(". Manual database totals remain unknown until a search count is recorded") if proj else "")))
     if update:
         N.append(("p", _("The reference list shows project discoveries in this update. "
                          "Retrieval and PRISMA totals cover all selected records.")))
@@ -1011,17 +1256,22 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
             N.append(("p", _("Per-block hit totals in each automated run (sum over backends), "
                              "oldest first; drift shows how the indexes -- or the queries -- changed.")))
             hdr = [_("Block")] + [m["id"] for m in runs]
-            # once per run, not once per (block, run): this reread every
-            # counts.json len(blocks) times
-            _run_counts = {m["id"]: _json(m["path"] / "counts.json", {}) for m in runs}
-            al = proj["block_aliases"]
+            calls = {(member, n) for member, n, b, e in _failed_calls(d)}
             rows = []
             for n in blocks:
                 row = [n]
                 for m in runs:
-                    vals = [v for k, v in _run_counts[m["id"]].items() if al.get(k, k) == n]
-                    row.append(_.num(sum(_int(c_.get(bk)) or 0 for c_ in vals for bk in backends))
-                               if vals else "-")
+                    values = [v for b, v in m["counts"].get(n, {}).items() if b in backends]
+                    total = _hit_sum(values)
+                    if not values:
+                        cell = "-"
+                    elif total is None:
+                        cell = _("Incomplete")
+                    elif (m["id"], n) in calls:
+                        cell = _("{n} (partial retrieval)", n=_.num(total))
+                    else:
+                        cell = _.num(total)
+                    row.append(cell)
                 rows.append(row)
             N.append(("table", hdr, rows))
         fs = Counter((r.get("first_seen") or "")[:7] for r in d["unique"] if r.get("first_seen"))
@@ -1046,7 +1296,7 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                man(pn["automation_removed"])],
               [_("Removed before screening: duplicates"), man(pn["duplicates_removed"])],
               [_("Records to screen (unique)"), man(pn["to_screen"])],
-              [_("Records screened"), man(pn["screened"]) + ("" if pn["screened_manual"] else _(" (assumed = unique)"))],
+              [_("Records screened"), man(pn["screened"])],
               [_("Records excluded at screening"), man(pn["excluded"])],
               [_("Reports sought for retrieval"), man(pn["sought"])],
               [_("Reports not retrieved"), man(pn["not_retrieved"])],
@@ -1062,6 +1312,8 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
     frows += [[_("Studies included"), man(pn["studies_included"])],
               [_("Reports of included studies"), man(pn["reports_included"])]]
     N.append(("table", [_("Stage"), "n"], frows))
+    if d.get("screening_scoped"):
+        N.append(("p", _("Screening totals for this selection have not been recorded.")))
     N.append(("p", _("Automation stages are computed from the data; '--' marks manual stages not "
                      "yet recorded in {file}. Note that 'identified' counts hits reported by each "
                      "database while 'retrieved' is what was downloaded within `--limit`, so the "
@@ -1116,7 +1368,7 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
     # --- 8. intermediate analyses ---------------------------------------------
     if lvl >= 1 and d["unique"]:
         N.append(("h", 2, _("Source overlap")))
-        rows = [[bk, str(s["retrieved"].get(bk, 0)), str(s["exclusive"].get(bk, 0)),
+        rows = [[bk, str(s["retrieved"].get(bk, 0) + s["junk_by"].get(bk, 0)), str(s["exclusive"].get(bk, 0)),
                  str(s["junk_by"].get(bk, 0))] for bk in backends]
         N.append(("table", [_("Source"), _("Retrieved"), _("Found only here"), _("Filtered venues")], rows))
         N.append(("p", _("'Found only here' counts unique records no other source returned "
@@ -1144,8 +1396,7 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                       [[a, str(k)] for a, k in s["authors"].most_common(15)]))
         if s["oa_checked"]:
             N.append(("h", 3, _("Open access")))
-            N.append(("p", _("{oa} of {n} records with a DOI have a legal open-access copy per "
-                             "Unpaywall ({pct}%).", oa=s["n_oa"], n=s["oa_checked"],
+            N.append(("p", _("Of {n} references with a recorded status, {oa} have an open-access copy ({pct}%).", oa=s["n_oa"], n=s["oa_checked"],
                              pct=f"{100 * s['n_oa'] / s['oa_checked']:.0f}")))
         if have_metrics:
             N.extend(_metrics_section(d, s, metric, lang))
@@ -1249,8 +1500,7 @@ def _metrics_section(d, s, metric, lang: str = "en") -> list:
         seen.add(id(e))
         v, y = _journals.metric_value(e, metric)
         if v is not None:
-            q = e.get("quartile", {}).get(y, "")
-            rows.append((v, [e["name"], str(k), f"{v:g}", y, q]))
+            rows.append((v, [e["name"], str(k), f"{v:g}", y, *_journals.quartile_values(e, metric, y)]))
         series = e.get("metrics", {}).get(metric) or {}
         if len(series) >= 2:
             evo.append([e["name"]] + [f"{series[yy]:g}" for yy in sorted(series)] +
@@ -1258,7 +1508,13 @@ def _metrics_section(d, s, metric, lang: str = "en") -> list:
     rows.sort(key=lambda x: -x[0])
     if rows:
         N.append(("h", 3, _("Venues in this set by {label}", label=label)))
-        N.append(("table", [_("Venue"), _("Records"), label, _("Year"), _("Q")], [r for _r, r in rows[:25]]))
+        headers = [_("Venue"), _("Records"), label, _("Year"), _("Q")]
+        displayed = [row for _, row in rows[:25]]
+        if any(row[-1] for row in displayed):
+            headers.append(_("Legacy Q (provider unknown)"))
+        else:
+            displayed = [row[:-1] for row in displayed]
+        N.append(("table", headers, displayed))
     if evo:
         N.append(("h", 3, _("{label}: evolution", label=label)))
         width = max(len(r) for r in evo)
@@ -1275,6 +1531,7 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
     filt = _("off") if meta.get("keep_junk") else \
         _("on: records from non-curated repositories (Zenodo, Figshare, SSRN...) removed")
     p = d["prisma"]
+    missing = _("not recorded")
     manual = [m for m in d.get("members") or [] if m["kind"] == "manual" and _manual_backend(m) in backends]
     by_method = defaultdict(list)
     for m in manual:
@@ -1291,35 +1548,48 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
         updates = (_("{n} earlier run(s) archived; counts tracked in counts_history.csv", n=len(previous))
                    if previous else _("No strictly earlier start is recorded in the count history"))
     auto = {
-        "1": _("{dbs} (documented public APIs)", dbs=", ".join(dbs))
-             + (_("; manual database exports: {names}", names=", ".join(by_method["database"]))
-                if by_method["database"] else ""),
+        "1": "; ".join(part for part in (
+             _("{dbs} (documented public APIs)", dbs=", ".join(dbs)) if dbs else "",
+             _("Manual database exports: {names}", names=", ".join(by_method["database"]))
+             if by_method["database"] else "") if part) or missing,
         "2": (_("1 database, one structural query per block rendered into each native grammar; "
                 "see Search strategy") if len(dbs) == 1 else
               _("{n} databases, one structural query per block rendered into each native "
                 "grammar; see Search strategy", n=len(dbs))),
+        "3": missing,
         "4": ", ".join(by_method["website"]) if by_method["website"] else _("none recorded"),
-        "5": ", ".join(by_method["citation"]) or p.get("citation_searching") or _("not performed"),
+        "5": ", ".join(by_method["citation"]) or (p.get("citation_searching") or "").strip() or missing,
         "6": ", ".join(by_method["expert"]) if by_method["expert"] else _("none recorded"),
-        "7": ", ".join(by_method["organisation"] + by_method["other"]) or p.get("other_methods") or _("none"),
+        "7": ", ".join(by_method["organisation"] + by_method["other"]) or (p.get("other_methods") or "").strip() or missing,
         "8": _("reported verbatim per backend under Search strategy; archived in queries.json{tail}",
-               tail=_(" of each run") if d.get("project") else ""),
+               tail=_(" of each run") if d.get("project") else "") if dbs else "",
         "9": (_("counts only, no records") if meta.get("counts_only") else
               _("record download capped at {limit} per block and backend, in provider order",
-                limit=limit or _("n/a"))) + _("; no date, language or document-type limits applied")
+                limit=limit or _("n/a")))
              + (_("; report filters: {filters}",
                   filters=", ".join(f"{k}={v}" for k, v in d["filters"].items())) if d["filters"] else ""),
         "10": _("venue filter {filt}", filt=filt),
-        "11": p.get("prior_work") or _("none"),
+        "11": (p.get("prior_work") or "").strip() or missing,
         "12": updates,
         "13": _("searched on {date}", date=started),
-        "14": p.get("peer_review") or _("none"),
+        "14": (p.get("peer_review") or "").strip() or missing,
         "15": _("{n} identified from databases", n=_.num(s["n_identified"]))
               + (_(", {n} via other methods", n=_.num(s["n_other"])) if s["n_other"] else "")
-              + _("; {r} retrieved; {u} unique", r=_.num(s["n_fetched"] + s["n_junk"]), u=_.num(s["n_unique"])),
-        "16": _("exact DOI match, else first 90 characters of the lower-cased title; {n} duplicates "
-                "removed", n=_.num(s["n_dupes"])),
+              + _("; {r} retrieved; {u} unique", r=_.num(s["n_retrieved"]), u=_.num(s["n_unique"])),
+        "16": _("DOI match or corroborated full title, year and authors; {n} duplicates removed",
+                n=_.num(s["n_dupes"])),
     }
+    if not dbs:
+        for item in ("2", "9", "10"):
+            auto[item] = missing
+    strategies = [auto["8"]] if auto["8"] else []
+    strategies.extend(f"{m['id']}: {m['source'].get('search_query') or missing}"
+                      for m in manual if m["method"] == "database")
+    auto["8"] = "; ".join(strategies) or missing
+    if d.get("project"):
+        dates = [m["date"] for m in d["members"] if m["kind"] == "run"]
+        dates.extend(f"{m['id']}: {m['source'].get('search_date') or missing}" for m in manual)
+        auto["13"] = "; ".join(dates) or missing
     rows = []
     for num, name, kind in PRISMA_S_ITEMS:
         val = auto.get(num, _("not applicable") if kind == "na" else _("to be completed"))
@@ -1348,10 +1618,7 @@ def default_lang(d: dict) -> str:
     """The research directory's `defaults.lang` (project.json), else 'en'.
     project.json is data, not a flag: an unknown value warns and degrades to
     English rather than losing the report."""
-    proj = d.get("project")
-    if proj is None and _project is not None and d.get("outdir"):
-        proj = _project.load_project(Path(d["outdir"]))
-    want = ((proj or {}).get("defaults") or {}).get("lang")
+    want = _report_defaults(d).get("lang")
     try:
         return _i18n.normalize(want)
     except ValueError as e:
@@ -1377,7 +1644,11 @@ def write_reports(run: Path | None = None, level: str = "simple", formats=("md",
     pj = Path(d["prisma_file"])
     if not pj.exists():
         pj.parent.mkdir(parents=True, exist_ok=True)
-        pj.write_text(json.dumps(PRISMA_TEMPLATE, indent=2), encoding="utf-8")
+        try:
+            with pj.open("x", encoding="utf-8") as form:
+                json.dump(PRISMA_TEMPLATE, form, indent=2)
+        except FileExistsError:
+            pass
     out_dir = Path(out_dir) if out_dir else Path(d["run"])
     out_dir.mkdir(parents=True, exist_ok=True)
     title, nodes = build(d, level, lang=lang, **build_kw)
@@ -1466,7 +1737,7 @@ def main() -> int:
                    help="extra RIS/BibTeX/CSV/JSON files included as a transient manual source")
     g.add_argument("--metric", default=None,
                    help="journal metric name for tables, sorting and --min-metric "
-                        "(default openalex_2yr; see journals.py)")
+                        "(defaults.metric in project.json, otherwise openalex_2yr)")
     g.add_argument("--min-metric", type=float, default=None, help="keep records whose venue metric >=")
     g.add_argument("--min-citations", type=int, default=None)
     g.add_argument("--oa-only", action="store_true", help="only records with a legal OA copy (needs --pdfs data)")
@@ -1481,12 +1752,23 @@ def main() -> int:
     args = ap.parse_args()
     outdir = _project.resolve_outdir(args.outdir) if _project else Path(args.outdir or "lit")
     log = _project.setup_logging("report", args, outdir) if _project else None
+    try:
+        return _dispatch(args, outdir, log, ap)
+    except (OSError, ValueError) as e:
+        print(f"Report unavailable: {e}", file=sys.stderr)
+        return 2
+    finally:
+        if log:
+            _project.close_logging(log)
+
+
+def _dispatch(args, outdir, log, ap):
     if args.project:
         d = load_project(outdir, args.since, args.until, args.latest, args.sources, args.records)
         stamp = time.strftime("%Y%m%dT%H%M%S")
         level = args.level or d["project"]["defaults"].get("level", "simple")
         formats = args.format or d["project"]["defaults"].get("format", ["md"])
-        out_dir = Path(args.out) if args.out else outdir / "reports" / f"{stamp}-{level}"
+        out_dir = Path(args.out) if args.out else None
     else:
         if args.latest:
             if _project:
@@ -1507,8 +1789,10 @@ def main() -> int:
             return 2
         d = load_run(run)
         if args.records and _project:
+            d["screening_scoped"] = True
             for f in args.records:
                 recs = _project.parse_records(Path(f))
+                _project.tag_occurrences(recs, "extra/" + str(Path(f).resolve()))
                 for r in recs:
                     r["block"], r["backend"] = r.get("block") or "MANUAL", f"manual:{Path(f).stem}"
                 d["raw"][f"MANUAL_manual:{Path(f).stem}"] = recs
@@ -1530,13 +1814,16 @@ def main() -> int:
     except ValueError as e:
         print(str(e), file=sys.stderr)
         return 2
+    if out_dir is None:
+        reports = outdir / "reports"
+        reports.mkdir(parents=True, exist_ok=True)
+        out_dir = Path(tempfile.mkdtemp(prefix=f"{stamp}-{level}-", dir=reports))
     written = write_reports(None, level, formats, args.basename, quiet=args.quiet, d=d,
                             out_dir=out_dir, lang=lang, top=args.top, sort=args.sort,
                             metric=args.metric)
     if log:
         for f, p in written.items():
             log.debug("wrote %s", p)
-        _project.close_logging(log)
     return 0
 
 

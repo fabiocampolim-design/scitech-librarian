@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 95d6fa3ec52d05d3 -->
+<!-- source-digest: 28ba1e6b8a87a13e -->
 
 [English](README.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · **Deutsch** · [Français](README.fr.md)
 
@@ -35,7 +35,7 @@ Bewahren Sie den Ordner für die nächste Aktualisierung auf. Sie können erneut
 
 Im Beispiel meldeten die Datenbanken für alle Anfragen zusammen **5.722 Treffer**. Innerhalb der Abrufgrenzen erhielt Librarian **1.325 Datensätze**. Nach der Filterung nach Publikationsquelle und dem Entfernen von Dubletten standen **1.230 eindeutige Datensätze** zum Screening bereit. Im Projektdiagramm kommen **acht Literaturhinweise** aus der Zitationssuche hinzu. Ein Klick auf eine Abbildung öffnet den vollständigen Beispielbericht als PDF.
 
-Im Beispiel dient die Zahl der eindeutigen Datensätze als vorläufige Screeningzahl. Tragen Sie Ihre tatsächlichen Screening-, Ausschluss- und Einschlusszahlen für einen Lauf in `prisma.json` oder für das Projekt in `screening.json` ein und erzeugen Sie den Bericht erneut. Die PRISMA-S-Checkliste dokumentiert die Durchführung der Suche. [PRISMA-2020-Flussdiagramme](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [PRISMA-S-Leitfaden](https://www.prisma-statement.org/prisma-search)
+Im Beispiel dient die Zahl der eindeutigen Datensätze als vorläufige Screeningzahl. In neuen Berichten bleibt die Screeningzahl unbekannt, bis die beobachteten Werte für die ausgewertete Population vorliegen. Tragen Sie Ihre tatsächlichen Screening-, Ausschluss- und Einschlusszahlen für einen Lauf in `prisma.json` oder für das Projekt in `screening.json` ein und erzeugen Sie den Bericht erneut. Die PRISMA-S-Checkliste dokumentiert die Durchführung der Suche. [PRISMA-2020-Flussdiagramme](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [PRISMA-S-Leitfaden](https://www.prisma-statement.org/prisma-search)
 
 ## Weiterlesen
 

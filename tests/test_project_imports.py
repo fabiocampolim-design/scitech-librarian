@@ -34,6 +34,39 @@ class ManualImportTests(unittest.TestCase):
                                "--outdir", str(self.out), *map(str, args)],
                               capture_output=True, text=True)
 
+    def test_ingest_reads_bom_before_quoted_csv_header_and_keeps_original(self):
+        data = ('"Article Title",Year\r\n"Étude, part one",2024\r\n'
+                '"Étude, part two",2025\r\n').encode("utf-8-sig")
+        file = self.write(self.root / "references.csv", data)
+        result = self.cli(file, "--name", "CSV")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        member, = project.members(self.out)
+        self.assertEqual([(r["title"], r["year"]) for r in project.member_records(member)],
+                         [("Étude, part one", "2024"), ("Étude, part two", "2025")])
+        original, = member["source"]["inputs"]
+        self.assertEqual((member["path"] / original["path"]).read_bytes(), data)
+        self.assertEqual(original["sha256"], hashlib.sha256(data).hexdigest())
+
+    def test_wos_ingest_keeps_wrapped_ris_values_with_their_own_fields(self):
+        file = self.write(self.out / "manual_wos" / "ris" / "A.ris", (
+            "TY  - JOUR\r\nTI  - A wrapped\r\n      title\r\n"
+            "AB  - The first line\r\n      continues here\r\nand ends here.\r\n"
+            "KW  - A keyword\r\n      and its continuation\r\n"
+            "N2  - An alternate abstract\r\n      with extra text.\r\nER  -\r\n"
+            "\r\nTY  - JOUR\r\nTI  - Second paper\r\n"
+            "N2  - Another abstract\r\n      in two lines.\r\nER  -"
+        ).encode("utf-8-sig"))
+        result = subprocess.run([sys.executable, str(ROOT / "wos_manual.py"), "ingest",
+                                 "--outdir", str(self.out)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        member, = project.members(self.out)
+        first, second = project.member_records(member)
+        self.assertEqual(first["abstract"], "The first line continues here and ends here.")
+        self.assertEqual(first["title"], "A wrapped title")
+        self.assertEqual(second["abstract"], "Another abstract in two lines.")
+        original, = member["source"]["inputs"]
+        self.assertEqual((member["path"] / original["path"]).read_bytes(), file.read_bytes())
+
     def test_inbox_same_stem_keeps_both_and_copy_resolves_each_original(self):
         inbox = self.out / "inbox"
         csv = self.write(inbox / "export.csv", b"title\r\nCSV paper\r\n")

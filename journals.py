@@ -14,8 +14,9 @@ figures, kept by year so their evolution is visible).
     python journals.py show [--metric openalex_2yr]
 
 Store: <outdir>/journals/metrics.json, one entry per journal keyed by ISSN
-(else normalised name), values appended per year and never overwritten --
-refetch next year and the report shows the series.
+(else normalised name). Metric values and quartiles are keyed by metric and
+year. Importing the same metric/year again updates that observation. Older
+year-only quartiles retain their unknown provider.
 
 Providers
 ---------
@@ -44,7 +45,7 @@ from __future__ import annotations
 import argparse
 import csv
 import io
-import json
+import math
 import os
 import re
 import sys
@@ -59,7 +60,7 @@ except ImportError:                       # drop-in installs may keep the old na
 _extract = librarian._extract
 VERSION = librarian.VERSION
 from project import (add_common_args, close_logging, load_project, member_records, members,
-                     resolve_outdir, setup_logging)
+                     resolve_outdir, setup_logging, read_json, write_json, file_lock)
 
 METRICS = {"openalex_2yr": "OpenAlex 2-yr mean citedness", "openalex_h": "OpenAlex h-index",
            "scopus_citescore": "Scopus CiteScore", "sjr": "SCImago Journal Rank",
@@ -68,9 +69,9 @@ PROVIDERS = ("openalex", "scopus")
 
 
 def norm_name(s: str) -> str:
-    s = re.sub(r"\(.*?\)", " ", (s or "").lower())
+    s = (s or "").casefold()
     s = re.sub(r"^(the|die|le|la|il)\s+", "", s)
-    s = re.sub(r"[^a-z0-9]+", " ", s)
+    s = re.sub(r"[\W_]+", " ", s)
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -89,41 +90,69 @@ def store_path(outdir: Path) -> Path:
 
 def load_store(outdir: Path) -> dict:
     p = store_path(outdir)
-    try:
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-    except (OSError, ValueError):
-        return {}
+    data = read_json(p, {})
+    for key, entry in data.items():
+        if (not isinstance(entry, dict) or not isinstance(entry.get("name"), str)
+                or any(not isinstance(entry.get(k, []), list)
+                       or any(not isinstance(v, str) for v in entry[k])
+                       for k in ("aliases", "issn") if k in entry)
+                or any(not isinstance(entry.get(k, {}), dict)
+                       for k in ("metrics", "fetched", "quartile", "quartiles"))):
+            raise ValueError(f"{p}: invalid metrics entry for {key!r}")
+        for metric, years in entry.get("metrics", {}).items():
+            if (not isinstance(years, dict) or any(type(v) not in (int, float) or not math.isfinite(v)
+                                                   for v in years.values())):
+                raise ValueError(f"{p}: invalid {metric} series for {key!r}")
+        if not all(isinstance(q, str) for q in entry.get("quartile", {}).values()):
+            raise ValueError(f"{p}: invalid legacy quartile series for {key!r}")
+        for metric, years in entry.get("quartiles", {}).items():
+            if not isinstance(years, dict) or not all(isinstance(q, str) for q in years.values()):
+                raise ValueError(f"{p}: invalid {metric} quartile series for {key!r}")
+    return data
 
 
 def save_store(outdir: Path, store: dict) -> None:
-    p = store_path(outdir)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(store, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    load_store(outdir)
+    write_json(store_path(outdir), store, indent=1)
+
+
+def _index_entry(idx, keys, entry):
+    for key in keys:
+        if key:
+            if key in idx and idx[key] is not entry:
+                idx[key] = None  # several known journals have this alias
+            else:
+                idx[key] = entry
 
 
 def _entry(store: dict, name: str, issns: list, idx: dict | None = None) -> dict:
-    """Find or create the entry for a journal; ISSN key wins, name key else.
-
-    `idx` is an alias index (alias_index) shared across a loop: without it
-    the index is rebuilt on every call, O(N^2) over a fetch or an import
-    (3.5.0). A new entry registers its aliases in the shared index."""
-    issns = [i for i in (norm_issn(x) for x in issns) if i]
+    """Match any known ISSN. Name-only entries can acquire a confirmed ISSN."""
+    idx = alias_index(store) if idx is None else idx
+    issns = list(dict.fromkeys(i for i in (norm_issn(x) for x in issns) if i))
+    matches = {}
     for i in issns:
-        if i in store:
-            e = store[i]
-            break
-    else:
-        nk = "name:" + norm_name(name)
-        known = (idx if idx is not None else alias_index(store)).get(norm_name(name))
-        if issns and nk in store:               # upgrade a name-keyed entry to ISSN
+        key = "issn:" + i
+        if key in idx:
+            if idx[key] is None:
+                raise ValueError(f"ambiguous ISSN {i} for {name!r}")
+            matches[id(idx[key])] = idx[key]
+    if len(matches) > 1:
+        raise ValueError(f"{name!r}: ISSNs identify distinct journals: {', '.join(issns)}")
+    alias = norm_name(name)
+    nk = "name:" + alias
+    if matches:
+        e = next(iter(matches.values()))
+    elif issns:
+        e = {}
+        if nk in store and not store[nk].get("issn") and idx.get(alias) is store[nk]:
             e = store.pop(nk)
-            store[issns[0]] = e
-        elif known is not None:                 # same journal already on file under another key
-            e = known
-        elif issns:
-            e = store.setdefault(issns[0], {})
-        else:
-            e = store.setdefault(nk, {})
+        store[issns[0]] = e
+    elif alias in idx:
+        e = idx[alias]
+        if e is None:
+            raise ValueError(f"ambiguous journal name {name!r}: an ISSN is required")
+    else:
+        e = store.setdefault(nk, {})
     e.setdefault("name", name)
     e.setdefault("issn", [])
     for i in issns:
@@ -133,10 +162,9 @@ def _entry(store: dict, name: str, issns: list, idx: dict | None = None) -> dict
     for a in (norm_name(name), norm_name(e["name"])):
         if a and a not in e["aliases"]:
             e["aliases"].append(a)
-        if idx is not None and a:
-            idx.setdefault(a, e)
+    _index_entry(idx, e["aliases"] + ["issn:" + i for i in e["issn"]], e)
     e.setdefault("metrics", {})
-    e.setdefault("quartile", {})
+    e.setdefault("quartiles", {})
     e.setdefault("fetched", {})
     return e
 
@@ -148,23 +176,29 @@ def put(e: dict, metric: str, year, value) -> None:
         value = float(str(value).replace(",", "."))
     except ValueError:
         return
-    e["metrics"].setdefault(metric, {})[str(year)] = round(value, 3)
+    if math.isfinite(value):
+        e["metrics"].setdefault(metric, {})[str(year)] = round(value, 3)
 
 
 def lookup(store: dict, rec: dict, _index: dict | None = None) -> dict | None:
     """Entry for a record, by ISSN then by normalised journal name."""
     i = norm_issn(rec.get("issn") or "")
-    if i and i in store:
-        return store[i]
     idx = _index if _index is not None else alias_index(store)
-    return idx.get(norm_name(rec.get("journal") or ""))
+    if i and "issn:" + i in idx:
+        return idx["issn:" + i]
+    entry = idx.get(norm_name(rec.get("journal") or ""))
+    if i and entry and entry.get("issn"):
+        return None
+    return entry
 
 
 def alias_index(store: dict) -> dict:
     idx = {}
-    for e in store.values():
-        for a in e.get("aliases", []):
-            idx.setdefault(a, e)
+    for key, e in store.items():
+        names = [norm_name(e.get("name") or "")] + e.get("aliases", [])
+        ids = e.get("issn", []) + ([key] if not key.startswith("name:") else [])
+        issns = [norm_issn(i) for i in ids]
+        _index_entry(idx, names + ["issn:" + i for i in issns if i], e)
     return idx
 
 
@@ -177,6 +211,12 @@ def metric_value(e: dict | None, metric: str):
         return None, None
     y = max(series)
     return series[y], y
+
+
+def quartile_values(e: dict, metric: str, year: str) -> tuple[str, str]:
+    """The selected metric's quartile and any older, unattributed observation."""
+    return (e.get("quartiles", {}).get(metric, {}).get(year, ""),
+            e.get("quartile", {}).get(year, ""))
 
 
 def collect(outdir: Path) -> dict:
@@ -206,6 +246,8 @@ def fetch_openalex(name: str, issns: list) -> dict | None:
         d = librarian._json(f"{base}?filter=issn:{i}&per-page=1{mail}")
         if d.get("results"):
             return d["results"][0]
+    if issns:
+        return None
     d = librarian._json(f"{base}?search={urllib.parse.quote(name)}&per-page=1{mail}")
     res = d.get("results") or []
     if res and norm_name(res[0].get("display_name", "")) == norm_name(name):
@@ -282,7 +324,7 @@ def import_scimago(text: str, year: str, store: dict, only: dict | None = None) 
         put(e, "scimago_h", year, row.get("H index"))
         q = (row.get("SJR Best Quartile") or "").strip()
         if q:
-            e["quartile"][str(year)] = q
+            e["quartiles"].setdefault("sjr", {})[str(year)] = q
         e["fetched"]["scimago"] = time.strftime("%Y-%m-%d")
         n += 1
     return n
@@ -313,7 +355,7 @@ def import_csv(text: str, provider: str, year: str, store: dict, name_col: str,
         e = _entry(store, title, issns, idx)
         put(e, provider, year, row.get(value_col))
         if quartile_col and (row.get(quartile_col) or "").strip():
-            e["quartile"][str(year)] = row[quartile_col].strip()
+            e["quartiles"].setdefault(provider, {})[str(year)] = row[quartile_col].strip()
         e["fetched"][provider] = time.strftime("%Y-%m-%d")
         n += 1
     return n
@@ -336,7 +378,10 @@ def import_jcr(text: str, store: dict, year: str = "") -> tuple:
     yr = year or (m.group(1) if m else time.strftime("%Y"))
     name_col = next(c for c in cols if c.lower() == "journal name")
     issn_cols = [c for c in cols if c.upper() in ("ISSN", "EISSN")]
-    q_col = next((c for c in cols if "quartile" in c.lower()), "")
+    # A JCR export may also contain JCI quartiles or JIFs from other years.
+    q_cols = {c.casefold(): c for c in cols}
+    jif_year = m.group(1) if m else yr
+    q_col = q_cols.get(f"{jif_year} jif quartile") or q_cols.get("jif quartile")
     n = 0
     idx = alias_index(store)
     for row in rd:
@@ -347,10 +392,17 @@ def import_jcr(text: str, store: dict, year: str = "") -> tuple:
         e = _entry(store, title.title() if title.isupper() else title, issns, idx)
         put(e, "jcr_if", yr, row.get(jif))
         if q_col and (row.get(q_col) or "").strip():
-            e["quartile"][str(yr)] = row[q_col].strip()
+            e["quartiles"].setdefault("jcr_if", {})[str(yr)] = row[q_col].strip()
         e["fetched"]["jcr"] = time.strftime("%Y-%m-%d")
         n += 1
     return n, yr
+
+
+def _venues(outdir):
+    # A shared title alone does not establish that two ISSNs are print/electronic editions.
+    for name, issns in sorted(collect(outdir).items()):
+        for issn in issns or [""]:
+            yield name, [issn] if issn else []
 
 
 def journal_list(outdir: Path, missing: str = "") -> str:
@@ -360,7 +412,7 @@ def journal_list(outdir: Path, missing: str = "") -> str:
     store = load_store(outdir)
     idx = alias_index(store)
     rows = []
-    for name, issns in sorted(collect(outdir).items(), key=lambda kv: kv[0].lower()):
+    for name, issns in _venues(outdir):
         e = lookup(store, {"journal": name, "issn": issns[0] if issns else ""}, idx)
         vals = {m: metric_value(e, m)[0] for m in METRICS} if e else {}
         if missing and vals.get(missing) is not None:
@@ -381,13 +433,13 @@ def fetch(outdir: Path, providers=PROVIDERS, refresh=False, log=None) -> dict:
     import logging
     log = log or logging.getLogger("journals")
     store = load_store(outdir)
-    todo = collect(outdir)
+    todo = list(_venues(outdir))
     year = time.strftime("%Y")
     stats = {"journals": len(todo), "openalex": 0, "scopus": 0, "missed": 0}
     log.info("%d journals in %s", len(todo), outdir)
     providers = list(providers)
     idx = alias_index(store)
-    for i, (name, issns) in enumerate(sorted(todo.items()), 1):
+    for i, (name, issns) in enumerate(todo, 1):
         e = _entry(store, name, issns, idx)
         if "openalex" in providers and (refresh or e["fetched"].get("openalex", "")[:4] != year):
             try:
@@ -422,6 +474,7 @@ def fetch(outdir: Path, providers=PROVIDERS, refresh=False, log=None) -> dict:
                 else:
                     log.warning("scopus %r: %s", name, str(ex)[:120])
             time.sleep(0.35)
+        _index_entry(idx, ["issn:" + value for value in e["issn"]], e)
         if i % 25 == 0:
             save_store(outdir, store)
             log.info("  %d/%d", i, len(todo))
@@ -438,12 +491,15 @@ def show(outdir: Path, metric: str = "openalex_2yr", limit: int = 50) -> str:
         v, y = metric_value(e, metric)
         if v is not None:
             rows.append((v, y, e["name"], ", ".join(e.get("issn", [])),
-                         e.get("quartile", {}).get(y, "")))
+                         *quartile_values(e, metric, y)))
     rows.sort(reverse=True)
+    displayed = rows[:limit]
+    legacy = any(row[-1] for row in displayed)
     out = [f"{metric} ({METRICS.get(metric, metric)}), {len(rows)} journals with a value",
-           f"{'value':>8s} {'year':4s}  {'journal':50s} {'issn':20s} Q"]
-    for v, y, n, i, q in rows[:limit]:
-        out.append(f"{v:8.2f} {y:4s}  {n[:50]:50s} {i:20s} {q}")
+           f"{'value':>8s} {'year':4s}  {'journal':50s} {'issn':20s} Q"
+           + ("    Legacy Q (provider unknown)" if legacy else "")]
+    for v, y, n, i, q, old in displayed:
+        out.append(f"{v:8.2f} {y:4s}  {n[:50]:50s} {i:20s} {q:4s} {old}".rstrip())
     return "\n".join(out)
 
 
@@ -488,6 +544,19 @@ def main() -> int:
         return 2
     outdir = resolve_outdir(args.outdir)
     log = setup_logging("journals", args, outdir)
+    try:
+        if args.cmd == "fetch" or args.cmd.startswith("import-"):
+            with file_lock(store_path(outdir)):
+                return _dispatch(args, outdir, log)
+        return _dispatch(args, outdir, log)
+    except (OSError, ValueError) as e:
+        log.error("%s", e)
+        return 2
+    finally:
+        close_logging(log)
+
+
+def _dispatch(args, outdir, log):
     if args.cmd == "fetch":
         fetch(outdir, args.providers, args.refresh, log)
     elif args.cmd == "import-scimago":
@@ -523,7 +592,6 @@ def main() -> int:
         print(journal_list(outdir, args.missing))
     elif args.cmd == "show":
         print(show(outdir, args.metric, args.limit))
-    close_logging(log)
     return 0
 
 

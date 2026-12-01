@@ -136,6 +136,44 @@ def missing(lang: str) -> list:
 # ---------------------------------------------------------------------------
 
 _C = {
+    "Run status": ("Estado da execução", "Estado de la ejecución", "Laufstatus", "État de l’exécution"),
+    "Partial": ("Parcial", "Parcial", "Teilweise", "Partiel"),
+    "Complete": ("Completa", "Completa", "Vollständig", "Complet"),
+    "{n} (partial retrieval)": ("{n} (recuperação parcial)", "{n} (recuperación parcial)",
+                                "{n} (teilweiser Abruf)", "{n} (récupération partielle)"),
+    "Review these archive diagnostics before interpreting the results.": (
+        "Consulte o diagnóstico do arquivo antes de interpretar os resultados.",
+        "Revise el diagnóstico del archivo antes de interpretar los resultados.",
+        "Prüfen Sie diese Archivdiagnose vor der Interpretation der Ergebnisse.",
+        "Consulter ce diagnostic d’archive avant d’interpréter les résultats."),
+    "{member}: Unpaywall, {n} unresolved of {total} DOIs ({reasons}); see oa.json.": (
+        "{member}: Unpaywall, {n} de {total} DOIs sem resposta ({reasons}); consulte oa.json.",
+        "{member}: Unpaywall, {n} de {total} DOI sin resolver ({reasons}); véase oa.json.",
+        "{member}: Unpaywall, {n} von {total} DOIs ungeklärt ({reasons}); siehe oa.json.",
+        "{member} : Unpaywall, {n} DOI non résolus sur {total} ({reasons}) ; voir oa.json."),
+    "{n} records retained for duplicate review. {titles}": (
+        "{n} registros mantidos para revisão de duplicatas. {titles}",
+        "{n} registros conservados para revisar posibles duplicados. {titles}",
+        "{n} Datensätze zur Dublettenprüfung beibehalten. {titles}",
+        "{n} références conservées pour vérification des doublons. {titles}"),
+    "Screening totals for this selection have not been recorded.": (
+        "Os totais de triagem para esta seleção ainda não foram registrados.",
+        "Aún no se han registrado los totales de cribado de esta selección.",
+        "Für diese Auswahl wurden keine Screening-Zahlen erfasst.",
+        "Les totaux de sélection pour ce périmètre n’ont pas été consignés."),
+    "Incomplete ({n} known)": ("Incompleto ({n} conhecidos)", "Incompleto ({n} conocidos)",
+                               "Unvollständig ({n} bekannt)", "Incomplet ({n} connus)"),
+    ". Manual database totals remain unknown until a search count is recorded": (
+        ". Os totais das bases importadas manualmente ficam desconhecidos até o registro da contagem da busca",
+        ". Los totales de las bases importadas manualmente siguen sin conocerse hasta que se registra el recuento de la búsqueda",
+        ". Bei manuellen Datenbankexporten bleibt die Trefferzahl unbekannt, bis sie erfasst wird",
+        ". Le total d’un export manuel reste inconnu jusqu’à la saisie du nombre de résultats de la recherche"),
+    "not recorded": ("não registrado", "sin registrar", "nicht erfasst", "non renseigné"),
+    "DOI match or corroborated full title, year and authors; {n} duplicates removed": (
+        "Correspondência de DOI ou de título completo, ano e autores; {n} duplicatas removidas",
+        "Coincidencia de DOI o de título completo, año y autores; {n} duplicados eliminados",
+        "Übereinstimmung von DOI oder vollständigem Titel, Jahr und Autoren; {n} Dubletten entfernt",
+        "Concordance du DOI ou du titre complet, de l’année et des auteurs ; {n} doublons éliminés"),
     # --- titles and metadata --------------------------------------------------
     "Literature search report -- {name}": (
         "Relatório de busca bibliográfica -- {name}",
@@ -192,6 +230,8 @@ _C = {
     "on": ("ligado", "activado", "an", "activé"),
     "Open-access lookup": ("Consulta de acesso aberto", "Consulta de acceso abierto",
                            "Open-Access-Abfrage", "Recherche de libre accès"),
+    "status saved in references": ("situação registrada nas referências", "estado guardado en las referencias",
+                                   "Status in den Referenzen gespeichert", "statut consigné dans les références"),
     "not run": ("não executada", "no ejecutada", "nicht ausgeführt", "non exécutée"),
     "Journal metrics": ("Métricas de periódicos", "Métricas de revistas",
                         "Zeitschriftenmetriken", "Indicateurs des revues"),
@@ -280,30 +320,21 @@ _C = {
         "La liste des références présente les découvertes du projet lors de cette mise à jour. "
         "Les totaux de références récupérées et du diagramme PRISMA couvrent toutes les références sélectionnées."),
     "Total": ("Total", "Total", "Gesamt", "Total"),
-    "Identified = database hit counts (not comparable across backends: proximity operators are "
-    "dropped and stemming differs){proj}. Retrieved = records actually downloaded after the venue "
-    "filter, capped by `--limit`. Unique = after DOI/title deduplication across all sources.": (
-        "Identificados = contagens de acertos das bases (não comparáveis entre backends: operadores "
-        "de proximidade são descartados e a radicalização difere){proj}. Recuperados = registros "
-        "efetivamente baixados após o filtro de veículos, limitados por `--limit`. Únicos = após a "
-        "deduplicação por DOI/título entre todas as fontes.",
-        "Identificados = recuentos de aciertos de las bases (no comparables entre backends: se "
-        "descartan los operadores de proximidad y la lematización difiere){proj}. Recuperados = "
-        "registros realmente descargados tras el filtro de fuentes, limitados por `--limit`. Únicos = "
-        "tras la deduplicación por DOI/título entre todas las fuentes.",
-        "Identifiziert = Trefferzahlen der Datenbanken (zwischen Backends nicht vergleichbar: "
-        "Abstandsoperatoren entfallen, Stemming unterscheidet sich){proj}. Abgerufen = nach dem "
-        "Quellenfilter tatsächlich heruntergeladene Datensätze, begrenzt durch `--limit`. Eindeutig = "
-        "nach DOI-/Titel-Deduplizierung über alle Quellen.",
-        "Identifiées = nombres de résultats des bases (non comparables entre backends : les "
-        "opérateurs de proximité sont abandonnés et la lemmatisation diffère){proj}. Récupérées = "
-        "références réellement téléchargées après le filtre des supports, plafonnées par `--limit`. "
-        "Uniques = après dédoublonnage par DOI/titre sur toutes les sources."),
-    "; summed over runs, and for manual sources the number of records ingested": (
-        "; somadas entre execuções e, para fontes manuais, o número de registros importados",
-        "; sumadas entre ejecuciones y, para fuentes manuales, el número de registros importados",
-        "; über Läufe summiert, bei manuellen Quellen die Zahl der importierten Datensätze",
-        " ; sommées sur les exécutions et, pour les sources manuelles, le nombre de références importées"),
+    "Identified counts depend on database coverage and query syntax{proj}. Retrieved counts "
+    "downloaded or ingested records before the venue filter. Unique counts the retained "
+    "references after deduplication.": (
+        "As contagens de identificação dependem da cobertura das bases e da sintaxe da consulta{proj}. "
+        "Os registros recuperados foram baixados ou importados antes do filtro de veículos. Os únicos "
+        "são as referências mantidas após a deduplicação.",
+        "Las cifras de identificación dependen de la cobertura de las bases y la sintaxis de búsqueda{proj}. "
+        "Los registros recuperados se descargaron o importaron antes del filtro de fuentes. Los únicos "
+        "son las referencias conservadas tras la deduplicación.",
+        "Die Trefferzahlen hängen von Datenbankabdeckung und Abfragesyntax ab{proj}. Als abgerufen zählen "
+        "vor dem Quellenfilter heruntergeladene oder importierte Datensätze. Eindeutig sind die nach "
+        "der Dublettenbereinigung beibehaltenen Referenzen.",
+        "Les nombres de résultats dépendent de la couverture des bases et de la syntaxe de recherche{proj}. "
+        "Les références récupérées ont été téléchargées ou importées avant le filtre des supports. Les "
+        "références uniques sont celles conservées après dédoublonnage."),
     "Failed calls: {calls}.": ("Chamadas com falha: {calls}.", "Llamadas fallidas: {calls}.",
                                "Fehlgeschlagene Aufrufe: {calls}.", "Appels en échec : {calls}."),
 
@@ -430,10 +461,10 @@ _C = {
     # PRISMA-S automatic values
     "{dbs} (documented public APIs)": ("{dbs} (APIs públicas documentadas)", "{dbs} (API públicas documentadas)",
                                        "{dbs} (dokumentierte öffentliche APIs)", "{dbs} (API publiques documentées)"),
-    "; manual database exports: {names}": ("; exportações manuais de bases: {names}",
-                                           "; exportaciones manuales de bases: {names}",
-                                           "; manuelle Datenbankexporte: {names}",
-                                           " ; exports manuels de bases : {names}"),
+    "Manual database exports: {names}": ("Exportações manuais de bases: {names}",
+                                        "Exportaciones manuales de bases de datos: {names}",
+                                        "Manuelle Datenbankexporte: {names}",
+                                        "Exports manuels de bases de données : {names}"),
     "1 database, one structural query per block rendered into each native grammar; see Search strategy": (
         "1 base de dados, uma consulta estrutural por bloco traduzida para a gramática nativa; ver "
         "Estratégia de busca",
@@ -581,11 +612,11 @@ _C = {
                               "Häufigste Autorinnen und Autoren", "Auteurs les plus fréquents"),
     "Author": ("Autor", "Autor", "Autor/in", "Auteur"),
     "Open access": ("Acesso aberto", "Acceso abierto", "Open Access", "Libre accès"),
-    "{oa} of {n} records with a DOI have a legal open-access copy per Unpaywall ({pct}%).": (
-        "{oa} de {n} registros com DOI têm uma cópia legal em acesso aberto segundo o Unpaywall ({pct}%).",
-        "{oa} de {n} registros con DOI tienen una copia legal en acceso abierto según Unpaywall ({pct}%).",
-        "{oa} von {n} Datensätzen mit DOI haben laut Unpaywall eine legale Open-Access-Kopie ({pct}%).",
-        "{oa} des {n} références avec DOI ont une copie légale en libre accès selon Unpaywall ({pct}%)."),
+    "Of {n} references with a recorded status, {oa} have an open-access copy ({pct}%).": (
+        "Das {n} referências com situação registrada, {oa} têm uma cópia em acesso aberto ({pct}%).",
+        "De las {n} referencias con estado registrado, {oa} tienen una copia en acceso abierto ({pct}%).",
+        "Von {n} Referenzen mit erfasstem Status haben {oa} eine Open-Access-Kopie ({pct} %).",
+        "Parmi les {n} références au statut connu, {oa} disposent d’une copie en libre accès ({pct} %)."),
     "Metric: {label} ({metric}), from {dir}/journals/metrics.json (journals.py). Values are kept per "
     "year; OpenAlex figures are snapshots taken in the fetch year (the API serves only current values); "
     "the evolution table shows every year on file for venues that appear in this record set.": (
@@ -607,6 +638,8 @@ _C = {
     "Venues in this set by {label}": ("Veículos deste conjunto por {label}", "Revistas de este conjunto por {label}",
                                       "Zeitschriften dieses Satzes nach {label}", "Revues de cet ensemble par {label}"),
     "Q": ("Q", "Q", "Q", "Q"),
+    "Legacy Q (provider unknown)": ("Q anterior (provedor desconhecido)", "Q anterior (proveedor desconocido)",
+                                    "Früheres Q (Anbieter unbekannt)", "Q antérieur (fournisseur inconnu)"),
     "{label}: evolution": ("{label}: evolução", "{label}: evolución", "{label}: Verlauf", "{label} : évolution"),
     "Years": ("Anos", "Años", "Jahre", "Années"),
     "Filtered non-curated venues": ("Veículos não curados filtrados", "Fuentes no curadas filtradas",

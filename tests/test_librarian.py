@@ -339,7 +339,8 @@ try:
              "results": [{"display_name": "P2", "cited_by_count": 0}]}
     CANNED["cursor=%2A"] = json.dumps(page).encode()
     CANNED["cursor=NEXT"] = json.dumps(page2).encode()
-    total, recs = lib.bk_openalex("q", 10)
+    with patch.dict(os.environ, OPENALEX_API_KEY="offline-key"):
+        total, recs = lib.bk_openalex("q", 10)
     check("cursor paging walks both pages",
           [r["title"] for r in recs] == ["P1", "P2"])
 
@@ -490,8 +491,8 @@ with tempfile.TemporaryDirectory() as td:
 
     d = report.load_run(run)
     s = report.stats(d)
-    check("identified sums integer counts and skips ERR",
-          s["identified"] == {"openalex": 4003, "ads": 5} and s["errors"] == [("B", "ads")])
+    check("identified preserves unknown totals after a failed call",
+          s["identified"] == {"openalex": 4003, "ads": None} and s["errors"] == [("B", "ads")])
     check("retrieved counted per backend from raw records",
           s["retrieved"] == {"openalex": 2, "ads": 1})
     check("duplicates = fetched - unique", s["n_fetched"] == 3 and s["n_dupes"] == 1)
@@ -863,15 +864,15 @@ with tempfile.TemporaryDirectory() as td:
     n_, yr_ = journals.import_jcr(jc, st_)
     check("jcr import: preamble/trailer skipped, year from column, quartile kept",
           n_ == 1 and yr_ == "2024" and st_["1745-2473"]["metrics"]["jcr_if"] == {"2024": 17.6}
-          and st_["1745-2473"]["quartile"]["2024"] == "Q1")
+          and journals.quartile_values(st_["1745-2473"], "jcr_if", "2024") == ("Q1", ""))
     check("status text lists members", "colleague" in project.status(od))
 
     # --- project report ---
     d = report.load_project(od)
     check("project load: backends inferred from counts for the pre-meta run and manual source appended",
           d["backends"] == ["openalex", "ads", "manual:colleague"])
-    check("project load: counts summed over runs with ERR superseded, aliases applied",
-          d["counts"]["CD"]["openalex"] == 40 and d["counts"]["CD"]["ads"] == 55
+    check("project load: aliases combine known counts and retain the failed call",
+          d["counts"]["CD"]["openalex"] == "ERR" and d["known_counts"]["CD"]["openalex"] == 40 and d["counts"]["CD"]["ads"] == 55
           and d["counts"]["CD"]["manual:colleague"] == 2)
     s = report.stats(d)
     pn = report.prisma_numbers(d, s)
@@ -880,7 +881,7 @@ with tempfile.TemporaryDirectory() as td:
     title, nodes = report.build(d, "simple")
     md = report.render_md(title, nodes)
     check("project report: sources table with 'new here' and timeline",
-          "## Sources" in md and "| first pass" in md and "## Timeline" in md and "| CD | 40 | 55 |" in md)
+          "## Sources" in md and "| first pass" in md and "## Timeline" in md and "| CD | Incomplete (40 known) | 55 |" in md)
     check("project report: other-methods box in the ASCII flow",
           "IDENTIFICATION VIA OTHER METHODS" in md and "citation: 2" in md)
     check("project report: tikz and svg carry the other-methods boxes",
@@ -926,7 +927,8 @@ with tempfile.TemporaryDirectory() as td:
     scim = "Rank;Sourceid;Title;Type;Issn;SJR;SJR Best Quartile;H index\n1;1;Nature;journal;00280836, 14764687;20,957;Q1;1300\n2;2;Obscure J;journal;11112222;0,1;Q4;3\n"
     n = journals.import_scimago(scim, "2024", store, only={"nature": True})
     check("scimago import restricted to seen journals, quartile kept",
-          n == 1 and store["0028-0836"]["quartile"]["2024"] == "Q1" and store["0028-0836"]["metrics"]["sjr"]["2024"] == 20.957)
+          n == 1 and journals.quartile_values(store["0028-0836"], "sjr", "2024") == ("Q1", "")
+          and store["0028-0836"]["metrics"]["sjr"]["2024"] == 20.957)
     n = journals.import_csv("Journal name,JIF\nNature,64.8\n", "jcr_if", "2023", store, "Journal name", "JIF")
     check("generic csv import appends a provider series", n == 1 and store["0028-0836"]["metrics"]["jcr_if"] == {"2023": 64.8})
     # canned OpenAlex + Scopus fetch
@@ -1677,8 +1679,8 @@ with tempfile.TemporaryDirectory() as td:
           "Block PROFILE: exactly 0 hits" in _md, "")
     check("the misleading 'novelty-check territory' advice is withheld for that block",
           "Block PROFILE: only" not in _md, "")
-    check("a block with few hits and no vocabulary problem still gets the novelty-check advice",
-          "novelty-check territory" in _md, "")
+    check("a failed provider prevents interpreting the small known subtotal as a gap",
+          "Block TINY: only" not in _md and "novelty-check territory" not in _md, "")
     _pt = report.write_reports(_rd, "simple", ["md"], basename="report_pt", quiet=True,
                                lang="pt-BR")["md"].read_text(encoding="utf-8")
     check("Diagnostics is translated with the rest of the scaffolding",
@@ -1823,9 +1825,16 @@ check("every committed sample report was produced by the version the README clai
 # (g) dead code and per-record rework found by reading
 check("journals.py asks 'no subcommand?' once, not twice",
       (HERE.parent / "journals.py").read_text(encoding="utf-8").count("if not args.cmd:") == 1)
-_rpt_src = (HERE.parent / "report.py").read_text(encoding="utf-8")
-check("the timeline reads each run's counts.json once, not once per block",
-      '_run_counts = {m["id"]: _json(m["path"] / "counts.json", {}) for m in runs}' in _rpt_src, "")
+with tempfile.TemporaryDirectory() as _td:
+    _root = Path(_td)
+    _run = _root / "runs" / "20260101T000000"
+    _run.mkdir(parents=True)
+    (_run / "counts.json").write_text('{"A":{"ads":4},"B":{"ads":3}}', encoding="utf-8")
+    _loaded = report.load_project(_root)
+    (_run / "counts.json").unlink()
+    _rendered = report.render_md(*report.build(_loaded))
+    check("timeline renders each run from the same counts snapshot as the results table",
+          "| A | 4 |" in _rendered and "| B | 3 |" in _rendered)
 
 
 def test_offline_suite():

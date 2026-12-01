@@ -4,9 +4,9 @@
 """
 librarian.py -- automated multi-database literature scan.
 
-    python librarian.py                          # all blocks, all available backends
-    python librarian.py --counts-only            # fast: hit counts, no record fetch
-    python librarian.py --blocks A CD            # selected blocks
+    python librarian.py --backends openalex      # all blocks in one database
+    python librarian.py --backends arxiv --counts-only # hit counts, no record fetch
+    python librarian.py --backends arxiv --blocks A CD
     python librarian.py --backends openalex arxiv inspire
     python librarian.py --list                   # show blocks and configured backends
 
@@ -14,8 +14,8 @@ WINDOWS NOTE: cmd.exe does NOT treat '#' as a comment. Do not paste a trailing
 '# explanation' after a command -- argparse will reject it. Either drop the
 comment or use PowerShell.
 
-Each automated search saves its evidence under lit/runs/<run-id>/. After a
-provider finishes a query block, the run checkpoints its counts. Completed
+Each automated search saves its evidence under lit/runs/<run-id>/. After each
+provider page, the run checkpoints its response, records and reported count. Completed
 archives include the queries, counts and run log. Retrieved records have
 their own files. Use --publish-history RUN_DIR to replay the saved counts.
 
@@ -27,6 +27,7 @@ See .env.example for variable names. Searches use documented APIs.
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import json
 import logging
@@ -43,6 +44,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 VERSION = "3.6.1"
 
@@ -59,12 +61,21 @@ def _report_lang(value: str) -> str:
         return i18n.normalize(value)
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e))
+
+
 HERE = Path(__file__).resolve().parent
-# If this file lives in a tools/ subdirectory of a larger project, the .env,
-# query file and lit/ output directory belong to the project root. Resolve that
-# once, so the tool behaves the same as a standalone repo or as a drop-in.
+# A tools/ drop-in keeps its configuration at the enclosing project root.
 ROOT = HERE.parent if HERE.name == "tools" else HERE
-OUTDIR = ROOT / "lit"
+
+
+def default_outdir() -> Path:
+    cwd = Path.cwd()
+    if HERE.name == "tools" and (cwd == ROOT or ROOT in cwd.parents):
+        return ROOT / "lit"
+    return cwd / "lit"
+
+
+OUTDIR = default_outdir()
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +294,10 @@ def _http_kind(code: int) -> str:
 def _get(url: str, headers: dict | None = None, tries: int = 3,
          timeout: float | None = None) -> bytes:
     hdr = {"User-Agent": f"scitech-librarian/{VERSION} (mailto:{CONTACT})", **(headers or {})}
+    secrets = [v.removeprefix("Bearer ") for k, v in hdr.items()
+               if re.search("authorization|token|key", k, re.I) and v]
+    secrets.extend(v for k, v in urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query)
+                   if re.search("token|key|password", k, re.I) and v)
     tmo = timeout or TIMEOUT
     last, last_kind, last_code = None, "network", None
     for attempt in range(tries):
@@ -292,7 +307,7 @@ def _get(url: str, headers: dict | None = None, tries: int = 3,
             with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=tmo) as r:
                 return r.read()
         except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", "replace")[:400]
+            body = _redact(e.read().decode("utf-8", "replace"), secrets)[:400]
             last = f"HTTP {e.code}: {body}"
             last_kind, last_code = _http_kind(e.code), e.code
             if e.code in (401, 403):
@@ -311,9 +326,9 @@ def _get(url: str, headers: dict | None = None, tries: int = 3,
                 continue
             raise BackendError(last, kind=last_kind, code=e.code) from None
         except Exception as e:  # noqa: BLE001
-            last = f"{type(e).__name__}: {e}"
+            last = f"{type(e).__name__}: {_redact(str(e), secrets)}"
             last_kind, last_code = "network", None
-        time.sleep(2 * (attempt + 1))
+        time.sleep(max(3 if url.startswith("https://export.arxiv.org/") else 0, 2 * (attempt + 1)))
     raise BackendError(f"failed after {tries} tries: {last}", kind=last_kind, code=last_code)
 
 
@@ -342,8 +357,9 @@ def is_junk(rec: dict) -> bool:
 def _rec(title, year, doi, journal, authors, url, abstract="", cited=0, issn="") -> dict:
     if isinstance(issn, list):
         issn = issn[0] if issn else ""
+    doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", (doi or "").strip(), flags=re.I)
     return {"title": (title or "").strip(), "year": str(year or ""),
-            "doi": (doi or "").replace("https://doi.org/", "").strip(),
+            "doi": doi,
             "journal": (journal or "").strip(), "authors": [a for a in (authors or []) if a],
             "url": url or "", "abstract": (abstract or "").strip(), "cited_by": int(cited or 0),
             "issn": (issn or "").strip()}
@@ -358,26 +374,64 @@ _ATOM, _OS, _ARX = ("{http://www.w3.org/2005/Atom}",
                     "{http://arxiv.org/schemas/atom}")
 
 
+def _reported_total(value):
+    """Only a nonnegative integer from the provider establishes a hit count."""
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+        return int(value)
+    return None
+
+
+class ProviderPage(NamedTuple):
+    total: int | None
+    rows: list
+    response: object
+    error: str = ""
+
+
+def _paged_backend(pages):
+    """Keep the historical (total, records) API and expose pages to archive writers."""
+    def fetch(query, want):
+        total, records = None, []
+        for page in pages(query, want):
+            total = page.total
+            records.extend(page.rows)
+            if page.error:
+                raise BackendError(page.error)
+            if total is None:
+                raise BackendError("Provider response has no valid hit total")
+        return total, records
+    fetch.pages = pages
+    return fetch
+
+
+_arxiv_last_request = None
+
+
+@_paged_backend
 def bk_arxiv(q, want):
-    recs, start, total, pages = [], 0, 0, 0
-    # as many 100-record pages as --limit asks for (a hard 3-page cap used to
-    # silently truncate --limit > 300); the 3 s sleep between pages keeps it polite
-    max_pages = max(1, -(-want // 100)) if want else 1
-    while pages < max_pages:
-        pages += 1
-        p = urllib.parse.urlencode({"search_query": q, "start": start,
-                                    "max_results": 100 if want else 1})
+    global _arxiv_last_request
+    start = 0
+    while True:
+        n = min(100, want - start, 30000 - start) if want else 1
+        p = urllib.parse.urlencode({"search_query": q, "start": start, "max_results": n})
+        if _arxiv_last_request is not None:
+            remaining = 3.0 - (time.monotonic() - _arxiv_last_request)
+            if remaining > 0:
+                time.sleep(remaining)
+        _arxiv_last_request = time.monotonic()
         # HTTPS, not HTTP: the plain-HTTP endpoint redirects and can stall behind
         # a VPN. Short timeout and 2 tries -- arXiv is the one backend that hangs
         # rather than erroring, so we fail it fast instead of waiting it out.
-        root = ET.fromstring(_get(f"https://export.arxiv.org/api/query?{p}",
-                                  tries=2, timeout=min(TIMEOUT, 25)))
-        tot = root.find(f"{_OS}totalResults")
-        total = int(tot.text) if tot is not None and tot.text else 0
-        if not want:
-            return total, []
+        response = _get(f"https://export.arxiv.org/api/query?{p}", tries=2, timeout=min(TIMEOUT, 25))
+        root = ET.fromstring(response)
+        total = _reported_total(root.findtext(f"{_OS}totalResults"))
         entries = root.findall(f"{_ATOM}entry")
-        for e in entries:
+        if entries and "/api/errors" in (entries[0].findtext(f"{_ATOM}id") or ""):
+            raise BackendError(entries[0].findtext(f"{_ATOM}summary") or "arXiv returned an error", kind="query")
+        recs = []
+        for e in entries[:n if want else 0]:
             doi_el = e.find(f"{_ARX}doi")
             jr = e.find(f"{_ARX}journal_ref")
             recs.append(_rec(
@@ -388,44 +442,77 @@ def bk_arxiv(q, want):
                 [a.findtext(f"{_ATOM}name") for a in e.findall(f"{_ATOM}author")],
                 e.findtext(f"{_ATOM}id"),
                 (e.findtext(f"{_ATOM}summary") or "").replace("\n", " ")))
-        start += 100
-        if not entries or len(recs) >= min(want, total):
-            break
-        time.sleep(3.0)  # arXiv asks for >=3 s between calls
-    return total, recs[:want]
+        yield ProviderPage(total, recs, response.decode("utf-8", "replace"))
+        start += len(recs)
+        if not recs or total is None or start >= min(want, total):
+            return
+        if start >= 30000:
+            raise BackendError("arXiv search paging reached its 30,000-record limit")
 
 
-def unpaywall_cached(dois, cfile: Path, progress=None, sleep: float = 0.1) -> dict:
-    """Look up DOIs via Unpaywall with a JSON cache on disk. Failed lookups are
-    NOT cached, so a transient outage is retried next time. Ctrl-C keeps
-    what was fetched. Returns the cache (doi -> oa fields). Refuses up front
-    without CONTACT_EMAIL: every lookup would fail and be swallowed, and the
-    pass would end in a silent 0/0 (3.5.0)."""
+def doi_key(value):
+    """Use one cache entry for equivalent DOI strings from different indexes."""
+    return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "",
+                  (value or "").strip(), flags=re.I).casefold()
+
+
+def read_oa_cache(path):
+    if not path.exists():
+        return {}
+    values = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(values, dict) or any(not isinstance(r, dict)
+            or not isinstance(r.get("is_oa"), bool) for r in values.values()):
+        raise ValueError(f"{path}: invalid Unpaywall cache")
+    return {doi_key(doi): result for doi, result in values.items()}
+
+
+def unpaywall_cached(dois, cfile: Path, progress=None, sleep: float = 0.1, *, errors=None) -> dict:
+    """Cache successful OA lookups. Failed or interrupted DOIs remain retryable."""
     if not CONTACT:
         raise RuntimeError(NO_CONTACT_MSG)
-    cache: dict = json.loads(cfile.read_text(encoding="utf-8")) if cfile.exists() else {}
-    todo = [d for d in dois if d and d not in cache]
+    errors = {} if errors is None else errors
+    cache = read_oa_cache(cfile)
+    pending = {}
+    requested = dict.fromkeys(doi_key(d) for d in dois if d)
+    todo = [d for d in requested if d and d not in cache]
+
+    def checkpoint():
+        with _history_lock(cfile):
+            latest = read_oa_cache(cfile)
+            latest.update(pending)
+            atomic_json(cfile, latest)
+            cache.update(latest)
+        pending.clear()
+
     try:
-        for i, d in enumerate(todo, 1):
+        for i, doi in enumerate(todo, 1):
             try:
-                cache[d] = unpaywall(d)
-            except Exception:  # noqa: BLE001  -- retried on the next pass
-                pass
+                pending[doi] = unpaywall(doi)
+            except Exception as exc:
+                errors[doi] = {"kind": getattr(exc, "kind", "lookup"),
+                               "code": getattr(exc, "code", None)}
+            if i % 25 == 0:
+                checkpoint()
             if progress and (i % 25 == 0 or i == len(todo)):
                 progress(i, len(todo))
-                cfile.write_text(json.dumps(cache), encoding="utf-8")
             time.sleep(sleep)
     except KeyboardInterrupt:
-        print("\n    Unpaywall interrupted -- cache kept")
-    cfile.write_text(json.dumps(cache), encoding="utf-8")
+        for doi in todo:
+            if doi not in cache and doi not in pending:
+                errors.setdefault(doi, {"kind": "interrupted", "code": None})
+    if pending or not cfile.exists():
+        checkpoint()
     return cache
 
 
 def unpaywall(doi: str) -> dict:
-    """Legal open-access PDF lookup. No key -- just an email address."""
+    """Return a confirmed open/closed answer and the best legal link, if present."""
     if not doi:
         return {}
-    d = _json(f"https://api.unpaywall.org/v2/{urllib.parse.quote(doi)}?email={CONTACT}")
+    query = urllib.parse.urlencode({"email": CONTACT})
+    d = _json(f"https://api.unpaywall.org/v2/{urllib.parse.quote(doi)}?{query}")
+    if not isinstance(d, dict) or not isinstance(d.get("is_oa"), bool):
+        raise BackendError("Unpaywall response lacked a boolean is_oa", kind="response")
     loc = d.get("best_oa_location") or {}
     return {"is_oa": bool(d.get("is_oa")),
             "oa_pdf": loc.get("url_for_pdf") or "",
@@ -459,12 +546,13 @@ DEFAULT_BACKENDS: dict[str, dict] = {
     "openalex": {
         "syntax": {},
         "auth": {"env": "OPENALEX_API_KEY", "param": "api_key", "optional": True,
-                 "hint": "free key at https://openalex.org/pricing; raises the daily budget"},
+                 "hint": "free key at https://openalex.org/settings/api for cursor paging past page one"},
         "request": {"url": "https://api.openalex.org/works",
-                    "params": {"filter": "title_and_abstract.search:{q}", "per-page": "{n}",
+                    "params": {"filter": "title_and_abstract.search:{q}", "per_page": "{n}",
                                "cursor": "{cursor}", "mailto": "{contact}"},
                     "paging": {"style": "cursor", "next": "meta.next_cursor",
-                               "start": "*", "size": 200, "sleep": 0.15}},
+                               "start": "*", "size": 100, "sleep": 0.15,
+                               "next_page_key": "OPENALEX_API_KEY", "distinct_cursor": True}},
         "parse": {"total": "meta.count", "items": "results",
                   "fields": {"title": "display_name", "year": "publication_year",
                              "doi": "doi",
@@ -520,8 +608,9 @@ DEFAULT_BACKENDS: dict[str, dict] = {
         "syntax": {"mode": "first_terms", "group_join": " "},
         "request": {"url": "https://api.crossref.org/works",
                     "params": {"query.bibliographic": "{q}", "rows": "{n}",
-                               "mailto": "{contact}"},
-                    "paging": {"style": "none", "size": 100, "count_size": 0}},
+                               "mailto": "{contact}", "cursor": "{cursor}"},
+                    "paging": {"style": "cursor", "start": "*", "next": "message.next-cursor",
+                               "size": 100, "count_size": 0}},
         "parse": {"total": "message.total-results", "items": "message.items",
                   "fields": {"title": {"path": "title", "join": " "},
                              "year": "issued.date-parts[0][0]", "doi": "DOI",
@@ -560,12 +649,13 @@ DEFAULT_BACKENDS: dict[str, dict] = {
         "auth": {"env": "ADS_TOKEN", "header": "Authorization", "value": "Bearer {key}",
                  "hint": "free at https://ui.adsabs.harvard.edu/user/settings/token"},
         "request": {"url": "https://api.adsabs.harvard.edu/v1/search/query",
-                    "params": {"q": "{q}", "rows": "{n}",
-                               "fl": "title,year,doi,bibcode,author,abstract,citation_count"},
-                    "paging": {"style": "none", "size": 200}},
+                    "params": {"q": "{q}", "rows": "{n}", "start": "{start}",
+                               "fl": "title,year,doi,bibcode,author,abstract,citation_count,pub,issn"},
+                    "paging": {"style": "offset", "size": 200}},
         "parse": {"total": "response.numFound", "items": "response.docs",
                   "fields": {"title": {"path": "title", "join": " "}, "year": "year",
                              "doi": "doi[0]", "authors": "author",
+                             "journal": {"path": "pub", "join": " "}, "issn": "issn",
                              "url": {"template": "https://ui.adsabs.harvard.edu/abs/{b}",
                                      "vars": {"b": "bibcode"}},
                              "abstract": "abstract", "cited": "citation_count"}},
@@ -600,6 +690,7 @@ DEFAULT_BACKENDS: dict[str, dict] = {
         "parse": {"total": "metadata.total", "items": "hits",
                   "fields": {"title": "title", "year": "source.publishYear",
                              "doi": "identifiers.doi", "journal": "source.sourceTitle",
+                             "issn": "identifiers.issn|identifiers.eissn",
                              "authors": "names.authors[].displayName",
                              "url": "links.record",
                              "cited": {"path": "citations[0].count", "default": 0}}},
@@ -707,6 +798,22 @@ def _auth_params(entry: dict) -> dict:
     return out
 
 
+def _parse_page(items, fields):
+    records, problems = [], []
+    for i, item in enumerate(items, 1):
+        try:
+            if not isinstance(item, dict):
+                raise ValueError("expected a record object")
+            f = {k: _field(item, spec) for k, spec in fields.items()}
+            records.append(_rec(f.get("title"), f.get("year"), f.get("doi"),
+                                f.get("journal"), f.get("authors"), f.get("url"),
+                                f.get("abstract"), f.get("cited"), f.get("issn")))
+        except (TypeError, ValueError, AttributeError, KeyError) as e:
+            problems.append(f"row {i}: {e}")
+    error = "Malformed provider records: " + ", ".join(problems) if problems else ""
+    return records, error
+
+
 def _make_fetch(entry: dict):
     """Compile one declarative backend entry into a (query, want) -> (total,
     records) function -- the same contract the hand-written backends had."""
@@ -715,46 +822,55 @@ def _make_fetch(entry: dict):
     style = paging.get("style", "none")
     size = paging.get("size", 100)
 
+    @_paged_backend
     def fetch(q, want):
         hdr = _auth_headers(entry)
-        recs, total = [], 0
+        acquired = 0
         cursor = paging.get("start", "")
         page, start = 1, 0
         n = (min(want, size) if want else paging.get("count_size", 1))
         while True:
+            if want and style == "offset":
+                n = min(size, want - acquired)
             subst = {"q": q, "n": n, "contact": CONTACT,
                      "cursor": cursor, "page": page, "start": start}
             params = {k: str(v).format(**subst) for k, v in req["params"].items()}
             params.update(_auth_params(entry))
             d = _json(req["url"] + "?" + urllib.parse.urlencode(params), hdr)
-            tot = _field(d, parse["total"]) if isinstance(parse["total"], dict) \
-                else _extract(d, parse["total"])
-            total = int(tot or 0)
-            if not want:
-                return total, []
-            items = _extract(d, parse["items"]) or []
-            if parse.get("drop_error_items"):
-                items = [i for i in items if "error" not in i]
-            for it in items:
-                f = {k: _field(it, s) for k, s in parse["fields"].items()}
-                recs.append(_rec(f.get("title"), f.get("year"), f.get("doi"),
-                                 f.get("journal"), f.get("authors"), f.get("url"),
-                                 f.get("abstract") or "", f.get("cited") or 0,
-                                 f.get("issn") or ""))
-            if style == "none" or not items or len(recs) >= min(want, total):
+            total_path = parse["total"]
+            if isinstance(total_path, dict):
+                total_path = total_path["path"]
+            total = _reported_total(_extract(d, total_path))
+            items = (_extract(d, parse["items"]) or []) if want else []
+            if parse.get("drop_error_items") and isinstance(items, list):
+                items = [i for i in items if not isinstance(i, dict) or "error" not in i]
+            if isinstance(items, list):
+                recs, error = _parse_page(items[:want - acquired], parse["fields"])
+            else:
+                recs, error = [], "Malformed provider response: expected a list of records"
+            yield ProviderPage(total, recs, d, error)
+            acquired += len(recs)
+            if not want or total is None or not items or acquired >= min(want, total):
                 break
             if style == "cursor":
-                cursor = _extract(d, paging["next"])
-                if not cursor:
+                next_cursor = _extract(d, paging["next"])
+                if not next_cursor:
                     break
+                if next_cursor == cursor and paging.get("distinct_cursor"):
+                    raise BackendError("Provider repeated its previous page cursor")
+                key = paging.get("next_page_key")
+                if key and not os.environ.get(key):
+                    raise BackendError(f"Set {key} to retrieve cursor pages after the first", kind="config")
+                cursor = next_cursor
             elif style == "page":
                 page += 1
             elif style == "offset":
-                start += size
+                start += n
                 if start >= min(want, total):
                     break
+            else:
+                break
             time.sleep(paging.get("sleep", 0.2))
-        return total, recs[:want]
 
     return fetch
 
@@ -767,12 +883,22 @@ def load_backends(path: str | Path | None = None) -> dict[str, dict]:
     root) or an explicit --backends-file. File entries replace same-named
     defaults wholesale; new names are added; "disabled": true removes one."""
     cfg = {k: dict(v) for k, v in DEFAULT_BACKENDS.items()}
-    cands = [Path(path)] if path else [HERE / "backends.json", ROOT / "backends.json"]
-    for p in cands:
-        if p and p.exists():
-            for name, entry in json.loads(p.read_text(encoding="utf-8")).items():
-                cfg[name] = entry
-            break
+    overlay = Path(path) if path is not None else next(
+        (p for p in (HERE / "backends.json", ROOT / "backends.json") if p.exists()), None)
+    if overlay is not None:
+        try:
+            data = overlay.read_text(encoding="utf-8")
+            definitions = json.loads(data)
+        except OSError as error:
+            raise ValueError(f"{overlay}: {error.strerror}") from error
+        except ValueError as error:
+            raise ValueError(f"{overlay}: {error}") from error
+        if not isinstance(definitions, dict) or not all(isinstance(v, dict) for v in definitions.values()):
+            raise ValueError(f"{overlay}: expected an object of provider definitions")
+        if "[redacted]" in data:
+            raise ValueError(f"{overlay}: restore the redacted settings in a private copy "
+                             "or configure authentication through environment variables before use")
+        cfg.update(definitions)
     return {k: v for k, v in cfg.items() if not v.get("disabled")}
 
 
@@ -811,6 +937,213 @@ bk_wos = _alias("wos")
 # ---------------------------------------------------------------------------
 # Persistence
 # ---------------------------------------------------------------------------
+
+def atomic_json(path: Path, value, indent=2):
+    """Publish whole JSON files, including when this script is used standalone."""
+    try:
+        from project import write_json
+    except ImportError:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}-{uuid.uuid4()}.tmp")
+        try:
+            with tmp.open("x", encoding="utf-8") as f:
+                json.dump(value, f, indent=indent, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    else:
+        write_json(path, value, indent=indent)
+
+
+def _private_param(name):
+    name = re.sub(r"[^a-z0-9]", "", name.casefold())
+    return (name in {"key", "auth", "sig", "contact", "email", "mailto", "pwd", "session"}
+            or name.endswith(("apikey", "accesskey", "subscriptionkey", "secret", "token", "password",
+                               "passwd", "signature", "credential", "sessionid", "authorization",
+                               "contactemail", "cookie")))
+
+
+def _redact(text, secrets=(), *, templates=False):
+    for secret in secrets:
+        for value in {secret, urllib.parse.quote(secret, safe=""), urllib.parse.quote_plus(secret)}:
+            # A short key must not rewrite every matching letter in a
+            # hostname or a parser path in a saved provider definition.
+            if templates and len(value) < 8:
+                text = re.sub(r"(?<![\w{])" + re.escape(value) + r"(?![\w}])", "[redacted]", text)
+            else:
+                text = text.replace(value, "[redacted]")
+    def param(m):
+        if templates and m[3] == "{contact}":
+            return m[0]
+        return (m[1] + m[2] + "=[redacted]"
+                if _private_param(urllib.parse.unquote_plus(m[2])) else m[0])
+    text = re.sub(r"""([?&])([^?&=\s"'#]+)=([^&#\s"']+)""", param, text)
+    text = re.sub(r"(?i)(https?://)[^/@?#\s]+@", r"\1[redacted]@", text)
+    bearer = r"(?i)(\bBearer +)([^\s\"',;]+)"
+    return re.sub(bearer, lambda m: m[0] if templates and m[2] == "{key}" else m[1] + "[redacted]", text)
+
+
+def _private_settings(entry):
+    """Locations of literal credentials, distinct from supported runtime templates."""
+    auth = entry.get("auth") or {}
+    specs = [auth, *auth.get("extra", [])]
+    for spec in specs:
+        if "value" in spec and not re.fullmatch(r"(?:[\w-]+ )?\{key\}", spec["value"]):
+            yield spec, "value"
+    request = entry.get("request", {})
+    for headers in [s.get("static", {}) for s in specs] + [request.get("headers", {})]:
+        for name in headers:
+            # Proprietary headers can carry a key under an arbitrary name.
+            if name.lower() not in ("accept", "accept-language", "accept-encoding", "content-type", "prefer"):
+                yield headers, name
+    params = request.get("params", {})
+    auth_names = {s.get("param") for s in specs}
+    for name, value in params.items():
+        if (_private_param(name) or name in auth_names) and value != "{contact}":
+            yield params, name
+
+
+def _provider_secrets(entry):
+    auth = entry.get("auth") or {}
+    specs = [auth, *auth.get("extra", [])]
+    values = [CONTACT, *(os.environ.get(a.get("env", "")) for a in specs)]
+    for mapping, key in _private_settings(entry):
+        literal = str(mapping[key])
+        values.extend((literal, literal.removeprefix("Bearer ").removeprefix("Basic ")))
+    url = urllib.parse.urlsplit(entry.get("request", {}).get("url", ""))
+    values.extend(urllib.parse.unquote(s) for s in (url.username, url.password) if s)
+    auth_names = {s.get("param") for s in specs}
+    values.extend(v for k, v in urllib.parse.parse_qsl(url.query)
+                  if (_private_param(k) or k in auth_names) and v != "{contact}")
+    return tuple(sorted({v for v in values if v}, key=len, reverse=True))
+
+
+def _archived_backend(entry):
+    definition = copy.deepcopy(entry)
+    for mapping, key in _private_settings(definition):
+        mapping[key] = "[redacted]"
+    # A URL, hint or filter may repeat a credential declared elsewhere.
+    secrets = _provider_secrets(entry)
+    def scrub(value, name=None):
+        if isinstance(value, dict):
+            return {k: scrub(v, k) for k, v in value.items()}
+        if isinstance(value, list):
+            return [scrub(v) for v in value]
+        if isinstance(value, str) and name not in ("env", "next_page_key", "header", "param"):
+            return _redact(value, secrets, templates=True)
+        return value
+    return scrub(definition)
+
+
+def _safe_response(value, secrets):
+    if isinstance(value, str):
+        return _redact(value, secrets)
+    if isinstance(value, list):
+        return [_safe_response(v, secrets) for v in value]
+    if isinstance(value, dict):
+        return {k: _safe_response(v, secrets) for k, v in value.items()}
+    return value
+
+
+def _search_pages(fetch, query, want):
+    if hasattr(fetch, "pages"):
+        yield from fetch.pages(query, want)
+    else:
+        # External Python drivers using the original single-response interface.
+        total, rows = fetch(query, want)
+        yield ProviderPage(total, rows, None)
+
+
+def _outcome(entry, want, hits, retrieved, retained, error):
+    request = entry.get("request", {})
+    paging = request.get("paging", {})
+    key = paging.get("next_page_key")
+    effective_limit = want
+    if key and not os.environ.get(key):
+        effective_limit = min(want, paging["size"])
+    elif entry.get("driver") == "arxiv":
+        effective_limit = min(want, 30000)
+    elif paging.get("style") == "none" and "size" in paging:
+        effective_limit = min(want, paging["size"])
+    if error:
+        reason = error["kind"] if error["kind"] in ("interrupted", "not_attempted") else "incomplete"
+    elif not want:
+        reason = "counts_only"
+    elif hits > want:
+        reason = "requested_limit"
+    else:
+        reason = "reported_total_reached"
+    params = request.get("params", {})
+    ordering = next((params[k] for k in ("sort", "sortField", "sortBy") if k in params), "provider default")
+    return {"reported_hits": hits if isinstance(hits, int) else None, "retrieved": retrieved,
+            "retained": retained, "requested_limit": want, "effective_limit": effective_limit,
+            "ordering": ordering, "stop_reason": reason}
+
+
+def _acquire(run, started, block, backend, query, want, keep_junk, counts, junk):
+    """Commit one page before asking for the next. Disk errors leave the run open."""
+    fetch = BACKENDS[backend][0]
+    pages = _search_pages(fetch, query, want)
+    secrets = _provider_secrets(BACKENDS_CFG.get(backend, {}))
+    stem = f"{block}_{backend}"
+    kept, total, retrieved, page = [], None, 0, 1
+    error = None
+    while True:
+        try:
+            result = next(pages)
+        except StopIteration:
+            if total is None:
+                error = BackendError("Provider response has no valid hit total")
+            elif retrieved < min(want, total):
+                error = BackendError(f"Provider paging ended after {retrieved} of {min(want, total)} requested records")
+                page = max(1, page - 1)
+            break
+        except KeyboardInterrupt:
+            error = BackendError("Interrupted while retrieving this page", kind="interrupted")
+            break
+        except Exception as exc:
+            error = exc
+            break
+
+        hits = _reported_total(result.total)
+        if total is None:  # preserve the first reported count for this search
+            total = hits
+        checkpoint = {"block": block, "backend": backend, "page": page, "reported_hits": hits}
+        if result.response is not None and want:
+            checkpoint["response"] = _safe_response(result.response, secrets)
+        atomic_json(run / "pages" / stem / f"{page:06d}.json", checkpoint, indent=None)
+        for row in result.rows:
+            r = dict(row, block=block, backend=backend, member=run.name, member_date=started,
+                     occurrence_id=f"{run.name}/{stem}/{retrieved}")
+            if r.get("url"):
+                r["url"] = _redact(r["url"], secrets)
+            retrieved += 1
+            if keep_junk or not is_junk(r):
+                kept.append(r)
+            else:
+                junk.append(r)
+        if kept:
+            atomic_json(run / "records" / (stem + ".json"), kept, indent=1)
+        if junk:
+            atomic_json(run / "junk.json", junk, indent=1)
+        counts[block][backend] = total if total is not None else "ERR"
+        atomic_json(run / "counts.json", counts)
+        if result.error or hits is None:
+            error = BackendError(result.error or "Provider response has no valid hit total")
+            break
+        page += 1
+
+    if kept:
+        write_ris(kept, run / "ris" / (stem + ".ris"))
+    diagnostic = None
+    if error is not None:
+        diagnostic = {"kind": getattr(error, "kind", "other"), "code": getattr(error, "code", None),
+                      "message": _redact(str(error), secrets), "page": page, "retrieved": retrieved}
+    counts[block][backend] = total if total is not None else "ERR"
+    return kept, retrieved, diagnostic
+
 
 def write_ris(recs, path: Path):
     with path.open("w", encoding="utf-8") as f:
@@ -998,11 +1331,21 @@ def publish_run_history(run: Path) -> None:
     if run.parent.name != "runs" or not match or not _valid_stamp(match[1]):
         raise ValueError(f"{run}: expected a timestamp-plus-UUID archive under runs/")
     stamp = match[1]
+    state = run / "state.json"
+    if state.exists():
+        try:
+            marker = json.loads(state.read_text(encoding="utf-8"))
+        except ValueError as e:
+            raise ValueError(f"{state}: invalid archive finalization state: {e}") from e
+        if not isinstance(marker, dict) or marker.get("status") not in ("complete", "partial"):
+            raise ValueError(f"{state}: archive has not been finalized")
     meta = json.loads((run / "meta.json").read_text(encoding="utf-8"))
     counts = json.loads((run / "counts.json").read_text(encoding="utf-8"))
     if (not isinstance(meta, dict) or meta.get("run_id") != run.name or meta.get("stamp") != stamp
             or not isinstance(counts, dict)):
         raise ValueError(f"{run}: archive identity or counts do not match")
+    if meta.get("archive_version") == 2 and not state.is_file():
+        raise ValueError(f"{state}: missing archive finalization state")
     for field in ("blocks", "backends"):
         if not isinstance(meta.get(field), list) or not all(isinstance(n, str) and n for n in meta[field]):
             raise ValueError(f"{run}: invalid metadata field {field}")
@@ -1068,12 +1411,12 @@ def reserve_run(outdir: Path, stamp: str) -> Path:
 
 
 def run_meta(stamp: str, args, backends: list, t_start: float, interrupted: bool,
-             run_id: str = "") -> dict:
+             run_id: str = "", definitions=None) -> dict:
     """Everything report.py needs to describe the run that is not in the
     counts/records themselves."""
     cfg = {}
     for b in backends:
-        e = BACKENDS_CFG.get(b, {})
+        e = definitions[b] if definitions is not None else _archived_backend(BACKENDS_CFG.get(b, {}))
         auth = e.get("auth") or {}
         cfg[b] = {"url": e.get("request", {}).get("url", "(driver: %s)" % e.get("driver", "?")),
                   "auth": auth.get("env", "none"),
@@ -1085,7 +1428,8 @@ def run_meta(stamp: str, args, backends: list, t_start: float, interrupted: bool
             "blocks": list(args.blocks), "backends": list(backends),
             "counts_only": bool(args.counts_only), "limit": args.limit,
             "keep_junk": bool(args.keep_junk), "pdfs": bool(args.pdfs),
-            "interrupted": interrupted, "backend_config": cfg, "outdir": str(OUTDIR),
+            "interrupted": interrupted, "backend_config": cfg, "backend_config_file": "backends.json",
+            "outdir": str(OUTDIR),
             "environment": {"python": sys.version.split()[0],
                             "platform": f"{sys.platform}"}}
 
@@ -1129,7 +1473,7 @@ def _prev_counts(history: list, stamp: str) -> tuple:
         if (r.get("run_id") or r["timestamp"]) != last:
             continue
         try:
-            n = int(r.get("count") or 0)
+            n = int(r.get("count"))
         except (TypeError, ValueError):
             continue                       # an earlier "ERR" is not a hit count
         prev[r["backend"]] = prev.get(r["backend"], 0) + n
@@ -1151,7 +1495,9 @@ def diagnose(counts: dict, errors: dict, backends: list, blocks: list,
     out: list[dict] = []
 
     def hint(b):
-        return ((cfg.get(b) or {}).get("auth") or {}).get("hint", "")
+        entry = cfg.get(b) or {}
+        value = (entry.get("auth") or {}).get("hint", "")
+        return _redact(value, _provider_secrets(entry), templates=True) if value else ""
 
     def val(n, b):
         return (counts.get(n) or {}).get(b)
@@ -1163,7 +1509,8 @@ def diagnose(counts: dict, errors: dict, backends: list, blocks: list,
     # --- failures, grouped per backend so one outage is one message ---------
     failed_all = set()
     for b in db:
-        bad = [(n, (errors.get(n) or {}).get(b) or {}) for n in blocks if val(n, b) == "ERR"]
+        bad = [(n, (errors.get(n) or {}).get(b) or {}) for n in blocks
+               if val(n, b) == "ERR" or (errors.get(n) or {}).get(b)]
         if not bad:
             continue
         causes = [e.get("kind") or "other" for _n, e in bad]
@@ -1237,7 +1584,7 @@ def diagnosis_lines(findings: list) -> list[str]:
             if f.get("hint"):
                 line += f" Hint: {f['hint']}."
             if not f["all_failed"]:
-                line += (f" Blocks with no {f['backend']} records: {' '.join(f['blocks'])}"
+                line += (f" Affected {f['backend']} blocks: {' '.join(f['blocks'])}"
                          f" (rerun: --blocks {' '.join(f['blocks'])} --backends {f['backend']}).")
             out.append(line)
         elif f["kind"] == "regression":
@@ -1280,7 +1627,7 @@ def main() -> int:
                          "(next to .env / queries.json) for editing, then exit")
     ap.add_argument("--blocks", nargs="+", default=None)
     ap.add_argument("--backends", nargs="+", default=None,
-                    help="backends to search (default: all eligible configured backends; see --list)")
+                    help="backends to search (default: the approved_backends list in project.json)")
     ap.add_argument("--skip", nargs="+", default=[],
                     help="backends to exclude (e.g. --skip arxiv when it is misbehaving)")
     ap.add_argument("--counts-only", action="store_true", help="skip record fetch")
@@ -1320,8 +1667,7 @@ def main() -> int:
         return _publish_or_report(args.publish_history.resolve())
 
     TIMEOUT = args.timeout
-    if args.outdir:
-        OUTDIR = Path(args.outdir).resolve()
+    OUTDIR = Path(args.outdir).resolve() if args.outdir else default_outdir()
     if _project:
         _project.setup_logging("librarian", args, OUTDIR)
 
@@ -1336,24 +1682,31 @@ def main() -> int:
               f"overlaid on the embedded defaults at startup.")
         return 0
 
-    if args.backends_file or __name__ == "__main__":
-        BACKENDS_CFG = load_backends(args.backends_file)
-        BACKENDS = compile_backends(BACKENDS_CFG)
+    if args.backends_file is not None or __name__ == "__main__":
+        try:
+            settings = load_backends(args.backends_file)
+            BACKENDS = compile_backends(settings)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            print(f"Cannot load provider configuration: {e}", file=sys.stderr)
+            return 2
+        BACKENDS_CFG = settings
         NOKEY = [b for b, (_, _, k) in BACKENDS.items() if k is None]
         DEFAULT_EXCLUDE = {b for b, e in BACKENDS_CFG.items() if e.get("default_exclude")}
 
     BLOCKS = load_blocks(args.queries)
 
-    configured = [b for b, (_, _, k) in BACKENDS.items()
-                  if (k is None or os.environ.get(k)) and b not in DEFAULT_EXCLUDE]
-
     if args.selftest:
-        print("Pinging each backend with a trivial query "
+        probes = args.backends or list(BACKENDS)
+        bad_names = [b for b in probes if b not in BACKENDS]
+        if bad_names:
+            print(f"Unknown backend(s): {', '.join(bad_names)}", file=sys.stderr)
+            return 2
+        print("Pinging the selected backends with a trivial query "
               f"(timeout {TIMEOUT}s). This checks keys, entitlement and reachability.\n")
         probe = [["topological insulator"], ["Wilson term"]]
         ok, bad = [], []
         for b, (fn, qgen, keyname) in BACKENDS.items():
-            if b in args.skip:
+            if b not in probes or b in args.skip:
                 continue
             if keyname and not os.environ.get(keyname):
                 print(f"  {b:16s} SKIP     no {keyname} in environment or .env")
@@ -1366,10 +1719,10 @@ def main() -> int:
                 print(f"\r  {b:16s} OK       {total:>8,} hits   ({time.time()-t0:.1f}s)")
                 ok.append(b)
             except Exception as e:  # noqa: BLE001
-                msg = str(e).replace("\n", " ")[:150]
+                msg = _redact(str(e), _provider_secrets(BACKENDS_CFG[b])).replace("\n", " ")[:150]
                 print(f"\r  {b:16s} FAIL     {msg}")
                 bad.append((b, msg))
-        if os.environ.get("OPENALEX_API_KEY"):
+        if "openalex" in probes and "openalex" not in args.skip and os.environ.get("OPENALEX_API_KEY"):
             try:
                 rl = _json("https://api.openalex.org/rate-limit?api_key="
                            + os.environ["OPENALEX_API_KEY"])
@@ -1377,19 +1730,23 @@ def main() -> int:
                       f"{rl.get('dailyRemainingUsd', rl.get('remaining', '?'))} remaining "
                       f"(resets {rl.get('resetsAt', rl.get('reset', 'midnight UTC'))})")
             except Exception as e:  # noqa: BLE001
-                print(f"  {'openalex key':16s} FAIL     {str(e)[:120]}")
-        else:
+                message = _redact(str(e), _provider_secrets(BACKENDS_CFG["openalex"]))[:120]
+                print(f"  {'openalex key':16s} FAIL     {message}")
+                bad.append(("openalex key", message))
+        elif "openalex" in probes and "openalex" not in args.skip:
             print(f"  {'openalex key':16s} none     keyless daily budget; set OPENALEX_API_KEY "
-                  f"(free, 10x budget: https://openalex.org/settings/api)")
-        if CONTACT:
+                  f"for cursor pages after page one (https://openalex.org/settings/api)")
+        if CONTACT and (args.pdfs or not args.backends):
             print(f"  {'unpaywall':16s} ...", end="", flush=True)
             try:
                 r = unpaywall("10.1103/PhysRevLett.62.2747")
                 print(f"\r  {'unpaywall':16s} OK       is_oa={r.get('is_oa')}")
                 ok.append("unpaywall")
             except Exception as e:  # noqa: BLE001
-                print(f"\r  {'unpaywall':16s} FAIL     {str(e)[:120]}")
-        else:
+                message = _redact(str(e), (CONTACT,))[:120]
+                print(f"\r  {'unpaywall':16s} FAIL     {message}")
+                bad.append(("unpaywall", message))
+        elif args.pdfs or not args.backends:
             # every other credential reports itself when it is missing; this one
             # used to stay silent, so --pdfs refused later with no warning here
             print(f"  {'unpaywall':16s} none     no CONTACT_EMAIL in the environment or .env; "
@@ -1400,7 +1757,7 @@ def main() -> int:
             print("not working:")
             for b, m in bad:
                 print(f"  {b}: {m}")
-        return 0 if ok else 1
+        return 0 if ok and (not args.backends or not bad) else 1
 
     if args.list:
         print(f"BLOCKS  (from {query_file_label()}):")
@@ -1411,19 +1768,42 @@ def main() -> int:
             state = ("ready" if (k is None or os.environ.get(k))
                      else f"MISSING {k} in environment or .env")
             if b in DEFAULT_EXCLUDE:
-                state += "  (excluded from default run: no boolean support)"
+                state += "  (no Boolean search support)"
             print(f"  {b:16s} {state}")
         print(f"  {'unpaywall (--pdfs)':16s} "
               + ("ready" if CONTACT else "MISSING CONTACT_EMAIL in environment or .env"))
         return 0
 
     args.blocks = args.blocks or list(BLOCKS)
-    backends = [b for b in (args.backends or configured) if b not in args.skip]
+    selected = args.backends
+    manifest = OUTDIR / "project.json"
+    if selected is None and manifest.exists():
+        try:
+            project_settings = json.loads(manifest.read_text(encoding="utf-8"))
+            selected = project_settings.get("approved_backends") if isinstance(project_settings, dict) else None
+        except (OSError, ValueError) as e:
+            print(f"Cannot read approved databases from {manifest}: {e}", file=sys.stderr)
+            return 2
+    if not isinstance(selected, list) or not selected or not all(isinstance(b, str) for b in selected):
+        print("Select the databases with --backends, or set them for this project with "
+              "project.py init --backends NAME ... --outdir DIR.", file=sys.stderr)
+        return 2
+    backends = list(dict.fromkeys(b for b in selected if b not in args.skip))
+    if not backends or args.limit < 0:
+        print("Select at least one database and use a nonnegative --limit.", file=sys.stderr)
+        return 2
+    if any(re.search(r"[/\\]", v) or v in (".", "..") for v in (*backends, *args.blocks)):
+        print("Block and backend IDs must be valid file names without directory separators.", file=sys.stderr)
+        return 2
+    if len({f"{n}_{b}" for n in args.blocks for b in backends}) != len(args.blocks) * len(backends):
+        print("Block and backend IDs must produce distinct archive file names.", file=sys.stderr)
+        return 2
     bad = [b for b in args.blocks if b not in BLOCKS] + [b for b in backends if b not in BACKENDS]
     if bad:
         print(f"unknown: {bad}", file=sys.stderr)
         return 2
 
+    args.counts_only = args.counts_only or args.limit == 0
     want = 0 if args.counts_only else args.limit
     t_start = time.time()
     start = time.localtime(t_start)
@@ -1431,6 +1811,7 @@ def main() -> int:
     started = time.strftime("%Y-%m-%d %H:%M:%S", start)
     try:
         run = reserve_run(OUTDIR, stamp)
+        atomic_json(run / "state.json", {"status": "running"})
         (run / "records").mkdir()
         (run / "ris").mkdir()
     except OSError as e:
@@ -1456,101 +1837,90 @@ def main() -> int:
     log(f"mode:     {'counts only' if args.counts_only else f'full fetch (limit {args.limit})'}")
 
     interrupted = False
-    try:
-        for name in args.blocks:
-            blk = BLOCKS[name]
-            log(f"\n=== Block {name}: {blk['title']}")
-            log(f"    ({blk['note']})")
-            counts[name], queries[name], errors[name] = {}, {}, {}
-            for bk in backends:
-                fn, qgen, _ = BACKENDS[bk]
-                q = qgen(blk["groups"], blk)
-                queries[name][bk] = q
-                # print BEFORE the call, so a hang shows you which backend hung
-                print(f"    {bk:16s} querying...", end="\r", flush=True)
-                t0 = time.time()
-                try:
-                    total, recs = fn(q, want)
-                    counts[name][bk] = total
-                    log(f"    {bk:16s} {total:>8,} hits"
-                        + (f"   ({len(recs)} saved)" if recs else "")
-                        + f"   [{time.time()-t0:.1f}s]")
-                    if recs and not args.keep_junk:
-                        dropped = [r for r in recs if is_junk(r)]
-                        recs = [r for r in recs if not is_junk(r)]
-                        if dropped:
-                            for r in dropped:
-                                r["block"], r["backend"] = name, bk
-                            junk_all.extend(dropped)
-                            log(f"    {'':16s} (filtered {len(dropped)} non-scholarly: "
-                                f"{', '.join(sorted({d['journal'].split('(')[0].strip() for d in dropped}))[:60]})")
-                    if recs:
-                        for r in recs:
-                            r["block"], r["backend"] = name, bk
-                            r["member"], r["member_date"] = run.name, started
-                        (run / "records" / f"{name}_{bk}.json").write_text(
-                            json.dumps(recs, indent=1, ensure_ascii=False), encoding="utf-8")
-                        write_ris(recs, run / "ris" / f"{name}_{bk}.ris")
-                        everything.extend(recs)
-                except KeyboardInterrupt:
-                    raise
-                except Exception as e:  # noqa: BLE001
-                    counts[name][bk] = "ERR"
-                    kind = getattr(e, "kind", "other")
-                    errors[name][bk] = {"kind": kind, "code": getattr(e, "code", None),
-                                        "message": str(e)}
-                    log(f"    {bk:16s} ERROR [{kind}]: {e}")
-                # The backend has returned for this block, including any fetched pages.
-                (run / "counts.json").write_text(json.dumps(counts, indent=2), encoding="utf-8")
-                (run / "errors.json").write_text(json.dumps(errors, indent=2), encoding="utf-8")
+    record_files = {}
+    acquisition = {n: {} for n in args.blocks}
+    for name in args.blocks:
+        blk = BLOCKS[name]
+        queries[name] = {bk: BACKENDS[bk][1](blk["groups"], blk) for bk in backends}
+        counts[name], errors[name] = {}, {}
+    atomic_json(run / "queries.json", queries)
+    atomic_json(run / "blocks.json", {n: BLOCKS[n] for n in args.blocks})
+    definitions = {b: _archived_backend(BACKENDS_CFG[b]) for b in backends}
+    atomic_json(run / "backends.json", definitions)
+    for name in args.blocks:
+        blk = BLOCKS[name]
+        log(f"\n=== Block {name}: {blk['title']}")
+        log(f"    ({blk['note']})")
+        for bk in backends:
+            if interrupted:
+                counts[name][bk] = "ERR"
+                errors[name][bk] = {"kind": "not_attempted", "code": None,
+                                    "message": "Not attempted after interruption", "retrieved": 0}
+                acquisition[name][bk] = _outcome(definitions[bk], want, None, 0, 0, errors[name][bk])
+                continue
+            print(f"    {bk:16s} querying...", end="\r", flush=True)
+            t0 = time.time()
+            kept, retrieved, error = _acquire(run, started, name, bk, queries[name][bk], want,
+                                              args.keep_junk, counts, junk_all)
+            everything.extend(kept)
+            if kept:
+                record_files[f"{name}_{bk}.json"] = len(kept)
+            if error is not None:
+                errors[name][bk] = error
+                interrupted = error["kind"] == "interrupted"
+                log(f"    {bk:16s} ERROR on page {error['page']} [{error['kind']}]: {error['message']}")
+            atomic_json(run / "counts.json", counts)
+            atomic_json(run / "errors.json", errors)
+            hits = counts[name][bk]
+            acquisition[name][bk] = _outcome(definitions[bk], want, hits, retrieved, len(kept), error)
+            label = f"{hits:,}" if isinstance(hits, int) else "unknown"
+            log(f"    {bk:16s} {label} reported hits, {retrieved} retrieved, "
+                f"{len(kept)} retained after venue filtering [{time.time()-t0:.1f}s]")
+            try:
                 time.sleep(0.2)
-    except KeyboardInterrupt:
-        interrupted = True
-        log("\n\n*** interrupted -- saving everything fetched so far ***")
+            except KeyboardInterrupt:
+                interrupted = True
 
-    if args.pdfs and everything and not CONTACT:
-        log(f"\nUnpaywall: {NO_CONTACT_MSG}; --pdfs skipped")
-    elif args.pdfs and everything:
-        # Unpaywall is one HTTP call per DOI, so 3000 DOIs is ~20 min. Restrict
-        # by default to the blocks you actually need PDFs for, cache to disk
-        # across runs, show progress with an ETA, and stay interruptible.
+    oa_partial = False
+    if args.pdfs:
         targets = args.pdf_blocks or args.blocks
-        pool = sorted({r["doi"] for r in everything if r["doi"] and r["block"] in targets})
-        cfile = OUTDIR / "unpaywall_cache.json"
-        have = json.loads(cfile.read_text(encoding="utf-8")) if cfile.exists() else {}
-        todo = [d for d in pool if d not in have]
-        log(f"\nUnpaywall: {len(pool)} DOIs in blocks {' '.join(targets)}"
-            f" — {len(pool) - len(todo)} cached, {len(todo)} to fetch"
-            f" (~{len(todo)*0.45/60:.1f} min). Ctrl-C is safe.")
-        t0 = time.time()
-
-        def progress(i, n):
-            rate = (time.time() - t0) / i
-            print(f"    {i}/{n}  eta {(n-i)*rate/60:.1f} min", end="\r", flush=True)
-
-        cache = unpaywall_cached(pool, cfile, progress)
-        for r in everything:
-            if r["doi"] in cache:
-                r.update(cache[r["doi"]])
-        hit = [cache[d] for d in pool if d in cache]
-        log(f"\n    open access: {sum(1 for v in hit if v.get('is_oa'))}/{len(hit)}")
+        pool = sorted({doi_key(r["doi"]) for r in everything if r["doi"] and r["block"] in targets})
+        cache, failures = {}, {}
+        if pool and not CONTACT:
+            log(f"\nUnpaywall: {NO_CONTACT_MSG}")
+            failures = {d: {"kind": "missing_contact", "code": None} for d in pool}
+        elif pool:
+            log(f"\nUnpaywall: checking {len(pool)} distinct DOIs in blocks {' '.join(targets)}")
+            cfile = OUTDIR / "unpaywall_cache.json"
+            cache = unpaywall_cached(pool, cfile, errors=failures,
+                                     progress=lambda i, n: print(f"    {i}/{n}", flush=True))
+            changed_files = {}
+            for r in everything:
+                path = run / "records" / f"{r['block']}_{r['backend']}.json"
+                changed_files.setdefault(path, []).append(r)
+                key = doi_key(r["doi"])
+                if key in cache and r["block"] in targets:
+                    r.update(cache[key])
+            for path, rows in changed_files.items():
+                if any("is_oa" in r for r in rows):
+                    atomic_json(path, rows, indent=1)
+        resolved = [cache[d] for d in pool if d in cache]
+        summary = {"dois": len(pool), "resolved": len(resolved),
+                   "open": sum(r["is_oa"] for r in resolved), "unresolved": failures}
+        atomic_json(run / "oa.json", summary)
+        oa_partial = len(resolved) < len(pool)
+        log(f"    {summary['open']} open, {len(resolved)} resolved, "
+            f"{len(pool) - len(resolved)} unresolved of {len(pool)} DOIs")
 
     # ---- always persist ----
-    (run / "counts.json").write_text(json.dumps(counts, indent=2), encoding="utf-8")
-    (run / "errors.json").write_text(json.dumps(errors, indent=2), encoding="utf-8")
-    (run / "queries.json").write_text(json.dumps(queries, indent=2, ensure_ascii=False), encoding="utf-8")
-    (run / "blocks.json").write_text(
-        json.dumps({n: BLOCKS[n] for n in args.blocks if n in BLOCKS}, indent=2,
-                   ensure_ascii=False), encoding="utf-8")
-    if junk_all:
-        (run / "junk.json").write_text(json.dumps(junk_all, indent=1, ensure_ascii=False),
-                                       encoding="utf-8")
+    atomic_json(run / "counts.json", counts)
+    atomic_json(run / "errors.json", errors)
 
-    done = [n for n in args.blocks if n in counts]
+    done = [n for n in args.blocks if not errors[n]]
     hdr = "| Block | " + " | ".join(backends) + " | Title |"
     sep = "|---" * (len(backends) + 2) + "|"
     rows = [f"| {n} | " + " | ".join(str(counts[n].get(b, "-")) for b in backends)
-            + f" | {BLOCKS[n]['title']} |" for n in done]
+            + f" | {BLOCKS[n]['title']} |" for n in args.blocks]
     table = "\n".join([hdr, sep, *rows])
     (run / "counts.md").write_text(table + "\n", encoding="utf-8")
     log("\n\n" + table)
@@ -1576,11 +1946,18 @@ def main() -> int:
         else:
             by_key = {}
             for r in sorted(everything, key=lambda x: -x["cited_by"]):
-                key = r["doi"].lower() or r["title"].lower()[:90]
+                key = r["doi"].casefold()
+                title = " ".join(r["title"].casefold().split())
+                authors = tuple(" ".join(a.casefold().split()) for a in r["authors"] if a.strip())
                 if not key:
-                    continue
+                    if title and re.fullmatch(r"\d{4}", r["year"]) and authors:
+                        key = (title, r["year"], authors)
+                    else:
+                        key = r["occurrence_id"]
                 if key not in by_key:
                     by_key[key] = dict(r, first_seen=started, found_by=[], blocks=[])
+                    if key == r["occurrence_id"]:
+                        by_key[key]["match_review"] = "insufficient bibliographic metadata"
                 saved = by_key[key]
                 source = f"{r['backend']}@{run.name}"
                 if source not in saved["found_by"]:
@@ -1592,16 +1969,25 @@ def main() -> int:
         write_ris(uniq, run / "all_records.ris")
         write_bibtex(uniq, run / "all_records.bib")
         write_csl(uniq, run / "all_records.csl.json")
-        (run / "all_records.json").write_text(
-            json.dumps(uniq, indent=1, ensure_ascii=False), encoding="utf-8")
-        log(f"\n{len(everything)} records fetched, {len(uniq)} unique after DOI/title dedup")
+    atomic_json(run / "all_records.json", uniq, indent=1)
+    log(f"\n{len(everything) + len(junk_all)} records retrieved, {len(junk_all)} venue removals, "
+        f"{len(uniq)} unique retained records")
 
     (run / "run.log").write_text("\n".join(log_lines), encoding="utf-8")
-    (run / "meta.json").write_text(json.dumps(run_meta(
-        stamp, args, backends, t_start, interrupted, run.name), indent=2), encoding="utf-8")
+    meta = run_meta(stamp, args, backends, t_start, interrupted, run.name, definitions)
+    meta.update(archive_version=2, record_files=record_files, junk_count=len(junk_all), acquisition=acquisition)
+    atomic_json(run / "meta.json", meta)
+    partial = interrupted or oa_partial or any(errors.values())
+    atomic_json(run / "state.json", {"status": "partial" if partial else "complete"})
     status = _publish_or_report(run)
-    if interrupted:
-        print(f"\nPARTIAL RUN: {len(done)}/{len(args.blocks)} blocks completed.")
+    if partial:
+        details = ["errors.json"] if any(errors.values()) else []
+        if oa_partial:
+            details.append("oa.json")
+        details.append("run.log")
+        print(f"\nPARTIAL RUN: {len(done)}/{len(args.blocks)} blocks completed without retrieval errors. "
+              f"See {', '.join(details)} in {run}.", file=sys.stderr)
+        status = 130 if interrupted else 1
     if not args.no_report:
         try:
             import report
@@ -1610,10 +1996,10 @@ def main() -> int:
         except ImportError:
             print("report.py not found next to librarian.py -- no report written")
         except Exception as e:  # noqa: BLE001
-            print(f"report generation failed: {e}")
-    print(f"\nAll output saved to: {run}")
-    print("\nNOTE: proximity operators are dropped in the generated queries, so counts")
-    print("are NOT comparable across backends. Discovery here; WoS/Scopus in the paper.")
+            print(f"Report generation failed: {e}. Retry with: python report.py \"{run}\"", file=sys.stderr)
+            status = status or 1
+    print(f"\nSearch archive: {run}")
+    print("Database coverage and query syntax affect reported hits. See queries.json for the exact searches.")
     if _project:
         _project.close_logging(logging.getLogger("librarian"))
     return status

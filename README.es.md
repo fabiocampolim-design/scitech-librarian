@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 95d6fa3ec52d05d3 -->
+<!-- source-digest: 28ba1e6b8a87a13e -->
 
 [English](README.md) · [Português (Brasil)](README.pt-BR.md) · **Español** · [Deutsch](README.de.md) · [Français](README.fr.md)
 
@@ -35,7 +35,7 @@ Conserva la carpeta para retomar la revisión. Puedes repetir la búsqueda o imp
 
 En el ejemplo de una ronda, las bases comunicaron **5.722 resultados** para las consultas. Librarian recuperó **1.325 registros** dentro de los límites de búsqueda. Tras el filtrado por medio de publicación y la eliminación de duplicados, quedaron **1.230 registros únicos** para el cribado. El diagrama del proyecto incluye además **ocho referencias** localizadas mediante búsqueda de citas. Selecciona una figura para abrir el informe completo en PDF.
 
-El ejemplo usa el número de registros únicos como total provisional de registros cribados. Introduce los totales reales de cribado, exclusión e inclusión en `prisma.json` para una búsqueda o en `screening.json` para el proyecto y vuelve a generar el informe. La lista PRISMA-S documenta cómo se realizó la búsqueda. [Diagramas PRISMA 2020](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [Guía PRISMA-S](https://www.prisma-statement.org/prisma-search)
+El ejemplo usa el número de registros únicos como total provisional de registros cribados. Los informes nuevos dejan el total cribado como desconocido hasta que se introducen las cifras observadas de esa población. Introduce los totales reales de cribado, exclusión e inclusión en `prisma.json` para una búsqueda o en `screening.json` para el proyecto y vuelve a generar el informe. La lista PRISMA-S documenta cómo se realizó la búsqueda. [Diagramas PRISMA 2020](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [Guía PRISMA-S](https://www.prisma-statement.org/prisma-search)
 
 ## Más información
 

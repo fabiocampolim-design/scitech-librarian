@@ -3,7 +3,7 @@ title: "scitech-librarian — Manual do Usuário"
 subtitle: "versão 3.6.1"
 date: "2026-09-07"
 lang: "pt-BR"
-source-digest: "7c0265a85d3bfbbb"
+source-digest: "c7aa91b5772137c5"
 ---
 
 [English](USER_MANUAL.md) · **Português (Brasil)** · [Español](USER_MANUAL.es.md) · [Deutsch](USER_MANUAL.de.md) · [Français](USER_MANUAL.fr.md)
@@ -42,7 +42,7 @@ python librarian.py --queries queries.json --blocks SOLAR --backends arxiv --lim
 
 # 3. Localize as evidências
 
-Abra o diretório indicado ao fim da rodada. Consulte `queries.json` para as consultas enviadas, `counts.json` para as contagens e `errors.json` para as falhas. `records/` contém os registros recuperados que passaram pelo filtro de fontes. Quando há exclusões, elas ficam em `junk.json`. Abra `all_records.ris` no Zotero, Mendeley ou EndNote.
+Abra o diretório indicado ao fim da rodada. Consulte `queries.json` para as consultas enviadas, `counts.json` para as contagens e `errors.json` para as falhas. `records/` contém os registros recuperados que passaram pelo filtro de fontes. Quando há exclusões, elas ficam em `junk.json`. Abra `all_records.ris` no Zotero, Mendeley ou EndNote. Confira `state.json` antes de usar uma rodada. Uma rodada parcial preserva as páginas recebidas. Consulte `errors.json` para falhas de recuperação e, se solicitou o Unpaywall, `oa.json` para consultas sem resposta conclusiva.
 
 Na versão em desenvolvimento, `meta.json` registra um ID composto por data, hora e UUID. O nome completo da pasta identifica a rodada mesmo após mover o projeto. Arquivos antigos identificados apenas pela data e hora continuam válidos. Em `counts_history.csv`, `timestamp` registra o início e `run_id` distingue buscas simultâneas.
 
@@ -77,7 +77,7 @@ python report.py --project --level intermediate --format html pdf
 python report.py --project --since 2026-02-01 --until 2026-02-28 --diff
 ```
 
-Registre os totais observados na triagem em `prisma.json` para uma rodada ou em `screening.json` para o projeto e gere o relatório novamente. A contagem padrão de triados pode corresponder à quantidade de registros únicos. Confira as decisões antes da publicação.
+Registre os totais observados na triagem em `prisma.json` para uma rodada ou em `screening.json` para o projeto. Gere novamente o relatório sem filtros para essa população. Relatórios filtrados deixam as etapas de triagem sem contagem.
 
 Use `project.py oa` com `CONTACT_EMAIL` para localizar cópias de acesso aberto. Use `journals.py fetch` para obter métricas de periódicos ou importe dados licenciados do JCR. Informe o provedor e o ano ao citar um valor.
 

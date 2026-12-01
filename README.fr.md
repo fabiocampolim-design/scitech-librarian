@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 95d6fa3ec52d05d3 -->
+<!-- source-digest: 28ba1e6b8a87a13e -->
 
 [English](README.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [Deutsch](README.de.md) · **Français**
 
@@ -35,7 +35,7 @@ Conservez le dossier pour la prochaine mise à jour. Vous pouvez relancer une re
 
 Dans l’exemple d’une recherche, les bases ont signalé **5 722 résultats** pour l’ensemble des requêtes. Librarian a récupéré **1 325 notices** dans les limites fixées. Après filtrage des sources de publication et dédoublonnage, **1 230 notices uniques** restaient à examiner. Le diagramme du projet compte aussi **huit références** repérées par recherche de citations. Sélectionnez une figure pour ouvrir le rapport complet en PDF.
 
-L’exemple utilise le nombre de notices uniques comme effectif provisoire des notices examinées. Saisissez vos effectifs réels de sélection, d’exclusion et d’inclusion dans `prisma.json` pour une recherche ou dans `screening.json` pour le projet, puis générez à nouveau le rapport. La liste PRISMA-S documente la conduite de la recherche. [Diagrammes PRISMA 2020](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [Guide PRISMA-S](https://www.prisma-statement.org/prisma-search)
+L’exemple utilise le nombre de notices uniques comme effectif provisoire des notices examinées. Dans les nouveaux rapports, l’effectif examiné reste inconnu tant que les valeurs observées pour cette population ne sont pas saisies. Saisissez vos effectifs réels de sélection, d’exclusion et d’inclusion dans `prisma.json` pour une recherche ou dans `screening.json` pour le projet, puis générez à nouveau le rapport. La liste PRISMA-S documente la conduite de la recherche. [Diagrammes PRISMA 2020](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [Guide PRISMA-S](https://www.prisma-statement.org/prisma-search)
 
 ## Pour aller plus loin
 
