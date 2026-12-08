@@ -332,6 +332,10 @@ class BackendError(RuntimeError):
         self.code = code
 
 
+class OpenAlexBudgetError(BackendError):
+    """OpenAlex reported exhaustion of its daily request budget."""
+
+
 # HTTP status -> failure kind. 400/422 mean the engine parsed the query and
 # refused it; 404 on a search endpoint means the endpoint moved, not that the
 # query found nothing.
@@ -607,7 +611,7 @@ def _get(url: str, headers: dict | None = None, tries: int = 3,
                     f"{last}\n      -> Check the API key, provider entitlement and any institutional network requirements.",
                     kind="auth", code=e.code) from None
             if provider == "openalex" and e.code == 429 and "budget" in body.lower():
-                raise BackendError(
+                raise OpenAlexBudgetError(
                     f"{last}\n      -> OpenAlex daily free budget exhausted (resets at midnight UTC). "
                     f"Set OPENALEX_API_KEY in the environment or .env (free key, prepaid "
                     f"credits raise the "

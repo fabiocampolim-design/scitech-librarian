@@ -355,7 +355,8 @@ def _archive(block, file, info, previous, who, reason):
                         and src.get("editions") == info.get("editions")):
                     audit.operation(OUTDIR, "wos_import_reused", prior, prior, prior, who, reason,
                                     evidence={"block": block, "acquisition_id": token or None,
-                                              "input_sha256": digest or None})
+                                              "input_sha256": digest or None,
+                                              "input_name": file.name if file else None})
                     print(f"  {block}: export already archived as {prior}")
                     return m
         src = project_ingest(OUTDIR, [snapshot] if snapshot else [], f"wos-{block}", block=block,
@@ -365,20 +366,27 @@ def _archive(block, file, info, previous, who, reason):
                 "path": OUTDIR / "manual" / src["import_id"]}
 
 
-def _export_files(directory, known_blocks, mappings=None, *, strict=True):
+def _export_files(directory, known_blocks, mappings=None, *, strict=True, selected=None, loose=None):
     files = {}
     for file in sorted(directory.glob("*")):
         if file.suffix.casefold() != ".ris" or not file.is_file():
             continue
         block = (mappings or {}).get(file, file.stem)
-        _check_block(block, file)
         if block not in known_blocks:
             matches = [name for name in known_blocks if name.casefold() == block.casefold()]
             if len(matches) > 1:
                 raise ValueError(f"{file}: ambiguous block, use the exact case of the block ID")
-            if not matches and strict and file not in (mappings or {}):
-                raise ValueError(f"{file}: unrecognized RIS block; supply --map-ris FILE BLOCK")
+            if not matches and file not in (mappings or {}):
+                if loose is not None:
+                    loose.append(file)
+                    continue
+                if strict:
+                    raise ValueError(f"{file}: unrecognized RIS block; supply --map-ris FILE BLOCK")
             block = matches[0] if matches else block
+        if block in known_blocks:
+            if selected is not None and block not in selected:
+                continue
+            _check_block(block, file)
         if block in files:
             raise ValueError(f"{file}: multiple exports named for block {block}")
         files[block] = file
@@ -426,6 +434,79 @@ def _write_exports(archived, excluded):
     print(f"{len(allrecs)} retrieved records, {len(unique)} unique -> {BASE / 'all_wos.json'}")
 
 
+def _archived_files(batches, evidence):
+    """Bind actual filenames and byte fingerprints to the recorded search directory."""
+    folders = {(block, info["acquisition_id"]): info.get("ris_path", RDIR / (block + ".ris")).parent
+               for block, history in evidence.items() for info in history}
+    files, imports = {}, {}
+    for member in batches:
+        src = member["source"]
+        if not _from_wos_helper(src):
+            continue
+        key = (src["block"], src.get("acquisition_id", ""))
+        folder = folders.get(key, RDIR)
+        inputs = manual_inputs(member)
+        imports[member["id"]] = (key, folder, {item["sha256"] for item in inputs})
+        for item in inputs:
+            files.setdefault((folder / item["name"], item["sha256"]), set()).add(key)
+    # A later explicit reuse can name the same bytes differently. Corroborate
+    # its session, target and digest against the actual archived source.
+    for event in audit.stored_events(OUTDIR, groups=("events",)):
+        if event["action"] != "wos_import_reused" or event["target"] not in imports:
+            continue
+        key, folder, digests = imports[event["target"]]
+        proof = event.get("evidence")
+        if not isinstance(proof, dict) or (proof.get("block"), proof.get("acquisition_id") or "") != key:
+            continue
+        filename, digest = proof.get("input_name"), proof.get("input_sha256")
+        if isinstance(filename, str) and Path(filename).name == filename and isinstance(digest, str) and digest in digests:
+            files.setdefault((folder / filename, digest), set()).add(key)
+    return files
+
+
+def _intake_sessions(evidence, known_blocks, mappings, search_id, batches):
+    chosen = [(block, session) for block, history in evidence.items() for session in history
+              if not search_id or session["acquisition_id"] == search_id]
+    if search_id and not chosen:
+        raise ValueError(f"unknown search ID: {search_id}")
+    root_blocks = {block for block, info in chosen if "ris_path" not in info}
+    files = {}
+    already_archived = set()
+    unassigned = []
+    if root_blocks or not search_id:
+        files = _export_files(RDIR, known_blocks, mappings, strict=not search_id,
+                              selected=root_blocks if search_id else None, loose=unassigned if search_id else None)
+    if not search_id:
+        for block in files.keys() - evidence.keys():
+            chosen.append((block, dict(reported_hits=None, search_date="", acquisition_id="", search_query="")))
+    elif unassigned:
+        archived = _archived_files(batches, evidence)
+        for file in unassigned:
+            owners = archived.get((file, hashlib.sha256(file.read_bytes()).hexdigest()), set())
+            if owners:
+                # Reuse evidence identifies bytes already archived. A historical
+                # mapping cannot authorize another intake of a mutable file.
+                already_archived.update(owners)
+            elif root_blocks.issubset(files):
+                print(f"  {file}: outside selected block filenames, left unassigned")
+            else:
+                raise ValueError(f"{file}: unrecognized RIS block; supply --map-ris FILE BLOCK")
+    sessions = []
+    for block, session in chosen:
+        info = dict(session)
+        info.pop("recorded_at", None)  # The import records its own timestamp.
+        expected = info.pop("ris_path", None)
+        file = _export_files(expected.parent, {block}, mappings).get(block) if expected else files.get(block)
+        if file is None and (block, info["acquisition_id"]) in already_archived:
+            print(f"  {block}: previously mapped export already archived")
+        else:
+            sessions.append((block, info, file))
+    unused = mappings.keys() - {file for _, _, file in sessions}
+    if unused:
+        raise ValueError(f"RIS mapping outside selected search: {next(iter(unused))}")
+    return sessions
+
+
 def ingest(search_id="", *, who=None, reason=None, map_ris=()) -> None:
     who, reason = audit.identity(argparse.Namespace(who=who, reason=reason))
     evidence = _evidence()
@@ -453,27 +534,14 @@ def ingest(search_id="", *, who=None, reason=None, map_ris=()) -> None:
         mappings[file] = block
     known_blocks.update(mappings.values())
     librarian._portable_names(known_blocks)
-    files = _export_files(RDIR, known_blocks, mappings)
-    for block in files.keys() - evidence.keys():
-        evidence[block] = [dict(reported_hits=None, search_date="", acquisition_id="", search_query="")]
-    sessions = []
-    for block, history in evidence.items():
-        for session in history:
-            if search_id and session["acquisition_id"] != search_id:
-                continue
-            info = dict(session)
-            info.pop("recorded_at", None)  # The import records its own timestamp.
-            expected = info.pop("ris_path", None)
-            file = _export_files(expected.parent, {block}, mappings).get(block) if expected else files.get(block)
-            sessions.append((block, info, file))
-    if search_id and not sessions:
-        raise ValueError(f"unknown search ID: {search_id}")
-    unused = mappings.keys() - {file for _, _, file in sessions}
-    if unused:
-        raise ValueError(f"RIS mapping outside selected search: {next(iter(unused))}")
+    stems = {name.casefold(): name for name in known_blocks}
+    for file, block in mappings.items():
+        if stems.get(file.stem.casefold(), block) != block:
+            raise ValueError(f"{file}: filename identifies a different known block from {block!r}")
     with file_lock(BASE / "ingest.json"):
         archived = {m["id"]: m for m in members(OUTDIR, dict(load_project(OUTDIR), exclude=[]))
                     if m["kind"] == "manual"}
+        sessions = _intake_sessions(evidence, known_blocks, mappings, search_id, archived.values())
         for block, info, file in sessions:
             if file is None and info["reported_hits"] != 0:
                 print(f"  {block} {info['acquisition_id']}: {info['reported_hits']} reported hits, RIS export pending")
@@ -496,6 +564,7 @@ def status() -> None:
     names.update(dict.fromkeys(m["source"]["block"] for m in batches))
     files = _export_files(RDIR, names, strict=False)
     unmatched = {file for name, file in files.items() if name not in names}
+    archived = _archived_files(batches, evidence)
     digests = {}
 
     def digest(file):
@@ -515,11 +584,15 @@ def status() -> None:
             token = info.get("acquisition_id", "")
             candidates = [m for m in batches if m["source"].get("block") == name
                           and m["source"].get("acquisition_id", "") == token]
-            archived = {(item["name"], item["sha256"]) for m in candidates for item in manual_inputs(m)}
-            matched = {file for file in loose if (file.name, digest(file)) in archived}
+            key = (name, token)
+            matched = {file for file in available.values() if key in archived.get((file, digest(file)), ())}
             unmatched.difference_update(matched)
             if ris:
-                ingested = (ris.name, digest(ris)) in archived
+                owners = archived.get((ris, digest(ris)), set())
+                if owners and key not in owners:
+                    ris = None
+            if ris:
+                ingested = ris in matched
             elif matched:
                 ris, ingested = next(iter(matched)), True
             else:

@@ -1076,7 +1076,8 @@ with tempfile.TemporaryDirectory() as td:
     # journals: budget exhaustion stops OpenAlex for the rest of the run
     def budget_get(url, headers=None, tries=3, timeout=None):
         if "openalex" in url:
-            raise RuntimeError("HTTP 429: Insufficient budget -> OpenAlex daily free budget exhausted")
+            raise lib.OpenAlexBudgetError("HTTP 429: Insufficient budget -> OpenAlex daily free budget exhausted",
+                                          kind="rate", code=429)
         return fake_get(url, headers, tries, timeout)
     (od / "runs" / "20260101T000000" / "records").mkdir(parents=True)
     (od / "runs" / "20260101T000000" / "counts.json").write_text("{}", encoding="utf-8")

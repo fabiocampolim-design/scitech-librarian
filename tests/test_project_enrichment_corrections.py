@@ -9,6 +9,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -132,6 +133,116 @@ class EnrichmentCorrections(unittest.TestCase):
             journals.load_store(self.out)
         self.assertEqual(path.read_bytes(), before)
 
+    def test_two_owners_withhold_report_alias_in_either_identifier_order(self):
+        store = {}
+        a, b = "0959-8138", "1756-1833"
+        for name, issn, value in (("First", a, 7), ("Second", b, 4)):
+            journals.put(journals._entry(store, name, [issn]), "custom", "2025", value)
+        for ids in ([a, b], [b, a]):
+            for title in ("Shared", "First"):
+                paper = {"journal": title, "issns": ids}
+                title_only = {"journal": title}
+                for rows in ([paper, title_only], [title_only, paper]):
+                    data = {"unique": rows, "journals": store}
+                    self.assertIsNone(report._metric_of(data, paper, "custom")[0])
+                    self.assertIsNone(report._metric_of(data, title_only, "custom")[0])
+                    self.assertEqual(report._metric_of(data, {"issn": a}, "custom")[0], 7)
+
+    def test_unusable_import_identifier_keeps_existing_metric_and_skipped_observation(self):
+        store = {}
+        entry = journals._entry(store, "Alpha", ["0959-8138"])
+        journals.put(entry, "jcr_if", "2024", 1)
+        journals.save_store(self.out, store)
+        path = self.root / "jcr.csv"
+        path.write_text("Journal name,ISSN,2024 JIF\nAlpha,abc09598138def,99\nBeta,1756-1833,4")
+        code, msg = self.cli(journals.main, "import-jcr", path)
+        self.assertEqual(code, 0, msg)
+        store = journals.load_store(self.out)
+        self.assertEqual(journals.metric_value(store["0959-8138"], "jcr_if"), (1, "2024"))
+        self.assertEqual(journals.metric_value(store["1756-1833"], "jcr_if"), (4, "2024"))
+        logged, = [e for e in project.audit.stored_events(self.out) if (e.get("evidence") or {}).get("command") == "import-jcr"]
+        skipped, = logged["evidence"]["inputs"][0]["skipped"]
+        for word in ("Alpha", "99", "abc09598138def"):
+            self.assertIn(word, skipped)
+
+    def test_independent_name_only_record_survives_another_records_invalid_identifier(self):
+        rows = [{"title": "Paper", "journal": "Alpha", "issn": "not an ISSN"},
+                {"title": "Other", "journal": "Alpha"}]
+        with patch.object(journals, "members", return_value=[{}]), patch.object(journals, "member_records", return_value=rows), \
+                patch.object(journals, "fetch_openalex", return_value={"summary_stats": {"h_index": 2}}) as query, \
+                patch.object(journals.time, "sleep"):
+            stats = journals.fetch(self.out, ["openalex"])
+        self.assertEqual((stats["failed"], stats["openalex"]), (1, 1))
+        query.assert_called_once_with("Alpha", [])
+        entry, = journals.load_store(self.out).values()
+        self.assertEqual(journals.metric_value(entry, "openalex_h")[0], 2)
+
+    def test_fetch_accepts_alternative_owned_by_the_current_work_item(self):
+        a, b, c = "0959-8138", "1756-1833", "2434-561X"
+        store = {}
+        journals._entry(store, "Source", [a, b])
+        journals.save_store(self.out, store)
+        with patch.object(journals, "_venues", return_value=[("Source", [a, c])]), \
+                patch.object(journals, "fetch_openalex", return_value={"issn": [a, c], "summary_stats": {"h_index": 7}}), \
+                patch.object(journals.time, "sleep"):
+            code, msg = self.cli(journals.main, "fetch", "--providers", "openalex")
+        self.assertEqual(code, 0, msg)
+        entry, = journals.load_store(self.out).values()
+        self.assertEqual(entry["issn"], [a, b])
+        self.assertEqual(entry["identifier_evidence"]["openalex"], [{"issn": [a, c]}])
+        self.assertEqual(journals.metric_value(entry, "openalex_h")[0], 7)
+
+    def test_checkpoint_after_entry_failure_protects_previous_24_successes(self):
+        store = {}
+        a, b = "0959-8138", "1756-1833"
+        for name, issn in (("First", a), ("Second", b)):
+            journals._entry(store, name, [issn])
+        journals.save_store(self.out, store)
+        venues = [(f"Independent {i}", []) for i in range(24)] + [("Conflict", [a, b]), ("Interrupt", [])]
+        def response(name, ids):
+            if name == "Interrupt":
+                raise KeyboardInterrupt()
+            return {"summary_stats": {"h_index": 7}}
+        with patch.object(journals, "_venues", return_value=venues), patch.object(journals.time, "sleep"), \
+                patch.object(journals, "fetch_openalex", side_effect=response), self.assertRaises(KeyboardInterrupt):
+            journals.fetch(self.out, ["openalex"], who="Reviewer", reason="Refresh observations")
+        saved = journals.load_store(self.out)
+        self.assertEqual(sum("openalex_h" in e["metrics"] for e in saved.values()), 24)
+        event, = [e for e in project.audit.stored_events(self.out) if (e.get("evidence") or {}).get("processed") == 25]
+        self.assertEqual((event["who"], event["evidence"]["totals"]["failed"]), ("Reviewer", 1))
+        self.assertEqual(event["evidence"]["failures"][0]["journal"], "Conflict")
+
+    def test_provider_response_words_cannot_disable_independent_queries(self):
+        a, b = "0959-8138", "1756-1833"
+        venues = [("First", [a]), ("Second", [b])]
+        responses = [{"issn": [a, b, "budget note"]}, {"issn": [b], "summary_stats": {"h_index": 4}}]
+        with patch.object(journals, "_venues", return_value=venues), patch.object(journals.time, "sleep"), \
+                patch.object(journals, "fetch_openalex", side_effect=responses) as query:
+            stats = journals.fetch(self.out, ["openalex"])
+        self.assertEqual((query.call_count, stats["openalex"], stats["failed"]), (2, 1, 1))
+        self.assertEqual(journals.metric_value(journals.load_store(self.out)[b], "openalex_h")[0], 4)
+
+    def test_actual_openalex_429_budget_signal_retains_rate_and_code(self):
+        client = journals.librarian
+        url = "https://api.openalex.org/sources"
+        error = HTTPError(url, 429, "Rate limited", {}, io.BytesIO(b"Insufficient budget"))
+        with patch.object(client, "_open_http", side_effect=error) as transport, self.assertRaises(client.BackendError) as failure:
+            client._get(url, tries=1)
+        self.assertEqual(type(failure.exception).__name__, "OpenAlexBudgetError")
+        self.assertEqual((failure.exception.kind, failure.exception.code), ("rate", 429))
+        self.assertEqual(transport.call_count, 1)
+
+    def test_scientific_notation_requires_explicit_ambiguous_mantissa_convention(self):
+        for value, comma, point in (("1,234e1", 12.34, 12340), ("1.234E+1", 12340, 12.34),
+                                    ("0,123e1", 1.23, 1230), ("001.234e1", 12340, 12.34)):
+            csv = f'name,value\nSource,"{value}"'
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "--number-format"):
+                journals.import_csv(csv, "custom", "2025", {}, "name", "value")
+            for convention, expected in (("decimal-point", point), ("decimal-comma", comma)):
+                store = {}
+                journals.import_csv(csv, "custom", "2025", store, "name", "value", number_format=convention)
+                self.assertEqual(journals.metric_value(next(iter(store.values())), "custom")[0], expected)
+
     def test_missing_custom_metric_and_unknown_name(self):
         store = {}
         journals.import_csv("name,value\nAlpha,2", "custom", "2025", store, "name", "value")
@@ -249,6 +360,84 @@ class EnrichmentCorrections(unittest.TestCase):
         self.assertEqual(self.cli(wos.main, "ingest")[0], 0)
         code, msg = self.cli(wos.main, "status", "--queries", self.query)
         self.assertRegex(msg, r"yes\s+yes\s+session")
+
+    def two_wos_sessions(self):
+        project.write_json(self.base / "counts.json", {b: {"reported_hits": 3, "search_id": "search-" + b}
+                                                     for b in ("A", "B")})
+        directory = self.base / "ris"
+        directory.mkdir()
+        return directory
+
+    def test_independent_selected_wos_session_allows_retained_prior_export(self):
+        directory = self.two_wos_sessions()
+        old = directory / "savedrecs.ris"
+        old.write_text("TY  - JOUR\nTI  - One\nER  -\n")
+        code, msg = self.cli(wos.main, "ingest", "--search-id", "search-A", "--map-ris", old.name, "A")
+        self.assertEqual(code, 0, msg)
+        (directory / "B.ris").write_text("TY  - JOUR\nTI  - Two\nER  -\n")
+        code, msg = self.cli(wos.main, "ingest", "--search-id", "search-B")
+        self.assertEqual(code, 0, msg)
+        self.assertEqual({m["source"]["acquisition_id"] for m in project.members(self.out)}, {"search-A", "search-B"})
+        self.assertTrue(old.is_file())
+        s = report.stats(report.load_project(self.out))
+        self.assertEqual((s["n_identified"], s["n_retrieved"], s["n_unique"]), (6, 2, 2))
+
+    def test_selected_known_export_does_not_interpret_an_unassigned_filename_as_a_block(self):
+        directory = self.two_wos_sessions()
+        (directory / "B.ris").write_text("TY  - JOUR\nTI  - Selected\nER  -\n")
+        (directory / "all.ris").write_text("TY  - JOUR\nTI  - Unassigned\nER  -\n")
+        code, msg = self.cli(wos.main, "ingest", "--search-id", "search-B")
+        self.assertEqual(code, 0, msg)
+        self.assertIn("left unassigned", msg)
+        member, = project.members(self.out)
+        self.assertEqual(project.member_records(member)[0]["title"], "Selected")
+
+    def test_historical_mapping_cannot_authorize_new_bytes_during_selected_ingest(self):
+        directory = self.two_wos_sessions()
+        file = directory / "savedrecs.ris"
+        file.write_text("TY  - JOUR\nTI  - One\nER  -\n")
+        code, msg = self.cli(wos.main, "ingest", "--search-id", "search-A", "--map-ris", file.name, "A")
+        self.assertEqual(code, 0, msg)
+        archive = wos._archive
+        def replace_then_archive(*args):
+            file.write_text("TY  - JOUR\nTI  - Changed after scope check\nER  -\n")
+            return archive(*args)
+        with patch.object(wos, "_archive", side_effect=replace_then_archive):
+            code, msg = self.cli(wos.main, "ingest", "--search-id", "search-A")
+        self.assertEqual(code, 0, msg)
+        self.assertEqual(len(project.members(self.out)), 1)
+
+    def test_conflicting_known_wos_stem_cannot_publish_under_another_block(self):
+        directory = self.two_wos_sessions()
+        (directory / "A.ris").write_text("TY  - JOUR\nTI  - One\nER  -\n")
+        code, msg = self.cli(wos.main, "ingest", "--search-id", "search-B", "--map-ris", "A.ris", "B")
+        self.assertNotEqual(code, 0, msg)
+        self.assertEqual(project.members(self.out), [])
+
+    def test_renamed_wos_reuse_records_filename_and_checks_current_bytes(self):
+        directory = self.two_wos_sessions()
+        original = directory / "savedrecs.ris"
+        original.write_text("TY  - JOUR\nTI  - One\nER  -\n")
+        def submit(file):
+            code, msg = self.cli(wos.main, "ingest", "--search-id", "search-A", "--map-ris", file.name,
+                                 "A", "--who", "Reviewer", "--reason", "Confirm export mapping")
+            self.assertEqual(code, 0, msg)
+        submit(original)
+        renamed = original.rename(directory / "batch.ris")
+        submit(renamed)
+        code, msg = self.cli(wos.main, "status")
+        self.assertEqual(code, 0, msg)
+        self.assertRegex(msg, r"A\s+3\s+unknown\s+yes\s+yes\s+search-A")
+        self.assertNotIn("current bytes unassigned", msg)
+        event, = [e for e in project.audit.stored_events(self.out) if e["action"] == "wos_import_reused"]
+        self.assertEqual((event["evidence"]["input_name"], event["who"]), ("batch.ris", "Reviewer"))
+        member, = project.members(self.out)
+        self.assertEqual(member["source"]["inputs"][0]["name"], "savedrecs.ris")
+        self.assertEqual(member["source"]["n_records"], 1)
+        renamed.write_text("TY  - JOUR\nTI  - Another batch\nER  -\n")
+        code, msg = self.cli(wos.main, "status")
+        self.assertEqual(code, 0, msg)
+        self.assertIn("current bytes unassigned", msg)
 
     def test_date_scope_for_legacy_pending_session_is_explicitly_unknown(self):
         project.write_json(self.base / "counts.json", {"A": 37})
