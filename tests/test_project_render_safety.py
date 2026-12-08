@@ -17,6 +17,8 @@ class Links(HTMLParser):
         super().__init__()
         self.urls = []
         self.text = []
+        self.paragraphs = []
+        self.paragraph_start = 0
 
     def handle_data(self, data):
         self.text.append(data)
@@ -24,6 +26,12 @@ class Links(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag == "a":
             self.urls.append(dict(attrs).get("href"))
+        elif tag == "p":
+            self.paragraph_start = len(self.text)
+
+    def handle_endtag(self, tag):
+        if tag == "p":
+            self.paragraphs.append("".join(self.text[self.paragraph_start:]))
 
 
 class LiteralRenderingTests(unittest.TestCase):
@@ -111,6 +119,27 @@ class LiteralRenderingTests(unittest.TestCase):
             (f'See ftp://example.org/?next="{second}".', []),
             (f"See {first}?next={second}.", [f"{first}?next={second}"]),
         ]
+        self.check_prose_references(cases)
+
+    def test_references_in_enclosed_phrases(self):
+        first = "https://example.org/one"
+        second = "https://example.org/two"
+        apostrophe = "https://example.org/alice's-paper"
+        nested = f"ftp://example.org/?next=({second})"
+        self.check_prose_references([
+            (f"Sources ({first} and {second}).", [first, second]),
+            (f"Sources ({first} and {second})—see the appendix.", [first, second]),
+            (f"See “{first} is the reference” for details.", [first]),
+            (f'Sources "{first} and {second}".', [first, second]),
+            (f"See '{apostrophe}, then {second}'.", [apostrophe, second]),
+            (f"See «the references {first} and {second}».", [first, second]),
+            (f"出典「{first} and {second}」", [first, second]),
+            (f"Sources [{first}, {nested} and {second}].", [first, second]),
+            (f"Sources “{nested} and {first}”.", [first]),
+            (f"See '{first}'/uncertain. Another source is '{second}'.", [second]),
+        ])
+
+    def check_prose_references(self, cases):
         for prose, hrefs in cases:
             nodes = [("p", prose, "literal")]
             documents = {"html": render.render_html("", nodes)}
@@ -123,8 +152,8 @@ class LiteralRenderingTests(unittest.TestCase):
                 with self.subTest(prose=prose, consumer=kind):
                     parser = Links()
                     parser.feed(document)
+                    self.assertEqual(parser.paragraphs, [prose])
                     self.assertEqual(parser.urls, hrefs)
-                    self.assertIn(prose, "".join(parser.text))
 
     def test_doi_less_record_keeps_inert_identifier_in_text_and_builtin_companion(self):
         rows = report._rec_rows({}, [{"title": "Synthetic β", "url": "urn:example:item"}])

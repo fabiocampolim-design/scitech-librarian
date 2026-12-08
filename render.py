@@ -450,9 +450,23 @@ def render_html(title: str, nodes: list, lang: str = "en") -> str:
 
 
 _URI_SCHEME = re.compile(r"(?<![A-Za-z0-9.+-])[A-Za-z][A-Za-z0-9.+-]*:")
+_GROUP_END = {"(": ")", "[": "]", "{": "}", "<": ">"}
 _QUOTE_END = {"'": "'", '"': '"', "‘": "’", "“": "”", "«": "»", "‹": "›",
               "»": "«", "›": "‹", "‚": "‘", "„": "“", "「": "」", "『": "』"}
-_GROUP_END = {"(": ")", "[": "]", "{": "}", "<": ">"}
+_ENCLOSURE_END = {**_GROUP_END, **_QUOTE_END}
+
+
+def _update_enclosures(text, start, stop, enclosures):
+    # Only punctuation outside URI candidates can enclose a prose phrase.
+    for pos in range(start, stop):
+        ch = text[pos]
+        after_word = pos > 0 and text[pos - 1].isalnum()
+        if ch in "'’" and after_word and text[pos + 1:pos + 2].isalnum():
+            continue
+        if enclosures and ch == _ENCLOSURE_END[enclosures[-1]]:
+            enclosures.pop()
+        elif ch in _ENCLOSURE_END and (ch not in "'\"" or not after_word or pos + 1 == stop):
+            enclosures.append(ch)
 
 
 def _quoted_uri_end(text, pos, quote):
@@ -460,17 +474,22 @@ def _quoted_uri_end(text, pos, quote):
     # space, the end of the prose, or another quoted reference. More word
     # characters make the quote part of the URI (as in an author's surname).
     closing = None
+    ambiguous = False
     while pos < len(text) and not text[pos].isspace():
         ch = text[pos]
         if closing is not None:
             if ch in _QUOTE_END and _URI_SCHEME.match(text, pos + 1):
                 break
             if unicodedata.category(ch)[0] not in ("P", "S"):
+                # Punctuation between a possible close and more URI text
+                # leaves the extent unclear unless a later quote closes it.
+                if pos > closing + 1:
+                    ambiguous = True
                 closing = None
         if ch == quote and closing is None:
             closing = pos
         pos += 1
-    return closing if closing is not None else pos
+    return (closing, True) if closing is not None else (pos, not ambiguous)
 
 
 def _bare_uri(text):
@@ -492,23 +511,31 @@ def _bare_uri(text):
 def _prose_uris(text):
     """Yield the span and normalized target of each complete HTTP(S) reference."""
     cursor = 0
+    enclosures = []
     while scheme := _URI_SCHEME.search(text, cursor):
         start = scheme.start()
+        _update_enclosures(text, cursor, start, enclosures)
         before = text[start - 1] if start else " "
-        quote = _QUOTE_END.get(before)
-        group = _GROUP_END.get(before)
+        opening = enclosures[-1] if enclosures else None
+        closing = _ENCLOSURE_END.get(opening)
         end = scheme.end()
-        if quote:
-            end = _quoted_uri_end(text, end, quote)
+        if opening in _QUOTE_END:
+            end, unambiguous = _quoted_uri_end(text, end, closing)
+            if not unambiguous:
+                # An ambiguous close cannot establish quote context for the
+                # next citation. Resume after the entire unclear token.
+                enclosures.pop()
+                cursor = end
+                continue
         else:
             depth = 0
             while end < len(text) and not text[end].isspace():
                 ch = text[end]
-                if ch == group:
+                if ch == closing:
                     if not depth:
                         break
                     depth -= 1
-                elif group and ch == before:
+                elif ch == opening:
                     depth += 1
                 end += 1
         # Advance past the outer token before deciding whether it can be
@@ -517,13 +544,13 @@ def _prose_uris(text):
         raw = text[start:end]
         if any(ch in raw for ch in '<>"'):
             continue
-        if quote or group:
-            if text[end:end + 1] != (quote or group):
-                continue
-        elif before.isspace() or unicodedata.category(before) in {"Ps", "Pi", "Pf", "Pd"}:
-            raw = _bare_uri(raw)
-        else:
+        if not (before == opening or before.isspace()
+                or unicodedata.category(before) in {"Ps", "Pi", "Pf", "Pd"}):
             continue
+        # Whitespace ends a reference even inside a bracketed or quoted
+        # phrase. Preserve URI punctuation inside a directly enclosed target.
+        if before != opening or text[end:end + 1] != closing:
+            raw = _bare_uri(raw)
         target = _http_url(raw)
         if target:
             yield start, start + len(raw), target
