@@ -286,12 +286,12 @@ def _http_url(value):
         return None
 
 
-def _render_cell(cell, escape, link):
+def _render_cell(cell, escape=str, link=None):
     label = escape(_cell_text(cell))
     if isinstance(cell, tuple):
         url = _http_url(cell[2])
         if url:
-            return link(label, url)
+            return link(label, url) if link else label
         if isinstance(cell[2], str) and cell[2] != cell[1]:
             return f"{label} ({escape(cell[2])})"
     return label
@@ -303,7 +303,14 @@ def _md_text(value):
     text = re.sub(r"[\r\n\t\f\v]+", " ", str(value))
     text = re.sub(r"([\\`*\[\]|<>~$^{}#])", r"\\\1", text)
     text = re.sub(r"(?<!\w)_|_(?!\w)", r"\\_", text)
-    return re.sub(r"&(?=#?\w+;)", "&amp;", text)
+    text = re.sub(r"&(?=#?\w+;)", "&amp;", text)
+    # GFM creates links from bare emails, scheme URLs and www hostnames even
+    # without link markup. Character references preserve their visible text.
+    return re.sub(r":(?=//)|(?<=www)\.|@(?=[\w-]+\.[\w-])", lambda m: f"&#{ord(m[0])};", text, flags=re.IGNORECASE)
+
+
+def _md_link(label, url):
+    return f"[{label}]({html.escape(url, quote=False)})"
 
 
 def _md_code(text):
@@ -316,7 +323,7 @@ def _md_prose(text, literal=False):
     # Legacy paragraphs can contain authored inline code. Bibliographic
     # paragraphs bypass that convention, including backticks in abstracts.
     parts = [text] if literal else re.split(r"(`[^`\r\n]+`)", text)
-    escaped = "".join(part if i % 2 else _md_text(part)
+    escaped = "".join(part if i % 2 else _inline_links(part, _md_text, _md_link)
                       for i, part in enumerate(parts)).strip()
     return re.sub(r"^([-+=:%])|^(\d+)([.)])(?=\s)", lambda m: (
         "\\" + m[1] if m[1] else m[2] + "\\" + m[3]), escaped)
@@ -336,14 +343,10 @@ def render_md(title: str, nodes: list) -> str:
         elif k == "code":
             out.append(_md_code(nd[1]))
         elif k == "table":
-            def esc(cell):
-                return _render_cell(cell, _md_text,
-                                    lambda label, url: f"[{label}]({html.escape(url, quote=False)})")
-
             out.append("| " + " | ".join(map(_md_text, nd[1])) + " |")
             out.append("|" + "---|" * len(nd[1]))
             for row in nd[2]:
-                out.append("| " + " | ".join(esc(c) for c in row) + " |")
+                out.append("| " + " | ".join(_render_cell(c, _md_text, _md_link) for c in row) + " |")
             out.append("")
         elif k == "prisma":
             out.append(_md_code(_ascii_flow(nd[1])))
@@ -380,7 +383,7 @@ def render_txt(title: str, nodes: list, width: int = 88) -> str:
 
 
 def _txt_table(headers, rows, width) -> str:
-    cells = [[_cell_text(c) for c in r] for r in rows]
+    cells = [[_render_cell(c) for c in r] for r in rows]
     ncol = len(headers)
     widths = [max([len(headers[i])] + [len(r[i]) for r in cells if i < len(r)]) for i in range(ncol)]
     while sum(widths) + 3 * (ncol - 1) > width and max(widths) > 12:
@@ -445,27 +448,39 @@ def render_html(title: str, nodes: list, lang: str = "en") -> str:
     return "\n".join(out)
 
 
-def _html_inline(text: str, literal=False) -> str:
-    def linkify(part):
-        out = []
-        end = 0
-        for match in re.finditer(r"""https?://[^\s<>"']+""", part, re.IGNORECASE):
-            raw = match[0].rstrip(".,;:!?")
-            if raw.endswith(")"):
-                unmatched = max(0, raw.count(")") - raw.count("("))
-                raw = raw[:max(len(raw.rstrip(")")), len(raw) - unmatched)]
-            url = _http_url(raw)
-            if url:
-                out.extend((html.escape(part[end:match.start()]),
-                            f'<a href="{html.escape(url)}">{html.escape(raw)}</a>'))
-                end = match.start() + len(raw)
-        out.append(html.escape(part[end:]))
-        return "".join(out)
+def _inline_links(text, escape, link):
+    out = []
+    end = 0
+    for match in re.finditer(r"""https?://[^\s<>"']+""", text, re.IGNORECASE):
+        raw = match[0]
+        # Remove excess enclosing delimiters without removing balanced path
+        # delimiters or IPv6 authority brackets. A citation may end in ")]".
+        excess = {close: raw.count(close) - raw.count(opening)
+                  for opening, close in (("(", ")"), ("[", "]"), ("{", "}"))}
+        stop = len(raw)
+        while stop:
+            last = raw[stop - 1]
+            if excess.get(last, 0) > 0:
+                excess[last] -= 1
+            elif last not in ".,;:!?":
+                break
+            stop -= 1
+        raw = raw[:stop]
+        url = _http_url(raw)
+        if url:
+            out.extend((escape(text[end:match.start()]), link(escape(raw), url)))
+            end = match.start() + len(raw)
+    out.append(escape(text[end:]))
+    return "".join(out)
 
-    if literal:
-        return linkify(text)
-    return "".join(f"<code>{html.escape(part[1:-1])}</code>" if i % 2 else linkify(part)
-                   for i, part in enumerate(re.split(r"(`[^`\r\n]+`)", text)))
+
+def _html_inline(text: str, literal=False) -> str:
+    def link(label, url):
+        return f'<a href="{html.escape(url)}">{label}</a>'
+
+    parts = [text] if literal else re.split(r"(`[^`\r\n]+`)", text)
+    return "".join(f"<code>{html.escape(part[1:-1])}</code>" if i % 2
+                   else _inline_links(part, html.escape, link) for i, part in enumerate(parts))
 
 
 _TEX_ESC = {"\\": r"\textbackslash{}", "&": r"\&", "%": r"\%", "$": r"\$", "#": r"\#",

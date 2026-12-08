@@ -13,6 +13,11 @@ sys.path.insert(0, str(ROOT))
 import project
 import report
 
+if __package__:
+    from .report_assertions import diagnostic_text
+else:
+    from report_assertions import diagnostic_text
+
 
 def save(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -198,6 +203,7 @@ class ReportingTests(unittest.TestCase):
         self.assertEqual(before, {f: f.read_bytes() for f in run.rglob("*.json")})
 
     def test_malformed_search_metadata_is_identified_in_a_project_draft(self):
+        self.root = self.root / "review_[evidence]_"
         run = self.archive("20260101T000000", {"Q": {"ads": 4}})
         save(run / "meta.json", {"blocks": "wrong", "backends": ["ads"]})
         result = self.cli(run)
@@ -207,7 +213,7 @@ class ReportingTests(unittest.TestCase):
         draft = self.cli("--project")
         self.assertEqual(0, draft.returncode, draft.stderr)
         text = next(self.root.glob("reports/*/report.md")).read_text(encoding="utf-8")
-        self.assertIn(str(run / "meta.json"), text)
+        self.assertIn(str(run / "meta.json"), diagnostic_text(text))
 
     def test_old_negative_citations_read_as_unknown_without_modifying_archives(self):
         bad = dict(paper("A", "ads"), cited_by=-1)
@@ -263,6 +269,7 @@ class ReportingTests(unittest.TestCase):
         self.assertIn("verify", " ".join(report.diagnostics(data)).lower())
 
     def test_damaged_history_is_reported_without_speculative_discoveries(self):
+        self.root = self.root / "review_[evidence]_"
         run = self.archive("20260101T000000", {"Q": {"ads": 1}}, paper("Q", "ads"))
         self.archive("20260201T000000", {"Q": {"ads": 1}}, paper("Q", "ads"))
         bad = run / "records" / "Q_ads.json"
@@ -270,7 +277,7 @@ class ReportingTests(unittest.TestCase):
         result = self.cli("--project", "--diff", "--since", "2026-02-01")
         self.assertEqual(0, result.returncode, result.stderr)
         text = next(self.root.glob("reports/*/report.md")).read_text(encoding="utf-8")
-        self.assertIn(str(bad), text)
+        self.assertIn(str(bad), diagnostic_text(text))
         self.assertIn("| Total | 1 | 1 | 1 | 1 | -- |", text)
         self.assertEqual("[", bad.read_text())
 

@@ -9,12 +9,17 @@ import unittest
 from unittest.mock import patch
 
 import render
+import report
 
 
 class Links(HTMLParser):
     def __init__(self):
         super().__init__()
         self.urls = []
+        self.text = []
+
+    def handle_data(self, data):
+        self.text.append(data)
 
     def handle_starttag(self, tag, attrs):
         if tag == "a":
@@ -40,6 +45,41 @@ class LiteralRenderingTests(unittest.TestCase):
         for document in (md, tex, render.render_html("", nodes)):
             self.assertIn("Local reference", document)
             self.assertIn("local:example", document)
+
+    @unittest.skipUnless(shutil.which("pandoc"), "optional Markdown consumer")
+    def test_gfm_keeps_rejected_labels_and_targets_visible_without_links(self):
+        rows = [[("link", "reader@example.org", "ftp://example.org/ref")],
+                [("link", "www.example.org", "mailto:reader@example.org")],
+                [("link", "https://example.org/label", "www.example.org")],
+                [("link", "Citation", "https://example.org/?a=1&b=2")]]
+        nodes = [("table", ["Reference"], rows),
+                 ("p", "Authors: editor@example.org. See https://example.org/paper.", "literal")]
+        result = subprocess.run(["pandoc", "-f", "gfm", "-t", "html"], input=render.render_md("", nodes),
+                                check=True, text=True, capture_output=True)
+        parser = Links()
+        parser.feed(result.stdout)
+        self.assertEqual(parser.urls, ["https://example.org/?a=1&b=2", "https://example.org/paper"])
+        for text in ("reader@example.org (ftp://example.org/ref)", "www.example.org (mailto:reader@example.org)",
+                     "https://example.org/label (www.example.org)", "Authors: editor@example.org."):
+            self.assertIn(text, "".join(parser.text))
+
+    def test_doi_less_record_keeps_inert_identifier_in_text_and_builtin_companion(self):
+        rows = report._rec_rows({}, [{"title": "Synthetic β", "url": "urn:example:item"}])
+        text = render.render_txt("", [("table", report.REC_HDR, rows)])
+        self.assertIn("urn:example:item", text)
+        with tempfile.TemporaryDirectory() as temp:
+            pdf = Path(temp) / "report.pdf"
+            render._pdf_builtin(text, pdf)
+            self.assertIn(b"urn:example:item", pdf.read_bytes())
+            self.assertEqual(pdf.with_suffix(".txt").read_text(encoding="utf-8"), text)
+
+    def test_html_bracketed_url_preserves_ipv6_and_adjacent_punctuation(self):
+        nodes = [("p", "See [(https://[2001:db8::1]/item[x]?a=1&b=2)].")]
+        parser = Links()
+        parser.feed(render.render_html("", nodes))
+        self.assertEqual(parser.urls, ["https://[2001:db8::1]/item%5Bx%5D?a=1&b=2"])
+        self.assertIn("https://[2001:db8::1]/item[x]?a=1&b=2", parser.text)
+        self.assertIn(")].", parser.text)
 
     def test_tex_target_encodes_literal_delimiters(self):
         nodes = [("table", ["source"], [[("link", "Source", r"https://example.org/{sample}\note")]])]
