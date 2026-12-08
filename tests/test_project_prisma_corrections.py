@@ -542,3 +542,87 @@ class ReportPopulationTests(unittest.TestCase):
             self.assertNotIn("independent search", oa)
             self.assertIn("project.py oa", oa)
             self.assertIn("retry", oa)
+
+    def test_damaged_scope_checks_full_declarations_and_partial_call_evidence(self):
+        import test_project_retries as fixtures
+        archive = fixtures.ProjectRetryTests()
+        archive.out = self.root
+        healthy = archive.attempt(fixtures.FIRST, {"A": (2, [])})
+        damaged = archive.attempt(fixtures.SECOND, {"B": (0, []), "C": (0, [])}, backend="ads")
+        bad_meta = dict(json.loads((damaged / "meta.json").read_text()), exploratory="uncertain")
+        unreadable = "["
+        state = {"status": "complete"}
+        call = {"reported_hits": 0, "retrieved": 0}
+        attempt_a = {"A": {"ads": call}}
+        cases = [
+            ("state selection", "state.json", dict(state, blocks=["A"], backends=["ads"])),
+            ("manifest summary", "meta.json", dict(bad_meta, acquisition=attempt_a)),
+            ("saved summary", "acquisition.json", attempt_a),
+            ("failed call", "errors.json", {"A": {"ads": {"kind": "network"}}}),
+            ("state query selection", "state.json", dict(state, inputs={"queries": {"A": {"ads": "x"}}})),
+            ("incomplete full selection", "state.json", dict(state, blocks=["B"])),
+            ("state input blocks", "state.json", dict(state, inputs={"blocks": {"A": {}}})),
+            ("state input providers", "state.json", dict(state, inputs={"backends": {"crossref": {}}})),
+            ("malformed state input matrix", "state.json", dict(state, inputs={"queries": {"B": ["ads"]}})),
+            ("state last call", "state.json", dict(state, last_started=["A", "ads"])),
+            ("manifest last call", "meta.json", dict(bad_meta, last_started=["A", "ads"])),
+            ("state backend limits", "state.json", dict(state, effective_limits={"crossref": 6})),
+            ("saved record index", "meta.json", dict(bad_meta, record_files={"A_ads.json": 0})),
+            ("manifest backend configuration", "meta.json", dict(bad_meta, backend_config={"crossref": {}})),
+            ("malformed attempt map", "acquisition.json", {"B": ["ads"]}),
+            ("record file", "records/A_ads.json", []),
+            ("per-call export name", "ris/A_ads.ris", []),
+            ("checkpoint directory", "pages/A_ads/000001.json", {"block": "A", "backend": "ads", "rows": []}),
+            ("checkpoint declaration", "pages/B_ads/000001.json", {"block": "A", "backend": "ads", "rows": []}),
+            ("record declaration", "records/B_ads.json", [{"title": "X", "block": "A", "backend": "ads"}]),
+            ("removed record", "junk.json", [{"title": "X", "block": "A", "backend": "ads"}]),
+            ("OA target subset", "oa.json", {"blocks": ["A"]}),
+            ("checkpoint row scope", "pages/B_ads/000001.json", {
+                "block": "B", "backend": "ads", "rows": [{"block": "A", "backend": "ads"}]}),
+            ("combined record blocks", "all_records.json", [{"title": "X", "block": "B", "blocks": ["B", "A"]}]),
+        ]
+        (damaged / "meta.json").write_text(unreadable)
+
+        def selected():
+            d = report.apply_filters(report.load_project(self.root), blocks=["A"])
+            return d, {k: v for k, _, v in report._prisma_s_rows(d, report.stats(d))}
+
+        for name, filename, value in cases:
+            with self.subTest(projection=name):
+                path = damaged / filename
+                before = path.read_bytes() if path.exists() else None
+                project.write_json(path, value)
+                evidence = path.read_bytes()
+                try:
+                    d, items = selected()
+                    self.assertIn(damaged.name + ": not recorded", items["9"])
+                    self.assertIn(healthy.name + ": record download capped at 600", items["9"])
+                    self.assertIn("2 selected run archive(s)", items["12"])
+                    self.assertIn(damaged.name, items["12"])
+                    member = next(m for m in d["members"] if m["id"] == damaged.name)
+                    self.assertIsNone(member["archived_call_scope"])
+                    if name == "state selection":
+                        report.write_reports(d=d, formats=["txt"], quiet=True)
+                        snap = json.loads(next(self.root.glob("audit/reports/*/snapshot.json")).read_text())
+                        frozen = json.loads((self.root / "audit/blobs" / snap["inputs_sha256"]).read_text())
+                        self.assertIsNone(frozen["acquisitions"]["runs/" + damaged.name]["archived_call_scope"])
+                    self.assertEqual(path.read_bytes(), evidence)
+                finally:
+                    if before is None:
+                        path.unlink()
+                        if path.parent.parent == damaged / "pages":
+                            path.parent.rmdir()
+                    else:
+                        path.write_bytes(before)
+        # Checkpoints report attempted calls only. They can lack another planned call.
+        inputs = {key: json.loads((damaged / (key + ".json")).read_text()) for key in ("blocks", "backends", "queries")}
+        project.write_json(damaged / "state.json", dict(state, blocks=["C", "B"], backends=["ads"],
+                           inputs=inputs, last_started=["B", "ads"], effective_limits={"ads": 600}))
+        project.write_json(damaged / "pages/B_ads/000001.json", {
+            "block": "B", "backend": "ads", "rows": [], "response": {"block": "A", "backend": "crossref"}})
+        project.write_json(damaged / "acquisition.json", {"B": {"ads": call}})
+        project.write_json(damaged / "errors.json", {"C": {}})
+        project.write_json(damaged / "meta.json", dict(bad_meta, acquisition={"C": {"ads": call}}))
+        _, items = selected()
+        self.assertNotIn(damaged.name, items["9"] + items["12"])
+        self.assertIn("1 run(s) combined", items["12"])

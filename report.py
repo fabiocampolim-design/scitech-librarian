@@ -773,38 +773,121 @@ def _draft_read(member, section, read, fallback, *args, **kwargs):
         return fallback
 
 
+def _scope_names(values, expected, shape, *, complete):
+    if not isinstance(values, shape) or not all(isinstance(v, str) for v in values):
+        return False
+    keys = set(values)
+    return len(keys) == len(values) and (keys == expected if complete else keys <= expected)
+
+
+def _scope_calls(calls, blocks, backends, *, complete):
+    """A query matrix declares every pair. An attempted-call map can omit unstarted calls."""
+    return (_scope_names(calls, blocks, dict, complete=complete)
+            and all(_scope_names(row, backends, dict, complete=complete) for row in calls.values()))
+
+
+def _matches_run_declarations(saved, blocks, backends, stems):
+    for field, names, shape, complete in (
+            ("blocks", blocks, list, True), ("backends", backends, list, True),
+            ("effective_limits", backends, dict, True), ("backend_config", backends, dict, True),
+            ("pdf_blocks", blocks, list, False), ("record_files", {s + ".json" for s in stems}, dict, False)):
+        if field in saved and not _scope_names(saved[field], names, shape, complete=complete):
+            return False
+    last = saved.get("last_started")
+    if last is not None and not (isinstance(last, list) and len(last) == 2 and all(isinstance(k, str) for k in last)
+                                 and last[0] in blocks and last[1] in backends):
+        return False
+    inputs = saved.get("inputs", {})
+    if not isinstance(inputs, dict):
+        return False
+    for field, names in (("blocks", blocks), ("backends", backends)):
+        if field in inputs and not _scope_names(inputs[field], names, dict, complete=True):
+            return False
+    return (("queries" not in inputs or _scope_calls(inputs["queries"], blocks, backends, complete=True))
+            and _scope_calls(saved.get("acquisition", {}), blocks, backends, complete=False))
+
+
+def _stored_call_scope(run, stems, blocks, backends):
+    """Compare saved call identifiers and normalized row labels with the planned pairs."""
+    def matches(row, block_names, backend_names):
+        return (isinstance(row, dict)
+                and ("block" not in row or isinstance(row["block"], str) and row["block"] in block_names)
+                and ("backend" not in row or isinstance(row["backend"], str) and row["backend"] in backend_names))
+
+    for name in ("junk", "all_records"):
+        if any(not matches(r, blocks, backends) or
+               ("blocks" in r and not _scope_names(r["blocks"], blocks, list, complete=False))
+               for r in _json(run / (name + ".json"), [])):
+            return False
+    exports = run / "ris"
+    if exports.exists() and any(file.is_symlink() or file.stem not in stems
+                                for file in exports.iterdir() if file.suffix == ".ris"):
+        return False
+    records = run / "records"
+    for file in records.iterdir() if records.exists() else ():
+        if file.suffix != ".json":
+            continue
+        if file.is_symlink() or file.stem not in stems:
+            return False
+        block, backend = stems[file.stem]
+        if not all(matches(row, {block}, {backend}) for row in _json(file, [], required=True)):
+            return False
+    pages = run / "pages"
+    for folder in pages.iterdir() if pages.exists() else ():
+        if folder.is_symlink() or not folder.is_dir() or folder.name not in stems:
+            return False
+        block, backend = stems[folder.name]
+        for file in folder.iterdir():
+            if file.suffix != ".json":
+                continue
+            if file.is_symlink():
+                return False
+            page = _json(file, {}, required=True)
+            rows = page.get("rows", [])
+            if (not matches(page, {block}, {backend}) or not isinstance(rows, list)
+                    or not all(matches(row, {block}, {backend}) for row in rows)):
+                return False
+    return True
+
+
 def _corroborated_run_scope(run):
-    """Recover only the planned call scope when independent archive files agree."""
-    files = ("meta", "blocks", "backends", "queries", "counts")
-    if run.is_symlink() or any((run / (name + ".json")).is_symlink() for name in files):
+    """Certify disjoint calls only if the plan and all surviving scope projections agree."""
+    names = ("meta", "state", "blocks", "backends", "queries", "counts", "acquisition", "errors", "junk", "all_records", "oa")
+    projections = ["records", "pages", "ris"] + [name + ".json" for name in names]
+    if run.is_symlink() or any((run / name).is_symlink() for name in projections):
         return None
-    try:
-        blocks = _run_map(run, "blocks", True)
-        definitions = _json(run / "backends.json", {}, required=True)
-        queries = _run_map(run, "queries", True)
-        counts = _run_map(run, "counts", True)
-    except (OSError, ValueError):
-        return None
-    if (not blocks or not definitions or set(queries) != set(blocks) or set(counts) != set(blocks)
-            or not all(isinstance(config, dict) for config in definitions.values())):
-        return None
-    # A readable manifest can have a damaged field unrelated to source selection.
-    # Its surviving block/provider declarations must also agree with this scope.
+    # Manifest damage can coexist with independent plan files. Use every readable
+    # declaration from the manifest, without supplying any missing settings.
     try:
         meta = _json(run / "meta.json", {})
     except (OSError, ValueError):
         meta = {}
-    for name, archived in (("blocks", blocks), ("backends", definitions)):
-        if name in meta:
-            declared = meta[name]
-            if (not isinstance(declared, list) or not all(isinstance(v, str) for v in declared)
-                    or len(declared) != len(archived) or set(declared) != set(archived)):
-                return None
-    for block in blocks:
-        if (queries[block].keys() != definitions.keys() or counts[block].keys() != definitions.keys()
-                or not all(query.strip() for query in queries[block].values())):
+    try:
+        block_map = _run_map(run, "blocks", True)
+        definitions = _json(run / "backends.json", {}, required=True)
+        blocks, backends = set(block_map), set(definitions)
+        queries = _run_map(run, "queries", True)
+        counts = _run_map(run, "counts", True)
+        if (not blocks or not backends or not all(isinstance(config, dict) for config in definitions.values())
+                or not _scope_calls(queries, blocks, backends, complete=True)
+                or not _scope_calls(counts, blocks, backends, complete=True)
+                or not all(query.strip() for row in queries.values() for query in row.values())):
             return None
-    return [[block, backend] for block in blocks for backend in definitions]
+        stems = {f"{block}_{backend}": (block, backend) for block in block_map for backend in definitions}
+        state = _json(run / "state.json", {})
+        if len(stems) != len(blocks) * len(backends) or not all(
+                _matches_run_declarations(saved, blocks, backends, stems) for saved in (state, meta)):
+            return None
+        for name in ("errors", "acquisition"):
+            if not _scope_calls(_run_map(run, name, False), blocks, backends, complete=False):
+                return None
+        oa = _json(run / "oa.json", {})
+        if ("blocks" in oa and not _scope_names(oa["blocks"], blocks, list, complete=False)
+                or not _stored_call_scope(run, stems, blocks, backends)):
+            return None
+    except (OSError, ValueError):
+        return None
+    return [list(pair) for pair in stems.values()]
 
 
 def _missing_records(member, blocks=None, backends=None):
