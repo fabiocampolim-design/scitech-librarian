@@ -364,9 +364,14 @@ class ConcurrentPacingTests(unittest.TestCase):
         code = """import io,sys,time
 sys.path.insert(0,sys.argv[1])
 import librarian
-def transport(request,**kwargs):
- print(time.monotonic(),flush=True)
- return io.BytesIO(b'ok')
+def transport(request, **kwargs):
+    # Python 3.9 on macOS gives time.monotonic() a process-local origin.
+    if hasattr(time, 'CLOCK_MONOTONIC') and hasattr(time, 'clock_gettime'):
+        start = time.clock_gettime(time.CLOCK_MONOTONIC)
+    else:
+        start = time.monotonic()
+    print(start, flush=True)
+    return io.BytesIO(b'ok')
 librarian._open_http=transport
 librarian._get('https://api.semanticscholar.org/graph/v1/paper/'+sys.argv[2])
 """
