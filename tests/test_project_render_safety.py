@@ -67,6 +67,15 @@ class LiteralRenderingTests(unittest.TestCase):
         for tag in ("RawInline", "RawBlock", "Link", "Emph"):
             self.assertNotIn(f'"t":"{tag}"', result.stdout.replace(" ", ""))
 
+    @unittest.skipUnless(shutil.which("pandoc"), "optional Markdown consumer")
+    def test_consumer_sees_exact_diagnostic_paths(self):
+        paths = ["/tmp/draft_[evidence]_/records/A_ads.json", r"C:\review\_draft_\[records]\A_ads.json"]
+        nodes = [("h", 2, "Diagnostics"), ("ul", [f"Unreadable evidence at {p}" for p in paths], "literal")]
+        result = subprocess.run(["pandoc", "-f", "gfm", "-t", "plain", "--wrap=none"],
+                                input=render.render_md("", nodes), check=True, text=True, capture_output=True)
+        for path in paths:
+            self.assertIn("Unreadable evidence at " + path, result.stdout)
+
     def test_tex_diagnostic_terminator_and_multiline_heading_stay_literal(self):
         nodes = [("h", 2, "A\n\nB"), ("code", "first\n" + r"\end{Verbatim}" + "\nlast")]
         tex = render.render_tex("", nodes)

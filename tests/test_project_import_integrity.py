@@ -15,6 +15,11 @@ import librarian
 import project
 import report
 
+if __package__:
+    from .report_assertions import diagnostic_text
+else:
+    from report_assertions import diagnostic_text
+
 
 class ImportIntegrityTests(unittest.TestCase):
     def setUp(self):
@@ -28,6 +33,7 @@ class ImportIntegrityTests(unittest.TestCase):
                                "--outdir", str(self.out)], input=stdin, capture_output=True, text=True)
 
     def test_changed_parsed_doi_is_withheld_from_reports_and_oa(self):
+        self.out = self.root / "review_[archive]_"
         source = self.root / "export.ris"
         source.write_text("TY  - JOUR\nTI  - Fixture\nDO  - 10.1234/original\nER  -\n")
         imported = project.ingest(self.out, [source], method="database", reported_hits=17)
@@ -48,7 +54,7 @@ class ImportIntegrityTests(unittest.TestCase):
                 result = self.cli("report.py", "--project", "--level", "full", "--out", dest)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 md = (dest / "report.md").read_text(encoding="utf-8")
-                self.assertIn(str(parsed), md)
+                self.assertIn(str(parsed), diagnostic_text(md))
                 self.assertNotIn("10.1234/altered", md)
                 self.assertIn("| Records identified from databases | 17 |", md)
                 self.assertIn("| Records retrieved (downloaded / ingested) | -- |", md)

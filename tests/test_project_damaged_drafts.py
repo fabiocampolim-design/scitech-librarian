@@ -10,12 +10,17 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import project
 
+if __package__:
+    from .report_assertions import diagnostic_text
+else:
+    from report_assertions import diagnostic_text
+
 
 class DamagedDraftTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name).resolve()
+        self.root = Path(temp.name).resolve() / "draft_[evidence]_"
 
     def archive(self, stamp, title):
         run = self.root / "runs" / stamp
@@ -39,7 +44,7 @@ class DamagedDraftTests(unittest.TestCase):
         self.archive("20260201T000000", "later")
         project.write_json(self.root / "project.json", {"exclude": [jan.name]})
         md = self.cli("--since", "2026-02-01", "--diff")
-        self.assertIn(str(bad), md)
+        self.assertIn(str(bad), diagnostic_text(md))
         self.assertIn("| Total | 7 | 7 | 1 | 1 | -- |", md)
         self.assertIn("later", md)
         self.assertNotIn("#### later\n", md)
@@ -72,7 +77,7 @@ class DamagedDraftTests(unittest.TestCase):
         project.write_json(bad.parent / "records.json", [])
         bad.write_text("[")
         md = self.cli("--sources", "auto", "--since", "2026-02-01", "--diff")
-        self.assertIn(str(bad), md)
+        self.assertIn(str(bad), diagnostic_text(md))
         self.assertIn("| Total | 7 | 7 | 1 | 1 | -- |", md)
         self.assertIn("later", md)
         with self.assertRaises(ValueError):
@@ -85,7 +90,7 @@ class DamagedDraftTests(unittest.TestCase):
         self.assertIn("#### intact", md)
         self.assertIn("| Records retrieved (downloaded / ingested) | 1 |", md)
         self.assertIn("| Records identified from databases | -- |", md)
-        self.assertIn(str(run / "counts.json"), md)
+        self.assertIn(str(run / "counts.json"), diagnostic_text(md))
 
     def test_unusable_search_settings_preserve_verified_data_and_unknown_mode(self):
         run = self.archive("20260101T000000", "intact")
@@ -94,7 +99,7 @@ class DamagedDraftTests(unittest.TestCase):
                 project.write_json(run / "meta.json", invalid)
                 md = self.cli()
                 self.assertIn("#### intact", md)
-                self.assertIn(str(run / "meta.json"), md)
+                self.assertIn(str(run / "meta.json"), diagnostic_text(md))
                 self.assertIn("| Mode | not recorded |", md)
                 self.assertIn("| Records screened | -- |", md)
                 self.assertIn("| Records retrieved (downloaded / ingested) | 1 |", md)
@@ -108,14 +113,14 @@ class DamagedDraftTests(unittest.TestCase):
         self.assertIn("| Records retrieved (downloaded / ingested) | -- |", all_blocks)
         unaffected = self.cli("--blocks", "A")
         self.assertIn("| Records retrieved (downloaded / ingested) | 1 |", unaffected)
-        self.assertIn(str(bad), unaffected)
+        self.assertIn(str(bad), diagnostic_text(unaffected))
 
     def test_damaged_project_screening_form_keeps_acquisition_results(self):
         self.archive("20260101T000000", "intact")
         form = self.root / "screening.json"
         form.write_text("{")
         md = self.cli()
-        self.assertIn(str(form), md)
+        self.assertIn(str(form), diagnostic_text(md))
         self.assertIn("| Records screened | -- |", md)
         self.assertIn("| Records retrieved (downloaded / ingested) | 1 |", md)
 
