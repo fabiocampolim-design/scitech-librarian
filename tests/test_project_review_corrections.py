@@ -661,3 +661,57 @@ class ReviewCorrections(unittest.TestCase):
         src = json.loads((self.data / "manual" / last / "source.json").read_bytes())
         self.assertEqual(src.get("search_date"), "2024-03-04")
         self.assertIsNone(src.get("reported_hits"))
+
+    def cli_export(self, title, *options):
+        path = self.root / "batch.json"
+        path.write_text(json.dumps([{"title": title}]))
+        folder = self.data / "manual"
+        before = set(folder.glob("*/source.json"))
+        self.cli("ingest", str(path), *options)
+        new, = set(folder.glob("*/source.json")) - before
+        return json.loads(new.read_bytes())
+
+    def test_blank_ordinary_batch_date_yields_to_explicitly_linked_dated_correction(self):
+        root = self.cli_export("Root", "--method", "database", "--reported-hits", "11")["import_id"]
+        batch = self.cli_export("Batch", "--same-search-as", root, "--reported-hits", "11")
+        self.assertEqual(batch["search_date"], "")
+        dated = self.cli_export("Correction", "--supersedes", root, "--search-date", "2024-02-03")["import_id"]
+        prior = {p: p.read_bytes() for p in (self.data / "manual").glob("*/source.json")}
+        for extra, expected in (([], "2024-02-03"), (["--search-date", "2025-05-01"], "2025-05-01"),
+                                (["--search-date", ""], "")):
+            revision = self.cli_export("Revision", "--same-search-as", dated, "--supersedes", batch["import_id"], *extra)
+            self.assertEqual((revision["search_date"], revision["reported_hits"]), (expected, 11))
+            self.assertEqual((revision["search_id"], revision["same_search_as"], revision["supersedes"]),
+                             (root, dated, batch["import_id"]))
+        self.assertEqual({p: p.read_bytes() for p in prior}, prior)
+
+    def test_dual_links_preserve_withdrawal_on_the_selected_search_lineage(self):
+        root = self.cli_export("Root", "--method", "database", "--reported-hits", "11",
+                               "--search-date", "2020-01-01")["import_id"]
+        batch = self.cli_export("Batch", "--same-search-as", root, "--reported-hits", "5")
+        withdrawn = self.cli_export("Withdrawal", "--supersedes", root, "--search-date", "")
+        local = self.cli_export("Later batch", "--same-search-as", withdrawn["import_id"], "--search-date", "2026-01-01")
+        for extra, expected in (([], ""), (["--search-date", "2025-05-01"], "2025-05-01")):
+            revision = self.cli_export("Revision", "--same-search-as", local["import_id"],
+                                       "--supersedes", batch["import_id"], *extra)
+            self.assertEqual((revision["search_date"], revision["reported_hits"]), (expected, 5))
+            self.assertEqual((revision["search_id"], revision["same_search_as"], revision["supersedes"]),
+                             (root, local["import_id"], batch["import_id"]))
+
+        prior_withdrawal = self.cli_export("Revise withdrawal", "--supersedes", withdrawn["import_id"],
+                                           "--same-search-as", root)
+        self.assertEqual((prior_withdrawal["search_date"], prior_withdrawal["reported_hits"]), ("", 11))
+
+    def test_dual_links_select_corrected_date_over_prior_batch_date(self):
+        root = self.cli_export("Root", "--method", "database", "--reported-hits", "11",
+                               "--search-date", "2020-01-01")["import_id"]
+        batch = self.cli_export("Batch", "--same-search-as", root, "--reported-hits", "7",
+                                "--search-date", "2021-01-01")["import_id"]
+        correction = self.cli_export("Correction", "--supersedes", root, "--search-date", "2024-02-03")["import_id"]
+        for selected, expected in ((correction, "2024-02-03"), (root, "2021-01-01")):
+            revision = self.cli_export("Revision", "--same-search-as", selected, "--supersedes", batch)
+            self.assertEqual((revision["search_date"], revision["reported_hits"]), (expected, 7))
+            self.assertEqual((revision["search_id"], revision["same_search_as"], revision["supersedes"]),
+                             (root, selected, batch))
+        plain = self.cli_export("Plain revision", "--supersedes", batch)
+        self.assertEqual((plain["search_date"], plain["reported_hits"]), ("2021-01-01", 7))

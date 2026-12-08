@@ -787,10 +787,15 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
     if reported_hits is _UNSET and method == "database":
         reported_hits = previous.get("reported_hits", _UNSET)
     if search_date is None:
-        # A correction can explicitly withdraw a date. A later export's own date
-        # cannot establish the search date that the reviewer left unknown.
-        fallback = "" if defaults.get("supersedes") else search_source.get("search_date", "")
-        search_date = previous.get("search_date", defaults.get("search_date") or fallback)
+        # Keep the selected correction's dated or undated snapshot. An ordinary
+        # batch can store a blank alongside its observed hits without correcting the date.
+        if defaults.get("supersedes"):
+            search_date = defaults.get("search_date", "")
+        elif previous.get("supersedes"):
+            search_date = previous.get("search_date", "")
+        else:
+            search_date = (previous.get("search_date") or defaults.get("search_date")
+                           or search_source.get("search_date", ""))
     if origin is None:
         origin = previous.get("origin", "")
     if acquisition_id is None:
