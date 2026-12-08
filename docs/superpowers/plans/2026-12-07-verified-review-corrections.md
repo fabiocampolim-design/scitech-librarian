@@ -263,6 +263,9 @@ Ignore standard private config/review/query/export names with explicit shipped-e
 ### Task 10: Guides, samples and final integration
 
 **Files:**
+- Modify/create: `render.py`
+- Modify/create: `tests/test_project_render_safety.py`
+- Modify/create: `tests/test_project_report_receipts.py`
 - Modify/create: `AGENTS.md`
 - Modify/create: `SKILL.md`
 - Modify/create: `CHANGELOG.md`
@@ -281,9 +284,11 @@ Ignore standard private config/review/query/export names with explicit shipped-e
 - Consumes: existing CLI/module interfaces and the spec contracts; prior tasks retain backwards-compatible archive readers.
 - Produces: the corrected behavior below, with public interfaces and any new fields documented in the task report for later consumers.
 
-**Findings:** D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, R21, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T13, T14, S11, S12, C13, J15.
+**Findings:** R8, R16, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, R21, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T13, T14, S11, S12, C13, J15.
 
 **Required behavior and acceptance cases:**
+
+Resolve the carried mixed-quote prose boundary gap so an unsupported outer reference cannot expose its nested HTTP(S) spelling. Preserve complete explicit URL fields and all prior rendering regressions. Document ambiguous free-prose quotation rather than inventing an author intent. Capture expected fallback warnings in tests without suppressing product warnings. These integration follow-ups do not reopen the bounded Task1 review loop.
 
 Document changed contracts and migration in allfive guides and machine instructions, including source scopes, attribution, credential destinations, local PDF optin, receipt/Unicode files, recovery and timing. Preserve dated historical facts; root updates private handoff/currentverification locally and neverpublishesprivatepathnotes. Fix knownanchors and provider credential table; preserve accurate historical CORE/quartile explanations. Regenerate shareable sample reports offline from existing CC0 archives without changing original acquisition evidence or source version. Distinguish current renderer from archived acquisition revision, preserve unknown screening and corrected figures, refresh screenshots and language digests/builds. Add targeted tests for demonstrated gaps, retain real concurrency and childprocess coverage; do not rewrite tests to improve parent-only percentages or hide privatecomparison skips. Verify labelled boxes and output files, full3.9/3.13suite/lint/whitespace, inspect generateddocs/samples, freshwholebranchreview, scanpublictree/newhistoryandvalidateprivate guard. Root integrates locally, commits/publishes authorizedsoftware and verifies6nativeCIjobs. Qualify pendingprovider/live/native-contention evidence explicitly.
 
