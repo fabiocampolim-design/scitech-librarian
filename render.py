@@ -454,6 +454,7 @@ _GROUP_END = {"(": ")", "[": "]", "{": "}", "<": ">"}
 _QUOTE_END = {"'": "'", '"': '"', "‘": "’", "“": "”", "«": "»", "‹": "›",
               "»": "«", "›": "‹", "‚": "‘", "„": "“", "「": "」", "『": "』"}
 _ENCLOSURE_END = {**_GROUP_END, **_QUOTE_END}
+_APOSTROPHES = {"'", "’"}
 
 
 def _update_enclosures(text, start, stop, enclosures):
@@ -461,7 +462,7 @@ def _update_enclosures(text, start, stop, enclosures):
     for pos in range(start, stop):
         ch = text[pos]
         after_word = pos > 0 and text[pos - 1].isalnum()
-        if ch in "'’" and after_word and text[pos + 1:pos + 2].isalnum():
+        if ch in _APOSTROPHES and after_word and text[pos + 1:pos + 2].isalnum():
             continue
         if enclosures and ch == _ENCLOSURE_END[enclosures[-1]]:
             enclosures.pop()
@@ -469,10 +470,9 @@ def _update_enclosures(text, start, stop, enclosures):
             enclosures.append(ch)
 
 
-def _quoted_uri_end(text, pos, quote):
-    # A potential closing quote can be followed by punctuation and then a
-    # space, the end of the prose, or another quoted reference. More word
-    # characters make the quote part of the URI (as in an author's surname).
+def _apostrophe_uri_end(text, pos, apostrophe):
+    # An apostrophe can close the quotation or belong to the URI itself,
+    # as in an author's surname. Look past it to distinguish these cases.
     closing = None
     ambiguous = False
     while pos < len(text) and not text[pos].isspace():
@@ -486,7 +486,7 @@ def _quoted_uri_end(text, pos, quote):
                 if pos > closing + 1:
                     ambiguous = True
                 closing = None
-        if ch == quote and closing is None:
+        if ch == apostrophe and closing is None:
             closing = pos
         pos += 1
     return (closing, True) if closing is not None else (pos, not ambiguous)
@@ -519,8 +519,8 @@ def _prose_uris(text):
         opening = enclosures[-1] if enclosures else None
         closing = _ENCLOSURE_END.get(opening)
         end = scheme.end()
-        if opening in _QUOTE_END:
-            end, unambiguous = _quoted_uri_end(text, end, closing)
+        if closing in _APOSTROPHES:
+            end, unambiguous = _apostrophe_uri_end(text, end, closing)
             if not unambiguous:
                 # An ambiguous close cannot establish quote context for the
                 # next citation. Resume after the entire unclear token.

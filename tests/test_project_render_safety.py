@@ -139,6 +139,21 @@ class LiteralRenderingTests(unittest.TestCase):
             (f"See '{first}'/uncertain. Another source is '{second}'.", [second]),
         ])
 
+    def test_closing_quotes_separate_references_from_adjacent_prose(self):
+        first = "https://example.org/one"
+        second = "https://example.org/two"
+        self.check_prose_references([
+            (f"出典「{first}」を参照。", [first]),
+            (f"出典『{first}』と『{second}』を参照。", [first, second]),
+            (f"“{first}”and «{second}»appear together.", [first, second]),
+            (f'Compare "{first}"with the appendix.', [first]),
+            ("出典「https://example.org/O'Brien「A」B」を参照。",
+             ["https://example.org/O'Brien%E3%80%8CA%E3%80%8DB"]),
+            (f"出典「ftp://example.org/?next=({first})」と「{second}」を参照。", [second]),
+            ("See ‘https://example.org/Alice’s-paper’ in the appendix.",
+             ["https://example.org/Alice%E2%80%99s-paper"]),
+        ])
+
     def check_prose_references(self, cases):
         for prose, hrefs in cases:
             nodes = [("p", prose, "literal")]
