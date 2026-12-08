@@ -1,9 +1,9 @@
 ---
 title: "scitech-librarian — Manual del usuario"
-subtitle: "versión 3.6.1"
-date: "2026-09-07"
+subtitle: "versión 3.7.0"
+date: "2026-12-08"
 lang: "es"
-source-digest: "c4cf4991909d7640"
+source-digest: "709d56630860bdb4"
 ---
 
 [English](USER_MANUAL.md) · [Português (Brasil)](USER_MANUAL.pt-BR.md) · **Español** · [Deutsch](USER_MANUAL.de.md) · [Français](USER_MANUAL.fr.md)
@@ -20,6 +20,8 @@ Para separar la instalación de las carpetas de investigación, sigue la [guía 
 python project.py init --name "Solar cell review" --who Reviewer --reason "Protocol setup"
 python librarian.py --list
 ```
+
+Seleccione las bases de cada búsqueda y prueba de acceso con `--backends`, o guarde la lista aprobada mediante `project.py init --backends`. Modifíquela con `approve-backends`. Las decisiones requieren la identidad y el motivo reales en `--who` y `--reason`. Para un destino personalizado de credenciales, indique `--credential-host ENV=ORIGIN` en cada ejecución. En la configuración del proveedor, escriba solo el nombre de la variable. Use el origen HTTPS exacto sin la ruta de la URL.
 
 # 2. Define y ejecuta una búsqueda
 
@@ -55,6 +57,8 @@ Si falla el historial, corrige el error y recupera los recuentos sin conexión. 
 python librarian.py --publish-history RUN_DIR
 ```
 
+Si una búsqueda sigue figurando como activa después de que termine el proceso, finalice la evidencia guardada sin conexión con `python librarian.py --recover-run RUN_ID --outdir lit`. La recuperación comprueba el bloqueo de escritura y las páginas guardadas. Para un archivo antiguo sin ese protocolo, confirme que el proceso ha terminado y añada `--confirm-stopped --who NAME --reason TEXT`. Se conserva la identidad del operador original. `--publish-history` vuelve a publicar el historial guardado. `--retry-of` inicia otro intento con atribución.
+
 # 4. Añade una fuente externa
 
 Exporta RIS, BibTeX, CSV o JSON desde tu gestor bibliográfico. `--name` identifica la fuente. Cada importación recibe un ID permanente y conserva sus archivos originales aunque se repita el nombre. Usa `--method citation` para una bibliografía o `--method database` para una exportación de base de datos. Consulta el ID con `project.py status`.
@@ -78,6 +82,8 @@ python project.py ingest wos.ris --method database \
 Web of Science admite una clave autorizada de la API Starter o la vía manual: `wos_manual.py prep`, `walk` e `ingest`. Para una prueba, usa `walk --exploratory` o marca el archivo con `project.py ingest --exploratory`. Los lotes vinculados heredan la clasificación.
 
 Para seguir referencias citadas o artículos que citan un trabajo, usa `project.py snowball` con DOI iniciales, proveedores, dirección y límite elegidos explícitamente. El comando sigue una generación y archiva una importación por citas. [Flujo de búsqueda por citas](CITATION_SEARCH.md)
+
+Los archivos, las fechas, las bases y los bloques seleccionados definen la población adquirida. Los filtros por año, citas, acceso abierto y métricas seleccionan la bibliografía. Con 1.500 resultados y seis registros recuperados, una eliminación por medio de publicación y un duplicado dejan cuatro referencias únicas. Un filtro de acceso abierto puede mostrar una y omitir tres. Los 1.494 resultados sin recuperar corresponden a la cobertura. El cribado y la recuperación de textos completos siguen sin determinar. Los filtros de calendario usan el día local de registro. Las marcas antiguas sin zona dejan incierto el orden entre husos. La fecha de búsqueda en una exportación manual describe la consulta a la base.
 
 # 5. Genera y actualiza el informe
 
@@ -103,4 +109,6 @@ Usa `project.py verify-dois` con proveedores elegidos explícitamente para obser
 
 Usa `journals.py fetch` para consultar métricas de revistas o importa datos JCR con licencia. Indica el proveedor y el año al citar un valor.
 
-[Referencia de comandos y archivos](../AGENTS.md) · [Importación de JCR](JCR_IMPORT.md) · [Ejemplo práctico](WALKTHROUGH.md) · [Limitaciones conocidas](CODE_REVIEW_v3.6.1.md)
+Para un repositorio privado de PDF aprobado, añada `--allow-local-network` a la descarga inicial. El reintento hereda esa elección y los límites originales. El tiempo máximo abarca desde la resolución DNS hasta el fin de la respuesta. Guarde junto al PDF el archivo UTF-8 indicado por el generador alternativo. La restauración mediante el recibo recupera ambos. El recibo puede contener rutas locales, argumentos y datos del estudio. Revise los archivos antes de compartirlos y mantenga privado el directorio de investigación completo.
+
+[Referencia de comandos y archivos](../AGENTS.md) · [Importación de JCR](JCR_IMPORT.md) · [Ejemplo práctico](WALKTHROUGH.md) · [Revisión histórica de la v3.6.1](CODE_REVIEW_v3.6.1.md)

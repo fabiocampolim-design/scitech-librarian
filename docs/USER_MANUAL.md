@@ -1,7 +1,7 @@
 ---
 title: "scitech-librarian — User Manual"
-subtitle: "version 3.6.1"
-date: "2026-09-07"
+subtitle: "version 3.7.0"
+date: "2026-12-08"
 lang: "en"
 ---
 
@@ -19,6 +19,8 @@ For separate software and research folders, follow the [CLI and agent quickstart
 python project.py init --name "Solar cell review" --who Reviewer --reason "Protocol setup"
 python librarian.py --list
 ```
+
+Choose each search and access check with `--backends`, or save the approved list with `project.py init --backends`. Change it with `approve-backends`. Decisions require the actual `--who` and `--reason`. For a custom credential destination, pass `--credential-host ENV=ORIGIN` on each invocation. Store only the variable name in the provider overlay. Use the exact HTTPS origin without a URL path.
 
 # 2. Define and run a search
 
@@ -54,6 +56,8 @@ If history publication fails, correct the error and replay saved counts offline.
 python librarian.py --publish-history RUN_DIR
 ```
 
+If a regular search still says running after its worker exits, finalize the saved evidence offline with `python librarian.py --recover-run RUN_ID --outdir lit`. Recovery checks the writer lock and saved pages. A legacy archive without the locking protocol also requires `--confirm-stopped --who NAME --reason TEXT` after you establish that its worker has stopped. The original operator remains recorded. `--publish-history` replays saved history. `--retry-of` starts a new attributed attempt.
+
 # 4. Add an external source
 
 Export RIS, BibTeX, CSV or JSON from your reference manager. `--name` labels the source. Each import has a permanent ID and keeps its original files, even if you reuse a name. Use `--method citation` for a reference list and `--method database` for a database export. Find the ID with `project.py status`.
@@ -77,6 +81,8 @@ python project.py ingest wos.ris --method database \
 For Web of Science, use an entitled Starter API key or the manual helper. Run `wos_manual.py prep`, then `walk` and `ingest`. For a pilot, use `walk --exploratory` or mark a direct export with `project.py ingest --exploratory`. Linked batches inherit the designation.
 
 To follow cited references or citing papers, use `project.py snowball` with explicitly selected seed DOIs, providers, direction and a limit. It follows one generation and archives a citation import. [Citation-search workflow](CITATION_SEARCH.md)
+
+Member, date, database and block selection define the acquisition population. Year, citations, OA and metric filters select the bibliography. For 1,500 hits and six acquired rows, one venue removal and one duplicate leave four unique references. An OA view can show one and omit three. The 1,494 unacquired hits concern coverage. Actual screening and full-text outcomes stay unknown. Calendar filters use the original local recording day. Older timestamps with unknown offsets leave cross-zone order uncertain. The search date on a manual export describes the database search.
 
 # 5. Report and update
 
@@ -104,4 +110,6 @@ Use `project.py verify-dois` with explicitly selected providers for dated metada
 
 Use `journals.py fetch` for venue metrics or import licensed JCR data. Keep the provider and year with any value you cite.
 
-[Command and file reference](../AGENTS.md) · [JCR import](JCR_IMPORT.md) · [Worked example](WALKTHROUGH.md) · [Known limitations](CODE_REVIEW_v3.6.1.md)
+For an approved private PDF repository, add `--allow-local-network` to the initial download. Its retry inherits that choice and the original limits. The timeout covers the transfer from DNS through the response body. Keep any UTF-8 companion named by a fallback PDF with the PDF itself. Receipt replay restores both. The receipt can contain local paths, command arguments and study data. Review each derivative before sharing and keep the complete research directory private.
+
+[Command and file reference](../AGENTS.md) · [JCR import](JCR_IMPORT.md) · [Worked example](WALKTHROUGH.md) · [Historical review of v3.6.1](CODE_REVIEW_v3.6.1.md)

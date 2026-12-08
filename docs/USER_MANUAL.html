@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="generator" content="pandoc" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
-  <meta name="dcterms.date" content="2026-09-07" />
+  <meta name="dcterms.date" content="2026-12-08" />
   <title>scitech-librarian — User Manual</title>
   <style>
 code{white-space: pre-wrap;}
@@ -98,8 +98,8 @@ pre,code{font-family:ui-monospace,Consolas,monospace;font-size:.86rem}pre{backgr
 <body>
 <header id="title-block-header">
 <h1 class="title">scitech-librarian — User Manual</h1>
-<p class="subtitle">version 3.6.1</p>
-<p class="date">2026-09-07</p>
+<p class="subtitle">version 3.7.0</p>
+<p class="date">2026-12-08</p>
 </header>
 <nav id="TOC" role="doc-toc">
 <ul>
@@ -132,6 +132,13 @@ environment.</p>
 <p>For separate software and research folders, follow the <a href="CLI_AND_AGENT_QUICKSTART.md">CLI and agent quickstart</a>.</p>
 <div class="sourceCode" id="cb1"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py init <span class="at">--name</span> <span class="st">&quot;Solar cell review&quot;</span> <span class="at">--who</span> Reviewer <span class="at">--reason</span> <span class="st">&quot;Protocol setup&quot;</span></span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--list</span></span></code></pre></div>
+<p>Choose each search and access check with <code>--backends</code>, or
+save the approved list with <code>project.py init --backends</code>.
+Change it with <code>approve-backends</code>. Decisions require the
+actual <code>--who</code> and <code>--reason</code>. For a custom
+credential destination, pass <code>--credential-host ENV=ORIGIN</code>
+on each invocation. Store only the variable name in the provider
+overlay. Use the exact HTTPS origin without a URL path.</p>
 <h1 id="define-and-run-a-search">2. Define and run a search</h1>
 <p>Give each block an ID, a title and groups of search terms. Librarian
 joins terms within a group with OR and joins groups with AND. The
@@ -169,6 +176,15 @@ that search.</p>
 <p>If history publication fails, correct the error and replay saved
 counts offline. Replace <code>RUN_DIR</code> with the archive path.</p>
 <div class="sourceCode" id="cb4"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--publish-history</span> RUN_DIR</span></code></pre></div>
+<p>If a regular search still says running after its worker exits,
+finalize the saved evidence offline with
+<code>python librarian.py --recover-run RUN_ID --outdir lit</code>.
+Recovery checks the writer lock and saved pages. A legacy archive
+without the locking protocol also requires
+<code>--confirm-stopped --who NAME --reason TEXT</code> after you
+establish that its worker has stopped. The original operator remains
+recorded. <code>--publish-history</code> replays saved history.
+<code>--retry-of</code> starts a new attributed attempt.</p>
 <h1 id="add-an-external-source">4. Add an external source</h1>
 <p>Export RIS, BibTeX, CSV or JSON from your reference manager.
 <code>--name</code> labels the source. Each import has a permanent ID
@@ -200,6 +216,15 @@ Linked batches inherit the designation.</p>
 providers, direction and a limit. It follows one generation and archives
 a citation import. <a href="CITATION_SEARCH.md">Citation-search
 workflow</a></p>
+<p>Member, date, database and block selection define the acquisition
+population. Year, citations, OA and metric filters select the
+bibliography. For 1,500 hits and six acquired rows, one venue removal
+and one duplicate leave four unique references. An OA view can show one
+and omit three. The 1,494 unacquired hits concern coverage. Actual
+screening and full-text outcomes stay unknown. Calendar filters use the
+original local recording day. Older timestamps with unknown offsets
+leave cross-zone order uncertain. The search date on a manual export
+describes the database search.</p>
 <h1 id="report-and-update">5. Report and update</h1>
 <p>Use <code>--latest</code> for the newest automated run. Use
 <code>--project</code> to combine included runs and manual sources.
@@ -251,7 +276,16 @@ candidates require reviewer approval and do not replace saved records.
 <p>Use <code>journals.py fetch</code> for venue metrics or import
 licensed JCR data. Keep the provider and year with any value you
 cite.</p>
+<p>For an approved private PDF repository, add
+<code>--allow-local-network</code> to the initial download. Its retry
+inherits that choice and the original limits. The timeout covers the
+transfer from DNS through the response body. Keep any UTF-8 companion
+named by a fallback PDF with the PDF itself. Receipt replay restores
+both. The receipt can contain local paths, command arguments and study
+data. Review each derivative before sharing and keep the complete
+research directory private.</p>
 <p><a href="../AGENTS.md">Command and file reference</a> · <a href="JCR_IMPORT.md">JCR import</a> · <a href="WALKTHROUGH.md">Worked
-example</a> · <a href="CODE_REVIEW_v3.6.1.md">Known limitations</a></p>
+example</a> · <a href="CODE_REVIEW_v3.6.1.md">Historical review of
+v3.6.1</a></p>
 </body>
 </html>

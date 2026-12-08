@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="generator" content="pandoc" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
-  <meta name="dcterms.date" content="2026-09-07" />
+  <meta name="dcterms.date" content="2026-12-08" />
   <title>scitech-librarian — Manual do Usuário</title>
   <style>
 code{white-space: pre-wrap;}
@@ -98,8 +98,8 @@ pre,code{font-family:ui-monospace,Consolas,monospace;font-size:.86rem}pre{backgr
 <body>
 <header id="title-block-header">
 <h1 class="title">scitech-librarian — Manual do Usuário</h1>
-<p class="subtitle">versão 3.6.1</p>
-<p class="date">2026-09-07</p>
+<p class="subtitle">versão 3.7.0</p>
+<p class="date">2026-12-08</p>
 </header>
 <nav id="TOC" role="doc-toc">
 <ul>
@@ -134,6 +134,14 @@ de quem decidiu e pelo motivo real. O nome também pode ser definido em
 agente</a>.</p>
 <div class="sourceCode" id="cb1"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py init <span class="at">--name</span> <span class="st">&quot;Solar cell review&quot;</span> <span class="at">--who</span> Reviewer <span class="at">--reason</span> <span class="st">&quot;Protocol setup&quot;</span></span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--list</span></span></code></pre></div>
+<p>Para cada busca e teste de acesso, use <code>--backends</code> ou
+salve as bases aprovadas com <code>project.py init --backends</code>.
+Atualize a lista com <code>approve-backends</code>. Decisões exigem a
+identidade e a justificativa reais em <code>--who</code> e
+<code>--reason</code>. Para um destino personalizado de credencial,
+passe <code>--credential-host ENV=ORIGIN</code> a cada execução. Na
+configuração do provedor, indique apenas o nome da variável. Use a
+origem HTTPS exata, sem o caminho da URL.</p>
 <h1 id="defina-e-execute-uma-busca">2. Defina e execute uma busca</h1>
 <p>Dê a cada bloco um identificador, um título e grupos de termos. O
 Librarian combina termos do mesmo grupo com OR e grupos com AND. O
@@ -174,6 +182,15 @@ uma vez nessa busca.</p>
 sem acessar a rede. Substitua <code>RUN_DIR</code> pelo caminho da
 rodada.</p>
 <div class="sourceCode" id="cb4"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--publish-history</span> RUN_DIR</span></code></pre></div>
+<p>Se uma busca ainda constar como ativa após o encerramento do
+processo, finalize as evidências salvas sem conexão com
+<code>python librarian.py --recover-run RUN_ID --outdir lit</code>. A
+recuperação verifica o bloqueio de escrita e as páginas salvas. Para um
+arquivo antigo sem esse protocolo, confirme que o processo terminou e
+acrescente <code>--confirm-stopped --who NAME --reason TEXT</code>. A
+identificação do operador original é preservada.
+<code>--publish-history</code> republica o histórico salvo.
+<code>--retry-of</code> inicia outra tentativa com atribuição.</p>
 <h1 id="adicione-uma-fonte-externa">4. Adicione uma fonte externa</h1>
 <p>Exporte RIS, BibTeX, CSV ou JSON do gerenciador de referências.
 <code>--name</code> identifica a fonte. Cada importação recebe um ID
@@ -206,6 +223,16 @@ Lotes vinculados herdam a classificação.</p>
 e limite escolhidos explicitamente. O comando segue uma geração e
 arquiva uma importação por citações. <a href="CITATION_SEARCH.md">Fluxo
 de busca por citações</a></p>
+<p>Os arquivos, as datas, as bases e os blocos selecionados definem a
+população adquirida. Os filtros de ano, citações, acesso aberto e
+métricas selecionam a bibliografia. Com 1.500 resultados e seis
+registros recuperados, a remoção de um por veículo e de uma duplicata
+deixa quatro referências únicas. Um filtro de acesso aberto pode mostrar
+uma e omitir três. Os 1.494 resultados não recuperados dizem respeito à
+cobertura. A triagem e a recuperação de textos completos continuam
+desconhecidas. Os filtros de calendário usam o dia local do registro.
+Datas antigas sem fuso deixam incerta a ordem entre fusos. A data de
+busca em uma exportação manual descreve a consulta à base.</p>
 <h1 id="gere-e-atualize-o-relatório">5. Gere e atualize o relatório</h1>
 <p>Use <code>--latest</code> para a rodada automática mais recente ou
 <code>--project</code> para combinar rodadas e fontes manuais incluídas.
@@ -259,6 +286,14 @@ substituem os registros salvos. <a href="DOI_VERIFICATION.md">Verificação de D
 <p>Use <code>journals.py fetch</code> para obter métricas de periódicos
 ou importe dados licenciados do JCR. Informe o provedor e o ano ao citar
 um valor.</p>
-<p><a href="../AGENTS.md">Referência dos comandos e arquivos</a> · <a href="JCR_IMPORT.md">Importação do JCR</a> · <a href="WALKTHROUGH.md">Exemplo de busca</a> · <a href="CODE_REVIEW_v3.6.1.md">Limitações conhecidas</a></p>
+<p>Para um repositório privado de PDFs aprovado, acrescente
+<code>--allow-local-network</code> ao primeiro download. Uma nova
+tentativa herda essa escolha e os limites originais. O tempo limite
+abrange a resolução DNS e a transferência até o fim da resposta. Guarde
+junto ao PDF o arquivo UTF-8 indicado pelo gerador alternativo. A
+restauração pelo recibo recupera ambos. O recibo pode conter caminhos
+locais, argumentos e dados do estudo. Revise os resultados antes de
+compartilhá-los e mantenha privado o diretório de pesquisa completo.</p>
+<p><a href="../AGENTS.md">Referência dos comandos e arquivos</a> · <a href="JCR_IMPORT.md">Importação do JCR</a> · <a href="WALKTHROUGH.md">Exemplo de busca</a> · <a href="CODE_REVIEW_v3.6.1.md">Revisão histórica da v3.6.1</a></p>
 </body>
 </html>

@@ -290,6 +290,31 @@ class LiteralRenderingTests(unittest.TestCase):
             self.assertIn('"x|y"', json.dumps(ast))
             self.assertIn('"https://example.org/?x=1&y=2"', json.dumps(ast))
 
+    def test_manual_build_tries_another_installed_engine_after_typesetting_failure(self):
+        from docs import build_manual
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            src = folder / "guide.md"
+            src.write_text("# Guide")
+            pdf = folder / "guide.pdf"
+            attempts = []
+
+            def run(cmd, cwd):
+                engines = [arg for arg in cmd if arg.startswith("--pdf-engine=")]
+                if not engines:
+                    return True
+                attempts.extend(engines)
+                if engines == ["--pdf-engine=xelatex"]:
+                    pdf.write_bytes(b"second renderer")
+                    return True
+                return False
+
+            with patch.object(build_manual, "HERE", folder), patch.object(build_manual, "_run", side_effect=run), \
+                 patch.object(build_manual.shutil, "which", return_value=True), patch("builtins.print"):
+                build_manual.build_one(src, folder / "guide.html", pdf)
+            self.assertEqual(attempts, ["--pdf-engine=lualatex", "--pdf-engine=xelatex"])
+            self.assertEqual(pdf.read_bytes(), b"second renderer")
+
     def test_unicode_companion_name_remains_resolvable_in_builtin_font(self):
         with tempfile.TemporaryDirectory() as temp:
             pdf = Path(temp) / "β.pdf"

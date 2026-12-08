@@ -21,6 +21,8 @@ access and conflicting OA observations are listed as skipped. Landing pages do
 not become PDF URLs, and title searches or access-control workarounds are not
 part of this command.
 
+Public HTTP(S) addresses are the default. For a researcher-approved repository on a private network, add `--allow-local-network` to the initial command. This opt-in applies to the selected invocation, including resolved addresses and redirect hops. A retry inherits it and the original member scope and limits. The downloader connects directly, bypassing environment proxy settings. The timeout spans DNS, connection, TLS, headers, redirects and body transfer.
+
 The default network timeout is 45 seconds and the per-transfer byte ceiling is
 100 MiB. Set `--timeout SECONDS` or `--max-bytes N` for other limits. Streaming
 bounds memory use; a missing size header does not disable the byte ceiling.
@@ -43,7 +45,7 @@ the paper's contents. The file-structure rules are described in
 Each invocation has an ID under `pdfs/downloads/`. Its `state.json` records actor,
 reason, selected members, record keys, saved-link identities, limits, attempts,
 HTTP observations, failures and checksums. Versioned audit checkpoints preserve
-earlier states. A completed invocation adds a `pdf_download` event to project
+earlier states. Some data-rich record keys in PDF evidence appear as `pdf-record:` followed by a SHA-256 digest. Scoped commands accept that reference or the original canonical key when unambiguous. The source record keeps its original identity. A completed invocation adds a `pdf_download` event to project
 history. `project.py status` lists download IDs and outcome counts.
 
 Verified files live in `pdfs/files/`, named with the SHA-256 of their portable
@@ -73,6 +75,8 @@ response files never become cache hits; on a scoped retry they are preserved in
 `pdfs/corrupt/`. Prepared files outside the selected scope remain untouched.
 Retry selection and transfer options cannot be mixed with a new scope;
 start a new command when changing that scope.
+
+A saved positive transfer needs a durable transfer receipt. A failure to publish it leaves the invocation incomplete and retryable. `status` reports the original selection and the retry targets separately. Damaged unrelated manifests are diagnosed. Unknown OA coverage, including a dated Unpaywall 404, stays distinct from a closed-access observation.
 
 Copy the complete project, including `audit/` and `pdfs/`, to preserve verified
 cache reuse and download history. Downloading does not change archived records,

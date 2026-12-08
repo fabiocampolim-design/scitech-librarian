@@ -1,9 +1,9 @@
 ---
 title: "scitech-librarian — Manuel utilisateur"
-subtitle: "version 3.6.1"
-date: "2026-09-07"
+subtitle: "version 3.7.0"
+date: "2026-12-08"
 lang: "fr"
-source-digest: "c4cf4991909d7640"
+source-digest: "709d56630860bdb4"
 ---
 
 [English](USER_MANUAL.md) · [Português (Brasil)](USER_MANUAL.pt-BR.md) · [Español](USER_MANUAL.es.md) · [Deutsch](USER_MANUAL.de.md) · **Français**
@@ -20,6 +20,8 @@ Pour séparer l’installation des dossiers de recherche, suivez le [guide de d�
 python project.py init --name "Solar cell review" --who Reviewer --reason "Protocol setup"
 python librarian.py --list
 ```
+
+Pour chaque recherche et test d’accès, sélectionnez les bases avec `--backends` ou enregistrez la liste approuvée avec `project.py init --backends`. Modifiez-la avec `approve-backends`. Une décision exige le nom et le motif réels dans `--who` et `--reason`. Pour envoyer un identifiant à une destination personnalisée, passez `--credential-host ENV=ORIGIN` à chaque invocation. Dans la configuration du fournisseur, indiquez seulement le nom de la variable. Utilisez l’origine HTTPS exacte, sans chemin.
 
 # 2. Définir et lancer la recherche
 
@@ -55,6 +57,8 @@ Si l’enregistrement de l’historique échoue, corrigez l’erreur et relisez 
 python librarian.py --publish-history RUN_DIR
 ```
 
+Si une recherche figure encore comme active après l’arrêt de son processus, finalisez les éléments sauvegardés hors ligne avec `python librarian.py --recover-run RUN_ID --outdir lit`. La récupération vérifie le verrou d’écriture et les pages sauvegardées. Pour une ancienne archive sans ce protocole, vérifiez d’abord l’arrêt du processus puis ajoutez `--confirm-stopped --who NAME --reason TEXT`. L’opérateur initial reste enregistré. `--publish-history` republie l’historique sauvegardé. `--retry-of` lance une nouvelle tentative attribuée.
+
 # 4. Ajouter une source externe
 
 Importez un fichier RIS, BibTeX, CSV ou JSON. Chaque import conserve ses originaux sous un identifiant propre, même si le nom de source (`--name`) est réutilisé. Précisez `--method citation` pour une bibliographie ou `--method database` pour une base. `project.py status` affiche les identifiants.
@@ -78,6 +82,8 @@ python project.py ingest wos.ris --method database \
 Pour Web of Science, utilisez une clé autorisée de l’API Starter ou la procédure manuelle avec `wos_manual.py prep`, `walk` et `ingest`. Pour un essai, utilisez `walk --exploratory` ou marquez l’export avec `project.py ingest --exploratory`. Les lots associés héritent de ce statut.
 
 Pour suivre les références citées ou les articles citants, utilisez `project.py snowball` avec des DOI de départ, des fournisseurs, un sens et une limite choisis explicitement. La commande suit une seule génération et archive un import par citations. [Procédure de recherche par citations](CITATION_SEARCH.md)
+
+Les archives, dates, bases et blocs sélectionnés définissent la population acquise. Les filtres d’année, de citations, de libre accès et de métrique sélectionnent la bibliographie. Sur 1 500 résultats signalés et six notices récupérées, un retrait lié au support de publication et un doublon laissent quatre références uniques. Un filtre de libre accès peut en afficher une et en omettre trois. Les 1 494 résultats non récupérés concernent la couverture. La sélection et la récupération des textes intégraux restent inconnues. Les filtres calendaires utilisent le jour local de saisie. Sans décalage horaire connu, l’ordre entre fuseaux reste incertain pour les anciens horodatages. La date de recherche d’un export manuel désigne la consultation de la base.
 
 # 5. Produire et actualiser le rapport
 
@@ -103,4 +109,6 @@ Utilisez `project.py verify-dois` avec des fournisseurs choisis explicitement po
 
 Pour les indicateurs, utilisez `journals.py fetch` ou importez les données JCR sous licence. Citez la source et l’année.
 
-[Référence des commandes et fichiers](../AGENTS.md) · [Import JCR](JCR_IMPORT.md) · [Exemple de recherche](WALKTHROUGH.md) · [Limites connues](CODE_REVIEW_v3.6.1.md)
+Pour un dépôt privé de PDF approuvé, ajoutez `--allow-local-network` au téléchargement initial. La nouvelle tentative hérite de ce choix et des limites d’origine. Le délai maximal couvre le transfert de la résolution DNS à la fin de la réponse. Conservez avec le PDF tout fichier UTF-8 indiqué par le moteur de secours. La restauration à partir du reçu restitue les deux fichiers. Le reçu peut contenir des chemins locaux, des arguments et des données d’étude. Examinez les fichiers avant de les partager et gardez le répertoire de recherche complet privé.
+
+[Référence des commandes et fichiers](../AGENTS.md) · [Import JCR](JCR_IMPORT.md) · [Exemple de recherche](WALKTHROUGH.md) · [Revue historique de la v3.6.1](CODE_REVIEW_v3.6.1.md)

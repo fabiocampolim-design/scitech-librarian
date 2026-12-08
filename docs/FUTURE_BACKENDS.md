@@ -6,6 +6,8 @@ entry, no code. **API details re-verified 2026-09-04 against live endpoints —
 re-check again before wiring.** The August 2026 edition of this list had four
 entries that had gone wrong; see "Corrections" at the end.
 
+The measurements below describe September 2026. Offline 3.7.0 regressions exercise saved formats, paging and partial responses. They do not remeasure these services, establish current access for an individual key, or validate future provider behavior.
+
 ## The test a candidate must pass
 
 This tool is a counting instrument, so the question is never "does the API

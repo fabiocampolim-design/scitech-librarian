@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 7086ecb3cd992e91 -->
+<!-- source-digest: bcdfda5e4980b20b -->
 
 [English](README.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · **Deutsch** · [Français](README.fr.md)
 
@@ -45,19 +45,19 @@ Bewahren Sie den Ordner für die nächste Aktualisierung auf. Sie können erneut
 
 ## Die PRISMA-Flussdiagramme lesen
 
-| Ein Suchlauf in Datenbanken | Ein Projekt mit importierten Literaturhinweisen |
+| Ein Suchlauf in Datenbanken | Zwei unabhängige Suchen in einem Projekt |
 | --- | --- |
-| [![Flussdiagramm eines Suchlaufs mit 5.722 Treffern und 1.230 eindeutigen Datensätzen](samples/img/simple_p3.png)](samples/simple/report.pdf) | [![Projektflussdiagramm mit acht zusätzlichen Nachweisen aus der Zitationssuche](samples/img/project_prisma.png)](samples/project/report.pdf) |
+| [![Ein Suchlauf mit 5.705 Treffern und 1.228 eindeutigen Nachweisen](samples/img/simple_p3.png)](samples/simple/report.pdf) | [![Projekt mit 5.944 Treffern und 1.228 eindeutigen Nachweisen](samples/img/project_prisma.png)](samples/project/report.pdf) |
 
-Im Beispiel meldeten die Datenbanken für alle Anfragen zusammen **5.722 Treffer**. Innerhalb der Abrufgrenzen erhielt Librarian **1.325 Datensätze**. Nach der Filterung nach Publikationsquelle und dem Entfernen von Dubletten standen **1.230 eindeutige Datensätze** zum Screening bereit. Im Projektdiagramm kommen **acht Literaturhinweise** aus der Zitationssuche hinzu. Ein Klick auf eine Abbildung öffnet den vollständigen Beispielbericht als PDF.
+Die spätere Suche ergab **5.705 gemeldete Treffer** und **1.323 gespeicherte Datensätze**. Nach dem Entfernen von 37 Datensätzen aufgrund der Publikationsquelle und 58 Dubletten blieben **1.228 eindeutige Nachweise**. Beide unabhängigen Suchen zusammen ergaben **5.944 gemeldete Treffer**, **1.328 gespeicherte Datensätze** und dieselben **1.228 eindeutigen Nachweise**. Für MLP/OpenAlex sind mehr Zeilen gespeichert als Treffer gemeldet wurden. Die Abruflücke bleibt daher unbekannt.
 
-Im Beispiel dient die Zahl der eindeutigen Datensätze als vorläufige Screeningzahl. In neuen Berichten bleibt die Screeningzahl unbekannt, bis die beobachteten Werte für die ausgewertete Population vorliegen. Tragen Sie Ihre tatsächlichen Screening-, Ausschluss- und Einschlusszahlen für einen Lauf in `prisma.json` oder für das Projekt in `screening.json` ein und erzeugen Sie den Bericht erneut. Die PRISMA-S-Checkliste dokumentiert die Durchführung der Suche. [PRISMA-2020-Flussdiagramme](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [PRISMA-S-Leitfaden](https://www.prisma-statement.org/prisma-search)
+Die Zahlen für Screening und Volltextbeschaffung bleiben unbekannt. Tragen Sie beobachtete Werte für einen Lauf in `prisma.json` und für ein Projekt in `screening.json` ein. Die Hinweise zu den Beispielen nennen Archive, Umfang und Berichtsgenerator. [Hinweise zu den Beispielen](samples/README.md) · [PRISMA-2020-Flussdiagramme](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [PRISMA-S-Leitfaden](https://www.prisma-statement.org/prisma-search)
 
 ## Weiterlesen
 
 - [Benutzerhandbuch](docs/USER_MANUAL.de.md) ([HTML](docs/USER_MANUAL.de.html) · [PDF](docs/USER_MANUAL.de.pdf)) · [Recherchebeispiel](docs/WALKTHROUGH.md)
 - [Anleitung für Agenten](SKILL.md) · [CLI](AGENTS.md)
-- [Beispiel eines Projektberichts](samples/project/report.md). Die abgebildeten Berichte wurden mit Version 3.6.0 erstellt. Das [Beispiel für das Februar-Update](samples/project/report_diff.md) verwendet fiktive Datensätze.
+- [Beispiel eines Projektberichts](samples/project/report.md). Die abgebildeten Berichte wurden mit Version 3.7.0 erstellt. Das [Beispiel für das Februar-Update](samples/project/report_diff.md) verwendet fiktive Datensätze.
 
 ## Geplante Erweiterungen
 

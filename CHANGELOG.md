@@ -2,7 +2,17 @@
 
 All notable changes to scitech-librarian. Dates are release dates.
 
-## Unreleased
+## 3.7.0 - 2026-12-08
+
+### Migration
+
+- Select databases explicitly for searches and access checks, for example `librarian.py --selftest --backends arxiv`, or use the researcher's stored approval. Record changes with `project.py approve-backends NAME ... --who NAME --reason TEXT`. The same actor and reason are required for project decisions. Review agents need a recorded authorization.
+- Keep explicit manual WoS search IDs with each RIS batch. Use `ingest --search-id ID` when multiple sessions are possible. Guided exports retain the editions, query and observed dates when supplied.
+- Add a repeatable `--credential-host ENV=ORIGIN` grant for a custom endpoint or credential. PDF downloads default to public addresses. An initial `--allow-local-network` opt-in carries through a retry.
+- After a regular search stops, `--recover-run RUN_ID` validates saved evidence offline. Legacy running archives need an attributed stopped-worker confirmation. Dates retain their recorded time zone when known. Unknown older offsets remain visible.
+- Acquisition totals retain the selected members, blocks and providers when filtering the bibliography. Screening requires observed evidence. A report receipt can include a UTF-8 companion for a PDF and now records the current renderer separately from the acquisition.
+- Review corrections across identity groups preserve all superseded decisions. Read those projects with this release or later. Interchange preserves source-supported identifiers and names. PDF and DOI progress may refer to immutable recipes as well as full blobs. Keep the entire audit directory when moving a project.
+
 
 - BibTeX imports normalize Windows and legacy Mac line endings while preserving paragraph breaks, literal backslashes and archived original bytes.
 

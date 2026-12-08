@@ -275,22 +275,28 @@ def build_one(src: Path, out_html: Path, out_pdf: Path, lang: str = "en") -> Non
     else:
         out_html.write_text(_wrap(md_to_html_min(text), lang), encoding="utf-8")
         print(f"{out_html.name} via builtin converter (install pandoc for a nicer one)")
-    engine = next((e for e in ENGINES if shutil.which(e)), None)
-    if shutil.which("pandoc") and engine:
-        ok = _run(["pandoc", src.name, f"--pdf-engine={engine}",
-                   "-V", "geometry:margin=1.8cm", "-V", "colorlinks=true", "-V", "mainfont=",
-                   "-o", out_pdf.name], HERE)
-        print(f"{out_pdf.name} via pandoc+{engine}" if ok else f"{out_pdf.name} via pandoc FAILED")
-    else:
-        ok = False
-    if not ok:
-        import report
-        body = md_to_html_min(text)
-        body = re.sub(r"</(?:pre|h[1-6]|p|li|tr)>", "\n", body)
-        body = re.sub(r"</(?:th|td)>", "  ", body)
-        report._pdf_builtin(html.unescape(re.sub(r"<[^>]+>", "", body)), out_pdf,
-                            unicode_source=src)
-        print(f"{out_pdf.name} via builtin writer (install pandoc + a TeX engine for a typeset manual)")
+    if shutil.which("pandoc"):
+        for engine in ENGINES:
+            if not shutil.which(engine):
+                continue
+            # XeTeX can load Babel's installed Unicode locale data even when
+            # the optional language-specific legacy .ldf package is absent.
+            locale = ["-V", "babeloptions=provide=*"] if engine == "xelatex" else []
+            if locale and lang == "de":
+                locale.extend(["-V", "babel-lang=german"])  # Babel's Unicode locale name.
+            if _run(["pandoc", src.name, f"--pdf-engine={engine}", *locale,
+                     "-V", "geometry:margin=1.8cm", "-V", "colorlinks=true", "-V", "mainfont=",
+                     "-o", out_pdf.name], HERE):
+                print(f"{out_pdf.name} via pandoc+{engine}")
+                return
+            print(f"{out_pdf.name}: pandoc+{engine} failed")
+    import report
+    body = md_to_html_min(text)
+    body = re.sub(r"</(?:pre|h[1-6]|p|li|tr)>", "\n", body)
+    body = re.sub(r"</(?:th|td)>", "  ", body)
+    report._pdf_builtin(html.unescape(re.sub(r"<[^>]+>", "", body)), out_pdf,
+                        unicode_source=src)
+    print(f"{out_pdf.name} via builtin writer (install pandoc + a TeX engine for a typeset manual)")
 
 
 def main() -> int:

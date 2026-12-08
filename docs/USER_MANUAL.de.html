@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="generator" content="pandoc" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
-  <meta name="dcterms.date" content="2026-09-07" />
+  <meta name="dcterms.date" content="2026-12-08" />
   <title>scitech-librarian — Benutzerhandbuch</title>
   <style>
 code{white-space: pre-wrap;}
@@ -98,8 +98,8 @@ pre,code{font-family:ui-monospace,Consolas,monospace;font-size:.86rem}pre{backgr
 <body>
 <header id="title-block-header">
 <h1 class="title">scitech-librarian — Benutzerhandbuch</h1>
-<p class="subtitle">Version 3.6.1</p>
-<p class="date">2026-09-07</p>
+<p class="subtitle">Version 3.7.0</p>
+<p class="date">2026-12-08</p>
 </header>
 <nav id="TOC" role="doc-toc">
 <ul>
@@ -131,6 +131,15 @@ sollen, folgen Sie dem <a href="CLI_AND_AGENT_QUICKSTART.md">Schnellstart für C
 Agenten</a>.</p>
 <div class="sourceCode" id="cb1"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py init <span class="at">--name</span> <span class="st">&quot;Solar cell review&quot;</span> <span class="at">--who</span> Reviewer <span class="at">--reason</span> <span class="st">&quot;Protocol setup&quot;</span></span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--list</span></span></code></pre></div>
+<p>Wählen Sie für jede Suche und Zugangsprüfung die Datenbanken mit
+<code>--backends</code> oder speichern Sie die genehmigte Liste mit
+<code>project.py init --backends</code>. Für Änderungen dient
+<code>approve-backends</code>. Entscheidungen erfordern den
+tatsächlichen Namen und Grund mit <code>--who</code> und
+<code>--reason</code>. Für ein eigenes Ziel für Zugangsdaten geben Sie
+bei jedem Aufruf <code>--credential-host ENV=ORIGIN</code> an. In der
+Anbieterkonfiguration steht nur der Variablenname. Geben Sie den genauen
+HTTPS-Ursprung ohne URL-Pfad an.</p>
 <h1 id="suche-formulieren-und-ausführen">2. Suche formulieren und
 ausführen</h1>
 <p>Speichern Sie den Block mit ID, Titel und Begriffsgruppen als
@@ -170,6 +179,17 @@ zählen einmal.</p>
 gespeicherten Zahlen offline. Ersetzen Sie <code>RUN_DIR</code> durch
 den Archivpfad.</p>
 <div class="sourceCode" id="cb4"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--publish-history</span> RUN_DIR</span></code></pre></div>
+<p>Wird eine Suche nach Ende ihres Prozesses noch als laufend geführt,
+schließen Sie die gespeicherten Belege offline mit
+<code>python librarian.py --recover-run RUN_ID --outdir lit</code> ab.
+Dabei werden Schreibsperre und gespeicherte Seiten geprüft. Bei älteren
+Archiven ohne Sperrprotokoll prüfen Sie zuerst, ob der Prozess beendet
+ist, und ergänzen
+<code>--confirm-stopped --who NAME --reason TEXT</code>. Die
+ursprüngliche Bedienperson bleibt verzeichnet.
+<code>--publish-history</code> veröffentlicht den gespeicherten Verlauf
+erneut. <code>--retry-of</code> startet einen neuen zugeordneten
+Versuch.</p>
 <h1 id="externe-quellen-hinzufügen">4. Externe Quellen hinzufügen</h1>
 <p>Exportieren Sie RIS, BibTeX, CSV oder JSON aus Ihrer
 Literaturverwaltung. <code>--name</code> bezeichnet die Quelle. Jeder
@@ -201,6 +221,17 @@ oder den manuellen Ablauf mit <code>wos_manual.py prep</code>,
 Sie <code>project.py snowball</code> mit ausdrücklich gewählten
 Ausgangs-DOIs, Anbietern, Suchrichtung und Abrufgrenze. Der Befehl folgt
 einer Generation und archiviert einen Zitationsimport. <a href="CITATION_SEARCH.md">Ablauf der Zitationssuche</a></p>
+<p>Archive, Zeitraum, Datenbanken und Blöcke bestimmen die erfasste
+Population. Filter für Jahr, Zitationen, Open Access und Metriken
+bestimmen die Bibliografie. Bei 1.500 Treffern und sechs abgerufenen
+Datensätzen verbleiben nach einem Ausschluss der Publikationsquelle und
+einer Dublette vier eindeutige Nachweise. Ein Open-Access-Filter kann
+einen anzeigen und drei ausblenden. Die 1.494 nicht abgerufenen Treffer
+betreffen die Abdeckung. Screening und Volltextbeschaffung bleiben
+unbekannt. Kalenderfilter verwenden den ursprünglichen lokalen
+Erfassungstag. Bei älteren Zeiten ohne UTC-Abstand ist die Reihenfolge
+über Zeitzonen hinweg ungewiss. Das Suchdatum eines manuellen Exports
+bezeichnet die Datenbankabfrage.</p>
 <h1 id="bericht-erstellen-und-aktualisieren">5. Bericht erstellen und
 aktualisieren</h1>
 <p>Mit <code>--latest</code> wählen Sie den jüngsten automatischen Lauf,
@@ -253,6 +284,15 @@ prüfenden Person und ersetzen keine gespeicherten Datensätze. <a href="DOI_VER
 <p><code>journals.py fetch</code> ruft Zeitschriftenkennzahlen ab.
 Lizenzierte JCR-Daten können Sie importieren. Nennen Sie zu jeder
 zitierten Kennzahl den Anbieter und das Jahr.</p>
-<p><a href="../AGENTS.md">Befehls- und Dateireferenz</a> · <a href="JCR_IMPORT.md">JCR-Import</a> · <a href="WALKTHROUGH.md">Recherchebeispiel</a> · <a href="CODE_REVIEW_v3.6.1.md">Bekannte Einschränkungen</a></p>
+<p>Für ein genehmigtes privates PDF-Repositorium ergänzen Sie beim
+ersten Download <code>--allow-local-network</code>. Ein erneuter Versuch
+übernimmt diese Einstellung und die ursprünglichen Grenzen. Das
+Zeitlimit umfasst den Transfer von der DNS-Auflösung bis zum Ende der
+Antwort. Bewahren Sie eine vom PDF benannte UTF-8-Begleitdatei zusammen
+mit dem PDF auf. Über den Beleg lassen sich beide wiederherstellen.
+Belege können lokale Pfade, Argumente und Studiendaten enthalten. Prüfen
+Sie die Ausgabe vor der Weitergabe und halten Sie das vollständige
+Forschungsverzeichnis privat.</p>
+<p><a href="../AGENTS.md">Befehls- und Dateireferenz</a> · <a href="JCR_IMPORT.md">JCR-Import</a> · <a href="WALKTHROUGH.md">Recherchebeispiel</a> · <a href="CODE_REVIEW_v3.6.1.md">Historische Prüfung von v3.6.1</a></p>
 </body>
 </html>

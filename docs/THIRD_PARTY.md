@@ -36,9 +36,9 @@ called through their **documented public APIs**; no interface is scraped.
 
 | Backend id | Source | Terms, as the provider states them | Redistribution |
 |---|---|---|---|
-| `openalex` | [OpenAlex](https://openalex.org) | Data released into the public domain, [CC0](https://docs.openalex.org/additional-help/faq) | Yes |
-| `arxiv` | [arXiv](https://arxiv.org/help/api/) | [API Terms of Use](https://info.arxiv.org/help/api/tou.html); arXiv states its metadata is [public domain / CC0](https://info.arxiv.org/help/license/index.html) | Metadata yes; full texts under each author's own licence |
-| `inspire` | [INSPIRE-HEP](https://inspirehep.net) | Metadata released under [CC0](https://inspirehep.net/info/general/terms-of-use) | Yes |
+| `openalex` | [OpenAlex](https://openalex.org) | Data released into the public domain, [CC0](https://help.openalex.org/data/licenses/) ([transparency statement](https://openalex.org/transparency)) | Yes |
+| `arxiv` | [arXiv](https://arxiv.org/help/api/) | [API Terms of Use](https://info.arxiv.org/help/api/tou.html); arXiv states its metadata is [public domain / CC0](https://info.arxiv.org/help/license/index.html#metadata-license) | Metadata yes; full texts under each author's own licence |
+| `inspire` | [INSPIRE-HEP](https://inspirehep.net) | [INSPIRE terms](https://help.inspirehep.net/knowledge-base/terms-of-use/) release metadata under CC0 with exceptions | Abstracts must originate from arXiv or CERN to be covered. Email addresses may not be downloaded |
 | `semanticscholar` | [Semantic Scholar](https://api.semanticscholar.org) | [ODC-BY 1.0](https://api.semanticscholar.org/license/) — attribution required | Yes, with attribution |
 | `crossref` | [Crossref](https://api.crossref.org) | Metadata made openly available; see the [REST API terms](https://www.crossref.org/documentation/retrieve-metadata/rest-api/) | Yes |
 | `core` | [CORE](https://core.ac.uk) | [CORE terms](https://core.ac.uk/terms); records are aggregated from repositories and stay under **their** licences | Per source record — check individually |
@@ -50,10 +50,7 @@ called through their **documented public APIs**; no interface is scraped.
 
 Consequences the tool acts on:
 
-- `samples/` ships one real run against **OpenAlex, arXiv and INSPIRE-HEP
-  only**, because those three publish their metadata under CC0 and can
-  therefore be redistributed in this repository. Reports built on Scopus,
-  ADS, Web of Science, IEEE Xplore or Semantic Scholar are for you, not for a public repo.
+- The public reports use two archived OpenAlex, arXiv and INSPIRE searches. The full report, which includes abstracts, uses the OpenAlex-only acquisition. The demonstration project contains the two approved automated archives. Its figures exclude manual imports and journal metrics. [Sample inputs and scope](../samples/README.md)
 - The repository ignores directories matching `lit*/` or `manual_wos/`, root-level
   RIS and BibTeX exports, and files matching `JCR_*.csv` or `scimagojr*.csv`.
   If you use a different research directory inside a Git checkout, add its path

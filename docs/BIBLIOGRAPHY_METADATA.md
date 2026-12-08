@@ -110,7 +110,8 @@ A source-supplied ISSN list, comma/semicolon-delimited field, repeated RIS
 tag, or separate CSV ISSN and eISSN columns can supply related labels. The
 first stays in the scalar `issn` for existing readers. Manual import warns
 about malformed labels and check-digit mismatches and preserves the labels.
-Automated runs summarize these diagnostics and unresolved publication years\nby block and provider in `run.log`.
+Automated runs summarize these diagnostics and unresolved publication years
+by block and provider in `run.log`.
 Multiple ISBN editions still require the original export.
 
 The built-in Scopus mapping reads `subtypeDescription` and the whole
@@ -222,3 +223,7 @@ repeat merging, identity stability, legacy replay/checksums and the lone-script
 export path. The existing import-integrity and acquisition suites cover the
 surrounding archive and provider workflows. All fixtures are synthetic; no live
 research query is required.
+
+Automated archive state and metadata use `bibliography_version: 2` for the current interpretation of source-supported fields. Older archives without this marker retain their original interpretation on recovery. Archive layout and writer coordination have separate version fields. A missing or unsupported combination can prevent certification. Keep the archived files together. CSV fields can contain spreadsheet formulas as source text. Import untrusted columns as text before inspecting them in a spreadsheet.
+
+An arXiv versioned URL and native identifier remain source evidence. A journal DOI can support an exact match. A first author or a preprint identifier alone cannot establish publication equivalence. Separate observations retain the bylines actually supplied.

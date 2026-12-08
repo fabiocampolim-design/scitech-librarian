@@ -34,26 +34,11 @@ TeX Live).
 Useful context for judging impact — the design notes in
 [`docs/DESIGN.md`](docs/DESIGN.md) carry the full threat note.
 
-- **Credentials.** Librarian reads keys from the process environment and fills
-  missing settings from the gitignored `.env` beside the scripts. It sends keys
-  to the configured database over HTTPS. When a provider echoes a configured
-  credential in a paper’s metadata, Librarian masks it before saving the record
-  or writing an export. Review older archives and exports before sharing them.
-  Manual imports retain their original files for audit.
-- **Network.** Outbound HTTPS to the documented public API of each configured
-  backend, plus Unpaywall when `--pdfs` is used. Nothing listens on a port.
-  No telemetry: the tool never reports to the author.
-- **Processes.** `render.py` and `docs/build_manual.py` invoke `xelatex`,
-  `lualatex`, `pdflatex` or `pandoc` when they are on `PATH`, with a file
-  path argument; `wos_manual.py` invokes the platform clipboard helper
-  (`clip`, `pbcopy`, `xclip`). No shell is used and no argument is built from
-  network data.
-- **Files.** Everything is written under the research directory (`lit/` by
-  default, `--outdir`): records, logs, reports, the Unpaywall cache.
-- **Untrusted input.** Records fetched from an API, and files you ingest
-  (RIS, BibTeX, CSV, JSON), are data. They reach LaTeX and HTML through the
-  escapers in `render.py`; a title or an abstract that breaks out of either
-  is a vulnerability worth reporting.
+- **Credentials and destinations.** The process environment takes precedence over the private `.env` beside the scripts. Built-in credential settings have specific HTTPS origins. An explicitly approved custom origin needs an invocation grant. Known credential spellings are masked in selected export and diagnostic fields. Original imports, historical archives, locally supplied paths and arbitrary transformations can still disclose sensitive information. [HTTP request policy](docs/HTTP_REQUEST_POLICY.md)
+- **Network and local caches.** Searches contact the selected providers. Enrichment can contact Unpaywall, DOI or journal services. The PDF downloader connects directly to saved positive links and checks resolved addresses at each redirect. Private destinations require an explicit `--allow-local-network` on the initial download. Provider requests can use environment proxies. Semantic Scholar pacing uses a shared per-user cache outside an individual project. [PDF downloads](docs/PDF_DOWNLOADS.md)
+- **Files and processes.** Logs, original exports, cached PDFs, temporary transfers, audit evidence and report receipts can contain sensitive study material. Report output and replay destinations may be outside the project. Back up the entire private research directory. For sharing, inspect selected report derivatives, embedded source data, metadata, absolute paths and applicable licences. A full report may reproduce queries, abstracts, logs and project settings.
+- **Document content.** The renderers escape bibliography text, restrict explicit link targets to HTTP(S) and preserve literal diagnostics. Links inferred from free prose can have ambiguous boundaries around quotes or apostrophes. Use the canonical URL field when an exact destination matters. Typesetters and PDF readers have their own security boundaries. Report PDFs can include a reference to a separate UTF-8 text file when the built-in font cannot represent the original. Spreadsheet software may interpret formula-like CSV text. Import untrusted columns as text.
+- **External programs.** Report generation can invoke TeX or Pandoc. The WoS helper uses the platform clipboard command. The application has no telemetry or listening service.
 
 ## Repository hardening
 
@@ -62,3 +47,9 @@ protection, and private vulnerability reporting are enabled on this
 repository. The tool itself has no runtime dependencies — the standard
 library only — so `.github/dependabot.yml` watches the GitHub Actions used
 by CI.
+
+A local pre-push guard can check newly reachable history against generic private paths and an additional private policy. From a default-hook checkout, run `python3 tools/install_hooks.py --denylist /path/to/local-policy.json`. The policy is a JSON array of repository-relative paths. Keep a private backup. Linked worktrees share the installation.
+
+For an existing hook or custom hooks directory, use `python3 tools/install_hooks.py --prepare-only --denylist /path/to/local-policy.json` and follow the printed integration instructions for the existing hook. An explicit `[]` selects generic-only rules. Supply your backed-up policy when restoring a lost installation. If every trace of it is lost, the installer cannot infer the previous rules. The guard checks paths and reachable history. Review file contents separately.
+
+CI uses read-only repository permissions and pinned action commits and lint version. For an update, verify the official action release tag and its commit before changing the pin and version comment.

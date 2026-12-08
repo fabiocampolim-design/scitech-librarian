@@ -44,19 +44,19 @@ Keep the folder when you return to the question. You can add another search or i
 
 ## Reading the PRISMA figures
 
-| One search run across databases | A project with imported references |
+| One search run across databases | Two independent searches in one project |
 | --- | --- |
-| [![Sample run flow showing 5,722 database hits and 1,230 unique records](samples/img/simple_p3.png)](samples/simple/report.pdf) | [![Sample project flow showing eight additional records from citation searching](samples/img/project_prisma.png)](samples/project/report.pdf) |
+| [![Single run with 5,705 hits and 1,228 unique references](samples/img/simple_p3.png)](samples/simple/report.pdf) | [![Project with 5,944 hits and 1,228 unique references](samples/img/project_prisma.png)](samples/project/report.pdf) |
 
-In the single-run example, the databases reported **5,722 hits** across the queries. Librarian retrieved **1,325 records** within the search limits. After venue filtering and deduplication, **1,230 unique records** were available for screening. The project figure also shows **eight references** found through citation searching. Select either figure to read the full sample PDF.
+The later search reported **5,705 database hits** and saved **1,323 rows**. Removing 37 rows by venue and 58 duplicates left **1,228 unique references**. Across both independent searches the project reported **5,944 hits**, saved **1,328 rows**, and retained the same **1,228 unique references**. The MLP/OpenAlex query returned more saved rows than reported hits, so its coverage gap remains unknown.
 
-The sample uses the unique-record count as a provisional screened total. New reports leave screening unknown until you enter observed totals for the population shown. Enter your actual screening, exclusion and inclusion figures in `prisma.json` for a run or `screening.json` for a project, then regenerate the report. The accompanying PRISMA-S checklist records how the search was conducted. [PRISMA 2020 flow diagrams](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [PRISMA-S guidance](https://www.prisma-statement.org/prisma-search)
+Screening and full-text totals remain unknown. Record observed decisions in `prisma.json` for a run or `screening.json` for a project. The sample notes identify the input archives, scope and renderer. [Sample notes](samples/README.md) · [PRISMA 2020 flow diagrams](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [PRISMA-S guidance](https://www.prisma-statement.org/prisma-search)
 
 ## Where to go next
 
 - [Researcher’s manual](docs/USER_MANUAL.md) ([HTML](docs/USER_MANUAL.html) · [PDF](docs/USER_MANUAL.pdf)) · [Worked search](docs/WALKTHROUGH.md)
 - [Agent instructions](SKILL.md) · [CLI](AGENTS.md)
-- [Sample project report](samples/project/report.md). The illustrated reports were produced by version 3.6.0. The [February update example](samples/project/report_diff.md) uses synthetic records.
+- [Sample project report](samples/project/report.md). The illustrated reports were produced by version 3.7.0. The [February update example](samples/project/report_diff.md) uses synthetic records.
 
 ## Roadmap
 

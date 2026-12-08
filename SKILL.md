@@ -1,6 +1,6 @@
 ---
 name: literature-search
-description: Use SciTech Librarian to run or update a researcher's literature search, import references, or report a search using PRISMA 2020 and PRISMA-S.
+description: Use when a researcher wants to run or update a literature search, import references, enrich saved records, or prepare a PRISMA 2020 or PRISMA-S report with SciTech Librarian.
 ---
 
 # Literature search
@@ -23,6 +23,12 @@ current directory contains the scripts and the research project uses `study/lit`
    If arXiv repeatedly returns HTTP 429, stop querying arXiv for the rest of
    the session. In the search summary, mark coverage for the affected arXiv
    queries as pending and report any counts or records already received.
+   An interrupted regular search can be finalized offline from validated evidence
+   with `python librarian.py --outdir study/lit --recover-run RUN_ID`. For a legacy
+   archive without writer coordination, first verify the worker exited, then add
+   `--confirm-stopped --who NAME --reason TEXT`. A separate attestation preserves
+   the original operator. For a custom API origin use the invocation grant in the
+   [HTTP request policy](docs/HTTP_REQUEST_POLICY.md).
    When a researcher authorizes retrying a partial run, repeat its search options
    with `--retry-of RUN_ID`. Keep both attempt IDs. An independent search uses a new run without this flag.
 4. Import external references with their origin and method. Mark pilot exports
@@ -36,9 +42,11 @@ current directory contains the scripts and the research project uses `study/lit`
    and never expands seeds automatically. Report partial coverage and preserve
    its acquisition ID. After the worker exits, `snowball --publish ID` publishes
    saved pages offline without repeating the search.
+   To add OA links to saved records, use `python project.py oa --outdir study/lit`.
    When local OA copies are requested, agree on members, record keys and a cap
    before using `project.py download-pdfs`. It follows saved positive PDF links
-   and records failures. Use `--retry DOWNLOAD_ID` for unfinished files. Record
+   and records failures. An approved private repository needs `--allow-local-network`.
+   A retry with `--retry DOWNLOAD_ID` inherits the network choice, scope and limits. Record
    full-text and screening decisions separately from download outcomes.
    For requested metadata/status checks, select `verify-dois --backends` explicitly.
    Inspect dated notices and disagreements. DOI candidates remain unassigned until
@@ -49,7 +57,10 @@ current directory contains the scripts and the research project uses `study/lit`
    retrieval total so the researcher can also see repeat finds. Supply known screening totals
    from their evidence. Check the project form’s `members` list against the
    researcher’s screening log before applying totals to a selection. Leave
-   unknown values for the researcher to resolve.
+   unknown values for the researcher to resolve. Database hits, acquired rows, venue
+   removals and duplicates describe the selected acquisition. A bibliography filter
+   changes displayed references. A gap between hits and acquired records belongs to
+   acquisition coverage. Full-text failures require evidence that reports were sought.
 6. Attribute project changes with `--who` and the actual `--reason`. For screening,
    act as an agent only after the researcher runs `project.py authorize NAME`.
    Use your own name and `--agent`. Read the decision history before correcting an entry.

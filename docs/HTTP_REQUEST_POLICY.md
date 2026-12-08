@@ -24,8 +24,20 @@ and users separately.
 
 Automatic redirects involving Semantic Scholar, including incoming redirects
 from other providers, stop visibly before a second physical HTTP request.
-Configure the intended documented endpoint explicitly. Other providers retain
-normal redirects and unredirected credential headers.
+Configure the intended documented endpoint explicitly. Other providers can redirect within their credential scope. Credentialed cross-origin redirects stop before sending another request.
+
+## Credential destinations
+
+An environment-backed credential belongs to the shipped provider's HTTPS origin. A custom environment name or destination needs an invocation-specific grant. Keep the value in the environment or a private configuration file. Pass the environment **name** and the approved origin (scheme, host and effective port, without a path) on the command line. The overlay can name the credential and its header. It cannot grant destination authority. For an approved proxy at `https://catalogue.example/api` that takes `S2_API_KEY` in `X-Key`, use the actual overlay backend name in place of `catalogue`.
+
+```sh
+python librarian.py --outdir study/lit --queries study/lit/queries.json \
+  --backends-file study/lit/proxy.json --backends catalogue \
+  --credential-host S2_API_KEY=https://catalogue.example \
+  --who Reviewer --reason "Approved catalogue proxy for this search"
+```
+
+Repeat the grant on each new invocation, including retries. Credentialed cross-origin redirects stop visibly. PDF downloads use a direct connection with their own address checks. [PDF downloads](PDF_DOWNLOADS.md)
 
 ## Retry timing
 

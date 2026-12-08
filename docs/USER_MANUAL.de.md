@@ -1,9 +1,9 @@
 ---
 title: "scitech-librarian — Benutzerhandbuch"
-subtitle: "Version 3.6.1"
-date: "2026-09-07"
+subtitle: "Version 3.7.0"
+date: "2026-12-08"
 lang: "de"
-source-digest: "c4cf4991909d7640"
+source-digest: "709d56630860bdb4"
 ---
 
 [English](USER_MANUAL.md) · [Português (Brasil)](USER_MANUAL.pt-BR.md) · [Español](USER_MANUAL.es.md) · **Deutsch** · [Français](USER_MANUAL.fr.md)
@@ -20,6 +20,8 @@ Wenn Software und Forschungsdaten in getrennten Ordnern liegen sollen, folgen Si
 python project.py init --name "Solar cell review" --who Reviewer --reason "Protocol setup"
 python librarian.py --list
 ```
+
+Wählen Sie für jede Suche und Zugangsprüfung die Datenbanken mit `--backends` oder speichern Sie die genehmigte Liste mit `project.py init --backends`. Für Änderungen dient `approve-backends`. Entscheidungen erfordern den tatsächlichen Namen und Grund mit `--who` und `--reason`. Für ein eigenes Ziel für Zugangsdaten geben Sie bei jedem Aufruf `--credential-host ENV=ORIGIN` an. In der Anbieterkonfiguration steht nur der Variablenname. Geben Sie den genauen HTTPS-Ursprung ohne URL-Pfad an.
 
 # 2. Suche formulieren und ausführen
 
@@ -54,6 +56,8 @@ Bei einem Verlaufsfehler beheben Sie die Ursache und übernehmen die gespeichert
 python librarian.py --publish-history RUN_DIR
 ```
 
+Wird eine Suche nach Ende ihres Prozesses noch als laufend geführt, schließen Sie die gespeicherten Belege offline mit `python librarian.py --recover-run RUN_ID --outdir lit` ab. Dabei werden Schreibsperre und gespeicherte Seiten geprüft. Bei älteren Archiven ohne Sperrprotokoll prüfen Sie zuerst, ob der Prozess beendet ist, und ergänzen `--confirm-stopped --who NAME --reason TEXT`. Die ursprüngliche Bedienperson bleibt verzeichnet. `--publish-history` veröffentlicht den gespeicherten Verlauf erneut. `--retry-of` startet einen neuen zugeordneten Versuch.
+
 # 4. Externe Quellen hinzufügen
 
 Exportieren Sie RIS, BibTeX, CSV oder JSON aus Ihrer Literaturverwaltung. `--name` bezeichnet die Quelle. Jeder Import erhält eine dauerhafte ID und bewahrt die Originaldateien, auch wenn Sie denselben Namen verwenden. Nutzen Sie `--method citation` für Literaturverzeichnisse und `--method database` für Datenbankexporte. `project.py status` zeigt die ID.
@@ -77,6 +81,8 @@ python project.py ingest wos.ris --method database \
 Web of Science unterstützt einen berechtigten Starter-API-Schlüssel oder den manuellen Ablauf mit `wos_manual.py prep`, `walk` und `ingest`. Für Testsuchen nutzen Sie `walk --exploratory`, für Pilotexporte `project.py ingest --exploratory`. Verknüpfte Importe übernehmen die Kennzeichnung.
 
 Um zitierte Referenzen oder zitierende Arbeiten zu finden, verwenden Sie `project.py snowball` mit ausdrücklich gewählten Ausgangs-DOIs, Anbietern, Suchrichtung und Abrufgrenze. Der Befehl folgt einer Generation und archiviert einen Zitationsimport. [Ablauf der Zitationssuche](CITATION_SEARCH.md)
+
+Archive, Zeitraum, Datenbanken und Blöcke bestimmen die erfasste Population. Filter für Jahr, Zitationen, Open Access und Metriken bestimmen die Bibliografie. Bei 1.500 Treffern und sechs abgerufenen Datensätzen verbleiben nach einem Ausschluss der Publikationsquelle und einer Dublette vier eindeutige Nachweise. Ein Open-Access-Filter kann einen anzeigen und drei ausblenden. Die 1.494 nicht abgerufenen Treffer betreffen die Abdeckung. Screening und Volltextbeschaffung bleiben unbekannt. Kalenderfilter verwenden den ursprünglichen lokalen Erfassungstag. Bei älteren Zeiten ohne UTC-Abstand ist die Reihenfolge über Zeitzonen hinweg ungewiss. Das Suchdatum eines manuellen Exports bezeichnet die Datenbankabfrage.
 
 # 5. Bericht erstellen und aktualisieren
 
@@ -104,4 +110,6 @@ Verwenden Sie `project.py verify-dois` mit ausdrücklich gewählten Anbietern f�
 
 `journals.py fetch` ruft Zeitschriftenkennzahlen ab. Lizenzierte JCR-Daten können Sie importieren. Nennen Sie zu jeder zitierten Kennzahl den Anbieter und das Jahr.
 
-[Befehls- und Dateireferenz](../AGENTS.md) · [JCR-Import](JCR_IMPORT.md) · [Recherchebeispiel](WALKTHROUGH.md) · [Bekannte Einschränkungen](CODE_REVIEW_v3.6.1.md)
+Für ein genehmigtes privates PDF-Repositorium ergänzen Sie beim ersten Download `--allow-local-network`. Ein erneuter Versuch übernimmt diese Einstellung und die ursprünglichen Grenzen. Das Zeitlimit umfasst den Transfer von der DNS-Auflösung bis zum Ende der Antwort. Bewahren Sie eine vom PDF benannte UTF-8-Begleitdatei zusammen mit dem PDF auf. Über den Beleg lassen sich beide wiederherstellen. Belege können lokale Pfade, Argumente und Studiendaten enthalten. Prüfen Sie die Ausgabe vor der Weitergabe und halten Sie das vollständige Forschungsverzeichnis privat.
+
+[Befehls- und Dateireferenz](../AGENTS.md) · [JCR-Import](JCR_IMPORT.md) · [Recherchebeispiel](WALKTHROUGH.md) · [Historische Prüfung von v3.6.1](CODE_REVIEW_v3.6.1.md)

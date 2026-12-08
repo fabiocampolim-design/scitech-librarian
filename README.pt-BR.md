@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 7086ecb3cd992e91 -->
+<!-- source-digest: bcdfda5e4980b20b -->
 
 [English](README.md) · **Português (Brasil)** · [Español](README.es.md) · [Deutsch](README.de.md) · [Français](README.fr.md)
 
@@ -45,19 +45,19 @@ Guarde a pasta para retomar a revisão. Você pode repetir a busca ou importar r
 
 ## Como ler os fluxogramas PRISMA
 
-| Uma rodada de busca nas bases | Projeto com referências importadas |
+| Uma rodada de busca nas bases | Duas buscas independentes em um projeto |
 | --- | --- |
-| [![Fluxograma de uma rodada com 5.722 resultados nas bases e 1.230 registros únicos](samples/img/simple_p3.png)](samples/simple/report.pdf) | [![Fluxograma do projeto com oito referências adicionais identificadas por busca de citações](samples/img/project_prisma.png)](samples/project/report.pdf) |
+| [![Uma busca com 5.705 resultados e 1.228 referências únicas](samples/img/simple_p3.png)](samples/simple/report.pdf) | [![Projeto com 5.944 resultados e 1.228 referências únicas](samples/img/project_prisma.png)](samples/project/report.pdf) |
 
-No exemplo de uma rodada, as bases informaram **5.722 resultados** nas consultas. O Librarian recuperou **1.325 registros** dentro dos limites da busca. Após a filtragem dos veículos de publicação e a deduplicação, restaram **1.230 registros únicos** para triagem. O fluxograma do projeto inclui também **oito referências** identificadas por busca de citações. Selecione uma figura para abrir o relatório completo em PDF.
+A busca mais recente informou **5.705 resultados** e salvou **1.323 registros**. A remoção de 37 registros por veículo e de 58 duplicatas deixou **1.228 referências únicas**. Nas duas buscas independentes, o projeto somou **5.944 resultados**, salvou **1.328 registros** e manteve as mesmas **1.228 referências únicas**. Na consulta MLP/OpenAlex há mais registros salvos que resultados informados, por isso a lacuna de cobertura continua desconhecida.
 
-O exemplo usa o número de registros únicos como total provisório de registros triados. Nos novos relatórios, o total triado fica desconhecido até o registro das contagens observadas para a população apresentada. Informe os totais reais de triagem, exclusão e inclusão em `prisma.json` para uma rodada ou em `screening.json` para o projeto e gere o relatório novamente. A lista PRISMA-S registra como a busca foi conduzida. [Fluxogramas PRISMA 2020](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [Orientações PRISMA-S](https://www.prisma-statement.org/prisma-search)
+Os totais de triagem e de recuperação de textos completos permanecem desconhecidos. Registre os valores observados em `prisma.json` para uma busca ou em `screening.json` para o projeto. As notas dos exemplos identificam os arquivos de origem, o escopo e o gerador. [Notas dos exemplos](samples/README.md) · [Fluxogramas PRISMA 2020](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [Orientações PRISMA-S](https://www.prisma-statement.org/prisma-search)
 
 ## Para continuar
 
 - [Manual de uso](docs/USER_MANUAL.pt-BR.md) ([HTML](docs/USER_MANUAL.pt-BR.html) · [PDF](docs/USER_MANUAL.pt-BR.pdf)) · [Exemplo de busca](docs/WALKTHROUGH.md)
 - [Instruções para agentes](SKILL.md) · [CLI](AGENTS.md)
-- [Exemplo de relatório de projeto](samples/project/report.md). Os relatórios ilustrados foram gerados com a versão 3.6.0. O [exemplo de atualização de fevereiro](samples/project/report_diff.md) usa registros fictícios.
+- [Exemplo de relatório de projeto](samples/project/report.md). Os relatórios ilustrados foram gerados com a versão 3.7.0. O [exemplo de atualização de fevereiro](samples/project/report_diff.md) usa registros fictícios.
 
 ## Próximas fontes
 

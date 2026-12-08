@@ -38,6 +38,11 @@ For study-specific credentials, copy the template with `cp -n "$LIB/.env.example
 | Web of Science | `wos` | Entitled `WOS_STARTER_KEY`, or use a manual export |
 | NASA ADS | `ads` | `ADS_TOKEN` |
 | arXiv | `arxiv` | No key |
+| IEEE Xplore | `ieee` | Approved `IEEE_API_KEY` |
+| CORE | `core` | Optional `CORE_API_KEY` |
+| Semantic Scholar | `semanticscholar` | Optional `S2_API_KEY`, also used for [citation searching](CITATION_SEARCH.md) |
+| INSPIRE-HEP | `inspire` | No key |
+| Crossref | `crossref` | No key |
 | Unpaywall | Add `--pdfs` | `UNPAYWALL_EMAIL`, or legacy `CONTACT_EMAIL` fallback, for DOI-based open-access link lookups |
 
 ```bash
@@ -122,3 +127,7 @@ Paste one prompt at a time. Replace angle brackets with **absolute paths** and y
 **Prepare an update offline**
 
 > Using <lit>, generate a project update from <YYYY-MM-DD> through <YYYY-MM-DD> with --diff. Show references first seen in this project in the interval. Separate repeat retrievals, unknown database totals and missing screening decisions. Flag pilot runs, exclusions or conflicting evidence that could affect the figures. Give me the report path and stop.
+
+The Sources table ends with **Recording zone**. Use archive IDs together with their run/import dates when tracing a February update. A legacy wall time can leave cross-zone order uncertain. A verified retry can order a same-instant parent and child. A separate search on the same day keeps its own acquisition identity.
+
+In `project.py history`, a clarification appends a note and `verify-evidence` records a dated checksum observation. Preserve `audit/` when moving the project. Progress for PDF and DOI work may use full checkpoints and immutable changed-row recipes. Storage scales with retained changed-row bytes plus the initial and final states for a fixed number of observations per record. Repeatedly growing notices or attempts within one record can still be saved more than once. Original responses, OA and transfer evidence, and report snapshots retain their own stored versions.

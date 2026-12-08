@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 7086ecb3cd992e91 -->
+<!-- source-digest: bcdfda5e4980b20b -->
 
 [English](README.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [Deutsch](README.de.md) · **Français**
 
@@ -45,19 +45,19 @@ Conservez le dossier pour la prochaine mise à jour. Vous pouvez relancer une re
 
 ## Lire les diagrammes PRISMA
 
-| Une recherche dans les bases | Un projet avec des références importées |
+| Une recherche dans les bases | Deux recherches indépendantes dans un projet |
 | --- | --- |
-| [![Diagramme d’une recherche avec 5 722 résultats et 1 230 notices uniques](samples/img/simple_p3.png)](samples/simple/report.pdf) | [![Diagramme du projet avec huit références supplémentaires issues de la recherche par citations](samples/img/project_prisma.png)](samples/project/report.pdf) |
+| [![Une recherche avec 5 705 résultats et 1 228 références uniques](samples/img/simple_p3.png)](samples/simple/report.pdf) | [![Projet avec 5 944 résultats et 1 228 références uniques](samples/img/project_prisma.png)](samples/project/report.pdf) |
 
-Dans l’exemple d’une recherche, les bases ont signalé **5 722 résultats** pour l’ensemble des requêtes. Librarian a récupéré **1 325 notices** dans les limites fixées. Après filtrage des sources de publication et dédoublonnage, **1 230 notices uniques** restaient à examiner. Le diagramme du projet compte aussi **huit références** repérées par recherche de citations. Sélectionnez une figure pour ouvrir le rapport complet en PDF.
+La recherche la plus récente a signalé **5 705 résultats** et enregistré **1 323 notices**. Après retrait de 37 notices selon leur support de publication et de 58 doublons, il restait **1 228 références uniques**. Les deux recherches indépendantes totalisent **5 944 résultats signalés**, **1 328 notices enregistrées** et les mêmes **1 228 références uniques**. La requête MLP/OpenAlex a enregistré plus de notices que de résultats signalés. L’écart de couverture reste donc inconnu.
 
-L’exemple utilise le nombre de notices uniques comme effectif provisoire des notices examinées. Dans les nouveaux rapports, l’effectif examiné reste inconnu tant que les valeurs observées pour cette population ne sont pas saisies. Saisissez vos effectifs réels de sélection, d’exclusion et d’inclusion dans `prisma.json` pour une recherche ou dans `screening.json` pour le projet, puis générez à nouveau le rapport. La liste PRISMA-S documente la conduite de la recherche. [Diagrammes PRISMA 2020](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [Guide PRISMA-S](https://www.prisma-statement.org/prisma-search)
+Les effectifs de sélection et de récupération des textes intégraux restent inconnus. Consignez les valeurs observées dans `prisma.json` pour une recherche ou dans `screening.json` pour un projet. La notice des exemples précise les archives, le périmètre et le générateur. [Notice des exemples](samples/README.md) · [Diagrammes PRISMA 2020](https://www.prisma-statement.org/prisma-2020-flow-diagram) · [Guide PRISMA-S](https://www.prisma-statement.org/prisma-search)
 
 ## Pour aller plus loin
 
 - [Manuel d’utilisation](docs/USER_MANUAL.fr.md) ([HTML](docs/USER_MANUAL.fr.html) · [PDF](docs/USER_MANUAL.fr.pdf)) · [Exemple de recherche](docs/WALKTHROUGH.md)
 - [Instructions pour agents](SKILL.md) · [CLI](AGENTS.md)
-- [Exemple de rapport de projet](samples/project/report.md). Les rapports illustrés ont été produits avec la version 3.6.0. L’[exemple de mise à jour de février](samples/project/report_diff.md) utilise des notices fictives.
+- [Exemple de rapport de projet](samples/project/report.md). Les rapports illustrés ont été produits avec la version 3.7.0. L’[exemple de mise à jour de février](samples/project/report_diff.md) utilise des notices fictives.
 
 ## Évolutions envisagées
 

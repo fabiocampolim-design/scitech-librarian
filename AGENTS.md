@@ -90,6 +90,10 @@ If a provider reports zero hits and returns records, Librarian keeps the zero an
 
 To reparse an archived export, use `project.py ingest FILE --supersedes ORIGINAL_ID --who NAME --reason TEXT`. The correction gets its own import ID and keeps the original search ID, source, method, block, observed hits and search date by default. Supply an option such as `--reported-hits` when correcting that value. Check the new records before excluding the earlier import from reports. If a correction made with an older version lost search details, use the import that still has those details as `ORIGINAL_ID`.
 
+When both `--same-search-as` and `--supersedes` are supplied, an explicit `--search-date` wins, including an empty value that withdraws the date. Otherwise a correction on the explicitly linked search branch supplies its recorded date, including a withdrawal. Other branches cannot establish that default. New batches need their own observed hit count.
+
+Use `runs/ID` or `manual/ID` for membership decisions. An older bare ID resolves only when unique. `records --pending` lists both review stages. When decisions move across confirmed identities, the event retains the prior decision IDs and values. Older releases may be unable to interpret those corrections. Review orphaned keys against original evidence before confirming a duplicate. Agent authorization covers review decisions. Acquisition attribution identifies the operator and rationale.
+
 ## Report
 
 Each project report and each report on a run in the project's `runs/` directory has a receipt under `audit/reports/`. Find its ID with `project.py history`. Use `report.py --outdir DIR --replay RECEIPT_ID --out RESTORE_DIR` to restore the saved output files after a correction. Use an empty destination to keep restored files together.
@@ -111,6 +115,12 @@ Calendar filters use the run start or import day at the original recording locat
 
 `verify-evidence` retains the file bytes and their dated checksum. Repeating verification preserves each observation, and `clarify` appends the reviewer's note. Checksums can detect differences against retained evidence. Detecting deletion or replacement of the entire local history requires an independent retained copy.
 
+A search with 1,500 reported hits and six acquired rows has a coverage gap of 1,494 when the counts are comparable. One venue removal and one duplicate leave four unique references available for screening. An OA view showing one reference omits three from display. Actual screening and full-text figures remain unknown until recorded. Reports separate database, other-method and cross-route overlap. Citation rows retain their acquisition route. Counts-only searches provide no observed screening population.
+
+For `--diff`, first discovery uses project-wide evidence. Date and source selection determine which archived retrievals enter the report. Omitted pilot or excluded discoveries retain their original credit. Legacy unescaped `provider@member` tags can have two plausible splits when names contain `@`. A damaged archive may then leave the selected scope unverified.
+
+Save reported PDF and UTF-8 companion files together when the built-in PDF font lacks a character. The named companion and PDF are both included in the receipt. The report header names the renderer. Archived run metadata preserves the acquisition version, and newer receipts also identify the installed renderer source. Store receipts privately because arguments, files and inputs may expose study details or local paths.
+
 Counts from different databases depend on their coverage and query grammar. A retrieval cap applies in provider order. Compare saved queries when interpreting changes over time.
 
 Check Diagnostics when a manual PRISMA figure shows `--`. The report compares records screened with unique database records available after filtering and deduplication. It checks included reports against assessments from all applicable routes when those counts are known. A contradiction leaves the affected figure unresolved and preserves the submitted values in the screening form.
@@ -125,6 +135,8 @@ Check Diagnostics when a manual PRISMA figure shows `--`. The report compares re
 | `import-csv FILE` | Supply `--provider`, `--year`, `--name-col` and `--value-col`. Use `--issn-col`, `--delimiter` and `--quartile-col` for those source columns. An omitted quartile column retains the prior observation. An explicitly selected blank cell clears it. For ambiguous numbers such as `1,234`, pass `--number-format decimal-point` for 1234 or `--number-format decimal-comma` for 1.234. |
 | `list [--missing METRIC]`, `show [--metric NAME] [--limit N]` | Find missing values or inspect saved metrics by year. |
 
+The metric registry keeps its established primary ISSN and order for lookup. Each source observation retains the supplied field names and identifier order. A registry position alone does not establish an edition or print/electronic role.
+
 ## Files researchers use
 
 | Under the project directory | Contents |
@@ -135,7 +147,10 @@ Check Diagnostics when a manual PRISMA figure shows `--`. The report compares re
 | `pdfs/downloads/<download-id>/`, `pdfs/files/`, `pdfs/corrupt/` | Attributed download manifests and attempts, verified files named by record identity and content checksum, and preserved damaged cache files encountered during repair. |
 | `verification/<verification-id>/` | Dated provider metadata, notices, DOI candidates requiring review, response checkpoints, a readable summary and audit evidence. |
 | `screening_assistance/<artifact-id>/` | Exact rules, criterion evidence, missing metadata and reproducible review samples, separate from authoritative screening decisions. |
-| `project.json` | Labels, member exclusions, block aliases and report defaults |
+| `project.json` | Project description, approved backends, labels, member exclusions, block aliases, defaults and attributed project decision history |
+| `audit/` | Report receipts, evidence blobs, operations and progress recipes. Preserve this directory with the project for replay, retries and verification. |
+| `manual_wos/` | Guided queries, edited checklists, observed counts, session IDs, RIS batches and combined formal exports |
+| `inbox/` | Exports waiting for `project.py ingest --inbox` |
 | `counts_history.csv` | `timestamp,block,backend,count,run_id` for current archives. Older four-column rows retain timestamp IDs. |
 | `prisma.json` in a run, `screening.json` at project level | Researcher-supplied screening totals. In the project form, `members` lists the archives covered, as `runs/<id>` or `manual/<id>`. Confirm the list against the screening log. |
 | `journals/metrics.json`, `reports/`, `logs/` | Saved metrics, project reports and invocation logs |
@@ -144,6 +159,6 @@ Check Diagnostics when a manual PRISMA figure shows `--`. The report compares re
 
 If a project report flags an import’s parsed records, compare them with its archived originals and use `ingest --supersedes ID --who NAME --reason TEXT` for a correction. For older imports without a parsed-record checksum, Librarian compares the saved rows with what its current parser reads from surviving originals. Parser updates can explain a difference. The report labels older named imports whose original evidence is unavailable.
 
-Merged records carry a source tag in `found_by` and a date in `first_seen`. Records match by DOI or by full normalized title, year and authors. With insufficient metadata, Librarian preserves separate occurrences. Review ambiguous records against the original inputs. [Known issues and supporting evidence](docs/CODE_REVIEW_v3.6.1.md)
+Merged records carry a source tag in `found_by` and a date in `first_seen`. Records match by DOI or by full normalized title, year and authors. With insufficient metadata, Librarian preserves separate occurrences. Review ambiguous records against the original inputs. [Historical v3.6.1 review](docs/CODE_REVIEW_v3.6.1.md)
 
 Optional publication types and richer bibliography fields survive supported imports, merges and BibTeX/CSL/RIS/CSV exports. Conflicting source values remain in bibliography evidence; no thesis degree or author order is guessed. [Bibliography schema and interchange limits](docs/BIBLIOGRAPHY_METADATA.md)
