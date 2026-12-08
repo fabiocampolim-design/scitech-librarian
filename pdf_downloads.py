@@ -19,7 +19,7 @@ import socket
 import threading
 import time
 from urllib.error import HTTPError
-from urllib.parse import quote, quote_plus, unquote, urlsplit, urlunsplit, urljoin, parse_qsl
+from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlsplit, urlunsplit, urljoin
 from urllib.request import Request, HTTPHandler, HTTPSHandler, HTTPRedirectHandler, ProxyHandler, build_opener
 import uuid
 
@@ -49,6 +49,7 @@ def _sanitized(value, known_urls=()):
     """URL hashes preserve exact identity; logs keep no capabilities or userinfo."""
     secrets = set()
     title_secrets = set()
+    raw_title_values = set()
     pattern = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"']+")
     def inspect(item, field=""):
         if isinstance(item, dict):
@@ -61,12 +62,16 @@ def _sanitized(value, known_urls=()):
             for url in ([item] if field in _URL_FIELDS else pattern.findall(item)):
                 try:
                     p = urlsplit(url)
-                    for name, part in parse_qsl(p.query):
-                        if not part:
+                    for pair in p.query.split("&"):
+                        name, _, raw = pair.partition("=")
+                        if not raw:
                             continue
+                        part = unquote_plus(raw)
                         secrets.add(part)
-                        if not _public_pdf_selector(name, part):
+                        if not _public_pdf_selector(unquote_plus(name), part):
                             title_secrets.add(part)
+                            # Re-encoding loses the original hex case and optional escapes.
+                            raw_title_values.add(raw)
                     identity = {v for v in (p.username, p.password, p.fragment) if v}
                     secrets.update(identity)
                     title_secrets.update(identity)
@@ -78,6 +83,7 @@ def _sanitized(value, known_urls=()):
     # Match longest first in one pass, even for short capabilities embedded
     # in words. The published record key still resolves the original title.
     title_values = {variant for v in title_secrets for variant in (v, quote(v, safe=""), quote_plus(v))}
+    title_values.update(raw_title_values)
     # Project bibliography keys case-fold and collapse whitespace in bylines
     # and titles. Use precisely that normalization for matching identity copies.
     normalized = {" ".join(v.casefold().split()) for v in title_values}
@@ -104,11 +110,11 @@ def _sanitized(value, known_urls=()):
             return "[invalid-link]"
     def scrub(item, field=""):
         if isinstance(item, dict):
-            safe = {k: scrub(v, k) for k, v in item.items() if k != "_prior_private_aliases"}
-            if item.get("_prior_private_aliases"):
+            safe = {k: scrub(v, k) for k, v in item.items() if k != "_private_aliases"}
+            if item.get("_private_aliases"):
                 for index, alias in enumerate(item["aliases"]):
                     ref = project.pdf_reference(alias)
-                    if ref in item["_prior_private_aliases"]:
+                    if ref in item["_private_aliases"]:
                         safe["aliases"][index] = ref
             if item.get("key_encoding") == "sha256":
                 safe["key"] = item["key"]
@@ -684,12 +690,13 @@ def _collect(outdir, member_ids=None, keys=None):
     mapping, ambiguous = context["review_mapping"], context["ambiguous_retry_keys"]
     rows = [dict(row, _download_member=project.member_ref(member)) for member in members
             for row in project.member_records(member, p["block_aliases"])]
-    sources, aliases, oa_links = {}, {}, {}
+    sources, aliases, observed_keys, oa_links = {}, {}, {}, {}
     for row in rows:
         original = project.rec_key(row)
         base = context["retry_record_keys"].get(row["occurrence_id"], original)
         key = row["_download_key"] = mapping.get(base, base)
         sources.setdefault(key, set()).add(row["_download_member"])
+        observed_keys.setdefault(key, set()).add(original)
         links = oa_links.setdefault(key, set())
         for evidence in [row, *row.get("oa_evidence", [])]:
             links.update(evidence[k] for k in ("oa_pdf", "oa_url") if evidence.get(k))
@@ -710,6 +717,9 @@ def _collect(outdir, member_ids=None, keys=None):
         entries[key] = {"key": key, "title": row.get("title", ""), "members": sorted(sources[key]),
                         "aliases": sorted(aliases[key]), "raw_urls": urls if not reason else [], "skip": reason,
                         "oa_links": sorted(oa_links[key])}
+        # Matching uses the global duplicate/retry group. Publish a text key
+        # only when a record in this scope supplies its own display evidence.
+        entries[key]["_private_aliases"] = {project.pdf_reference(a) for a in aliases[key] - observed_keys[key]}
     if keys is not None:
         wanted = _resolve_keys(entries, keys)
         entries = {key: row for key, row in entries.items() if key in wanted}
@@ -731,6 +741,17 @@ def _save(outdir, folder, state, known_urls=()):
                           "pdf_download_checkpoint", state["who"], state["reason"])
 
 
+def _publication_key(row):
+    key = row["key"]
+    if "key_encoding" in row:
+        return {"key": key, "key_encoding": row["key_encoding"]}
+    if row.get("_private_aliases"):
+        ref = project.pdf_reference(key)
+        if ref in row["_private_aliases"]:
+            return {"key": ref, "key_encoding": "sha256"}
+    return {"key": key}
+
+
 def _run(outdir, selection, members, *, limit, timeout, max_bytes, allow_local_network, who, reason,
          retry_of=None, original_selection=None, diagnostics=None):
     ident = "pdf-" + datetime.now().strftime("%Y%m%dT%H%M%S") + "-" + str(uuid.uuid4())
@@ -746,16 +767,14 @@ def _run(outdir, selection, members, *, limit, timeout, max_bytes, allow_local_n
              "who": who or os.environ.get("LIBRARIAN_ACTOR"), "reason": reason or os.environ.get("LIBRARIAN_REASON"),
              "limit": limit, "timeout": timeout, "max_bytes": max_bytes, "retry_of": retry_of,
              "allow_local_network": allow_local_network, "diagnostics": diagnostics,
-             "skipped": [{"key": r["key"], "reason": r["skip"]} for r in skipped],
+             "skipped": [{**_publication_key(r), "reason": r["skip"]} for r in skipped],
              "not_selected": len(eligible) - len(selected), "records": [], "source": lib._source_identity()}
     if original_selection is not None:
         state.update(original_selection=original_selection, retry_targets=len(selected))
     for row in selected:
-        identity = {"key": row["key"]}
-        if "key_encoding" in row:
-            identity["key_encoding"] = row["key_encoding"]
-        if row.get("_prior_private_aliases"):
-            identity["_prior_private_aliases"] = row["_prior_private_aliases"]
+        identity = _publication_key(row)
+        if row.get("_private_aliases"):
+            identity["_private_aliases"] = row["_private_aliases"]
         state["records"].append({**identity, "title": row["title"], "members": row["members"],
                                   "aliases": row.get("aliases", [row["key"]]),
                                   "urls": [{"url": u, "sha256": _sha(u)} for u in row["raw_urls"]],
@@ -855,15 +874,12 @@ def _retry_projection(row, previous, checked):
     missing_private_url = any(u["sha256"] not in current_urls and _sha(u["url"]) != u["sha256"]
                               for u in previous["urls"])
     prior = {previous["key"], *previous.get("aliases", [])}
-    def reference(key):
-        opaque = project.pdf_reference(key)
-        if opaque in prior or (missing_private_url and not (checked and key in prior)):
-            return opaque
-        return key
-    result = dict(row, key=reference(row["key"]))
-    result["_prior_private_aliases"] = {project.pdf_reference(a) for a in row["aliases"] if reference(a) != a}
-    if result["key"] != row["key"]:
-        result["key_encoding"] = "sha256"
+    private = set(row["_private_aliases"])
+    for alias in row["aliases"]:
+        ref = project.pdf_reference(alias)
+        if ref in prior or (missing_private_url and not (checked and alias in prior)):
+            private.add(ref)
+    result = dict(row, _private_aliases=private)
     prior_title = previous.get("title") or ""
     if missing_private_url or "[redacted]" in prior_title or prior_title == "[see archived record]":
         display = _sanitized({"title": row["title"]}, row["oa_links"])["title"]

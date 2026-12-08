@@ -192,6 +192,99 @@ class WorkflowTests(unittest.TestCase):
         canonical, = json.loads((self.out / "manual" / member / "records.json").read_bytes())
         self.assertEqual((canonical["title"], canonical["oa_pdf"]), (title, url))
 
+    def pdf_evidence(self, state, *, transferred=True):
+        folder = self.out / "pdfs/downloads" / state["id"]
+        manifests = [path.read_text() for path in folder.rglob("*.json")]
+        events = [e for e in pdfs.audit.stored_events(self.out)
+                  if e["action"] in {"pdf_download_checkpoint", "pdf_transfer"} and state["id"] in e["target"]]
+        actions = {"pdf_download_checkpoint", "pdf_transfer"} if transferred else {"pdf_download_checkpoint"}
+        self.assertEqual({e["action"] for e in events}, actions)
+        return manifests + [(self.out / "audit/blobs" / e["after"]).read_text() for e in events]
+
+    def test_source_query_spelling_is_masked_in_pdf_title_and_checkpoint_blobs(self):
+        raw = "Synthetic%2fValue"
+        second = "Arch%69ve+%2bIssue"
+        title = "Test " + raw + ", " + second + " and synthetic/Value"
+        url = "https://example.invalid/paper?download=1&resource=" + raw + "&resource=" + second
+        row = dict(fixtures.record(), title=title, doi="", oa_pdf=url)
+        member = self.add(row)
+        with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", return_value=fixtures.Response()) as opened:
+            state = pdfs.download(self.out, member_ids=[member])
+        self.assertEqual(opened.call_args.args, (url,))
+        self.assertEqual(state["summary"]["downloaded"], 1)
+        for evidence in self.pdf_evidence(state):
+            self.assertNotIn(raw.casefold(), evidence.casefold())
+            self.assertNotIn(second.casefold(), evidence.casefold())
+        entry, = state["records"]
+        self.assertEqual(entry["title"], "Test [redacted], [redacted] and synthetic/Value")
+        self.assertEqual(entry["key"], project.pdf_reference(project.rec_key(row)))
+        original, = json.loads((self.out / "manual" / member / "records.json").read_bytes())
+        self.assertEqual((original["title"], original["oa_pdf"]), (title, url))
+
+    def test_restricted_member_uses_opaque_out_of_scope_duplicate_alias_in_checkpoint_blobs(self):
+        token = "OmItTeD-fixture-capability"
+        selected = fixtures.record()
+        omitted = dict(fixtures.record(), doi="", title="Other " + token,
+                       oa_pdf="https://example.invalid/?grant=" + token)
+        selected_member = self.add(selected)
+        omitted_member = self.add(omitted)
+        safe_key, hidden_key = project.rec_key(selected), project.rec_key(omitted)
+        opaque = project.pdf_reference(hidden_key)
+        argv = ["project.py", "confirm-duplicate", safe_key, hidden_key, "--who", "Tester",
+                "--reason", "Same paper", "--outdir", str(self.out)]
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()):
+            self.assertEqual(project.main(), 0)
+        project_before = (self.out / "project.json").read_bytes()
+        with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", return_value=fixtures.Response()) as opened:
+            state = pdfs.download(self.out, member_ids=[selected_member], keys=[opaque])
+        self.assertEqual(opened.call_count, 1)
+        self.assertEqual(opened.call_args.args, (selected["oa_pdf"],))
+        self.assertEqual(state["summary"]["downloaded"], 1)
+        entry, = state["records"]
+        self.assertEqual(state["members"], ["manual/" + selected_member])
+        self.assertEqual((entry["key"], entry["members"]), (safe_key, state["members"]))
+        for evidence in self.pdf_evidence(state):
+            self.assertNotIn(token.casefold(), evidence.casefold())
+        self.assertEqual(set(entry["aliases"]), {safe_key, opaque})
+        self.assertEqual((self.out / "project.json").read_bytes(), project_before)
+        original, = json.loads((self.out / "manual" / omitted_member / "records.json").read_bytes())
+        self.assertEqual(project.rec_key(original), hidden_key)
+
+    def test_global_primary_without_scoped_display_evidence_is_opaque_on_transfer_and_retry(self):
+        omitted = dict(fixtures.record(), doi="", title="A Omitted-Fixture-Value",
+                       oa_pdf="https://example.invalid/?resource=Omitted-Fixture-Value")
+        selected = dict(fixtures.record(), doi="", title="Zoology")
+        self.add(omitted)
+        member = self.add(selected)
+        hidden_key, safe_key = project.rec_key(omitted), project.rec_key(selected)
+        reference = project.pdf_reference(hidden_key)
+        argv = ["project.py", "confirm-duplicate", safe_key, hidden_key, "--who", "Tester",
+                "--reason", "Same paper", "--outdir", str(self.out)]
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()):
+            self.assertEqual(project.main(), 0)
+        with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", side_effect=OSError("offline")):
+            failed = pdfs.download(self.out, member_ids=[member], keys=[safe_key])
+        with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", return_value=fixtures.Response()) as opened:
+            state = pdfs.retry(self.out, failed["id"])
+        self.assertEqual(opened.call_count, 1)
+        self.assertEqual(opened.call_args.args, (selected["oa_pdf"],))
+        self.assertEqual(state["summary"]["downloaded"], 1)
+        for evidence in self.pdf_evidence(state) + self.pdf_evidence(failed, transferred=False):
+            self.assertNotIn("omitted-fixture-value", evidence.casefold())
+        entry, = state["records"]
+        self.assertEqual((entry["key"], entry["key_encoding"]), (reference, "sha256"))
+        self.assertEqual(set(entry["aliases"]), {reference, safe_key})
+        with patch.object(pdfs, "_open", side_effect=AssertionError("verified PDF should be reused")):
+            reused = pdfs.download(self.out, member_ids=[member], keys=[reference])
+        self.assertEqual(reused["summary"]["cached"], 1)
+        self.assertEqual(entry["file"]["path"], reused["records"][0]["file"]["path"])
+        closed = self.add(dict(selected, is_oa=False, oa_pdf=""))
+        with patch.object(pdfs, "_open", side_effect=AssertionError("closed record fetched")):
+            skipped = pdfs.download(self.out, member_ids=[closed], keys=[reference])
+        self.assertEqual(skipped["skipped"], [{"key": reference, "key_encoding": "sha256", "reason": "not_open"}])
+        for evidence in self.pdf_evidence(skipped, transferred=False):
+            self.assertNotIn("omitted-fixture-value", evidence.casefold())
+
     def test_title_based_record_identity_is_safe_and_resolvable_for_pdf_retries(self):
         token = "sEnSiTiVe-MixedCase-fixture"
         row = dict(fixtures.record(), doi="", title="Ancient pottery " + token,
