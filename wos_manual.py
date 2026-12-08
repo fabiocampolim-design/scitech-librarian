@@ -420,7 +420,8 @@ def ingest(search_id="", *, who=None, reason=None) -> None:
             archived[member["id"]] = member
             print(f"  {block}: reported hits {info['reported_hits'] if info['reported_hits'] is not None else 'unknown'}, "
                   f"retrieved {member['source']['n_records']} in this batch")
-        _write_exports(archived.values(), set(load_project(OUTDIR)["exclude"]))
+        included = {m["id"] for m in members(OUTDIR) if m["kind"] == "manual"}
+        _write_exports(archived.values(), archived.keys() - included)
 
 
 def status() -> None:

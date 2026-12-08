@@ -32,6 +32,7 @@ def add_parsers(sub):
     for name, description in help_text.items():
         parser = sub.add_parser(name, help=description)
         if name == "records":
+            parser.add_argument("--pending", action="store_true", help="list only papers with unfinished screening")
             continue
         parser.add_argument("--agent", action="store_true", help="act under the named agent's recorded grant")
         if name in ("authorize", "revoke"):
@@ -80,18 +81,76 @@ def _valid_total(field, value):
     return type(value) is int and value >= 0
 
 
+_PAPER_ACTIONS = ("screen-title", "screen-fulltext", "study")
+
+
+class _PaperRevisions:
+    """Track unsuperseded events independently of today's confirmed identities."""
+    def __init__(self):
+        self.by_key = defaultdict(set)
+        self.entries = {}
+        self.order = 0
+
+    def previous(self, action, keys):
+        candidates = {ident for key in keys for ident in self.by_key.get((action, key), ())}
+        relevant = [self.entries[ident] for ident in candidates
+                    if keys.issuperset(self.entries[ident][1]["evidence"]["records"])]
+        return [event for _, event in sorted(relevant)]
+
+    def apply(self, entry, previous):
+        # Earlier releases linked same-target corrections explicitly and recorded
+        # the complete cluster even when the operand differed from its predecessor.
+        retired = {e["id"] for e in previous}
+        retired.add(entry["supersedes"])
+        for ident in retired:
+            pair = self.entries.pop(ident, None)
+            if pair:
+                prior = pair[1]
+                for key in prior["evidence"]["records"]:
+                    self.by_key[prior["action"], key].discard(ident)
+        self.order += 1
+        self.entries[entry["id"]] = self.order, entry
+        for key in entry["evidence"]["records"]:
+            self.by_key[entry["action"], key].add(entry["id"])
+
+
+def _paper_revisions(project):
+    revisions = _PaperRevisions()
+    for entry in project.get("history", ()):
+        if entry["action"] in _PAPER_ACTIONS:
+            prior = revisions.previous(entry["action"], set(entry["evidence"]["records"]))
+            revisions.apply(entry, prior)
+    return revisions
+
+
+def _prior_values(entries):
+    return [{"id": e["id"], "value": e["after"]} for e in entries]
+
+
 def validate_history(events):
     """Check review-specific payloads and the authority that existed when each action was taken."""
     prior, grants = {}, {}
-    for e in events:
+    revisions = _PaperRevisions()
+    for index, e in enumerate(events):
         action, target = e["action"], e["target"]
         if action not in {"authorization", "study", "screen-title", "screen-fulltext", "duplicate", "aggregate", "reconcile"}:
             continue
         evidence, value = e.get("evidence"), e["after"]
         previous = prior.get((action, target), {})
-        if (not e["who"] or not e["reason"] or not isinstance(evidence, dict)
-                or e["before"] != previous.get("after") or e["supersedes"] != previous.get("id")):
-            raise ValueError(f"invalid revision or missing review evidence in event {e['id']}")
+        if not e["who"] or not e["reason"] or not isinstance(evidence, dict):
+            raise ValueError(f"missing review evidence in history[{index}] event {e['id']}")
+        if action in _PAPER_ACTIONS:
+            keys = evidence.get("records")
+            if not _strings(keys):
+                raise ValueError(f"invalid record evidence in history[{index}] event {e['id']}")
+            relevant = revisions.previous(action, set(keys))
+            if "prior_decisions" in evidence:
+                if evidence["prior_decisions"] != _prior_values(relevant):
+                    raise ValueError(f"invalid prior decisions in history[{index}] event {e['id']}")
+                previous = relevant[-1] if relevant else {}
+            revisions.apply(e, relevant)
+        if e["before"] != previous.get("after") or e["supersedes"] != previous.get("id"):
+            raise ValueError(f"invalid revision or missing review evidence in history[{index}] event {e['id']}")
         actor = e["who"].casefold()
         if actor in grants:
             grant = grants[actor]
@@ -99,7 +158,7 @@ def validate_history(events):
         else:
             authorized = evidence.get("authority") == "reviewer"
         if not authorized:
-            raise ValueError(f"invalid review authorization in event {e['id']}")
+            raise ValueError(f"invalid review authorization in history[{index}] event {e['id']}")
         keys = evidence.get("records")
         if action == "authorization":
             name = evidence.get("agent")
@@ -126,7 +185,7 @@ def validate_history(events):
                 valid = (value in ("aggregate", "records", "form") and isinstance(support.get("values"), dict)
                          and value in support["values"] and isinstance(support.get("versions"), dict))
         if not valid:
-            raise ValueError(f"invalid {action} evidence in review event {e['id']}")
+            raise ValueError(f"invalid {action} evidence in review history[{index}] event {e['id']}")
         prior[(action, target)] = e
     _duplicate_groups(_pair_decisions(prior))
 
@@ -295,10 +354,8 @@ def _decisions(project, mapping, retry_aliases=None):
     """A consolidated decision applies while that set of papers is still confirmed as one."""
     versions = defaultdict(dict)
     retry_aliases = retry_aliases or {}
-    for e in project.get("history", ()):
+    for _, e in _paper_revisions(project).entries.values():
         action, target = e["action"], e["target"]
-        if action not in ("screen-title", "screen-fulltext", "study"):
-            continue
         keys = e["evidence"]["records"]
         canonical = mapping.get(target, target)
         if any(mapping.get(key, key) != canonical for key in keys):
@@ -307,6 +364,78 @@ def _decisions(project, mapping, retry_aliases=None):
             versions[(action, canonical)][retry_aliases.get(key, key)] = e
     return {index: list({e["id"]: e for e in by_key.values()}.values())
             for index, by_key in versions.items()}
+
+
+def correction_orphans(data):
+    """Check the acquired population before a report filters its displayed papers."""
+    mapping = data["review_mapping"]
+    prior_members = {ref for refs in data["correction_ancestors"].values() for ref in refs}
+    _, routes, _ = _selected(data, mapping)
+    notes = []
+    for _, event in _paper_revisions(data["project"]).entries.values():
+        evidence = event["evidence"]
+        if not prior_members.intersection(evidence["members"]):
+            continue
+        if all(mapping.get(key, key) not in routes for key in evidence["records"]):
+            notes.append(f"Decision {event['id']} ({event['action']}) for {event['target']} has no selected target "
+                         "after import correction. Verify the archived occurrences before using confirm-duplicate.")
+    return notes
+
+
+def review_notes(d):
+    """Identify selected papers needing adjudication and decisions left without a target."""
+    p, mapping = d["project"], d["review_mapping"]
+    _, routes, sources = _selected(d, mapping)
+    methods = {"manual/" + m["id"]: m["method"] for m in d["members"] if m["kind"] == "manual"}
+    other_methods = defaultdict(set)
+    for key, members in sources.items():
+        other_methods[mapping.get(key, key)].update(methods[m] for m in members if m in methods)
+    events = _decisions(p, mapping, d["retry_aliases"])
+    notes = list(d.get("orphan_notes", ()))
+    for _, event in _paper_revisions(p).entries.values():
+        evidence, action = event["evidence"], event["action"]
+        group = {mapping.get(key, key) for key in evidence["records"]}
+        pending = [key for key in sorted(group.intersection(routes)) if not events.get((action, key))]
+        if len(group) > 1 and pending:
+            notes.append(f"Decision {event['id']} ({action}) needs re-review after its duplicate group split: "
+                         + ", ".join(pending))
+    for (action, canonical), entries in events.items():
+        if canonical not in routes:
+            continue
+        outcome, _ = _decision(events, action, canonical)
+        if outcome is None and len(entries) > 1:
+            notes.append(f"Conflicting {action} decisions for {canonical} require re-review: "
+                         + ", ".join(e["id"] for e in entries))
+        if action == "screen-title" and outcome == "exclude" and routes[canonical] == {"other"}:
+            reasons = dict.fromkeys(e["reason"] for e in entries)
+            route = ", ".join(sorted(other_methods[canonical]))
+            notes.append(f"Other methods ({route}): {canonical} excluded at title screening before retrieval. "
+                         + " / ".join(reasons))
+    return notes
+
+
+def _screening_rows(data):
+    mapping = data["review_mapping"]
+    refs, routes, _ = _selected(data, mapping)
+    events = _decisions(data["project"], mapping, data["retry_aliases"])
+    for key, title in sorted(refs.items()):
+        canonical = mapping.get(key, key)
+        stage = _decision(events, "screen-title", canonical)[0]
+        full = _decision(events, "screen-fulltext", canonical)[0]
+        if stage == "exclude":
+            full = "ineligible"
+        title_needed = "database" in routes[canonical]
+        yield key, title, stage or ("pending" if title_needed else "optional"), full or "pending"
+
+
+def screening_progress(data):
+    rows = {data["review_mapping"].get(key, key): (title, full)
+            for key, _, title, full in _screening_rows(data)}
+    titles = [title for title, _ in rows.values() if title != "optional"]
+    fulltexts = [full for title, full in rows.values() if title != "pending" and full != "ineligible"]
+    return (f"Title screening: {sum(t != 'pending' for t in titles)}/{len(titles)}. "
+            f"Full-text outcomes for eligible records: {sum(f not in ('pending', 'sought') for f in fulltexts)}"
+            f"/{len(fulltexts)}.")
 
 
 def _decision(events, stage, key):
@@ -443,12 +572,13 @@ def _total(field, value):
 def handle(args, outdir, p):
     """Apply the requested command to the locked manifest. Its caller commits the result."""
     import report
+    import project
     cmd = args.cmd
     if cmd == "records":
         data = report.load_project(outdir)
-        refs, _, _ = _selected(data, data["review_mapping"])
-        for key, title in sorted(refs.items()):
-            print(f"{key}\t{title}")
+        for key, title, stage, full in _screening_rows(data):
+            if not args.pending or stage == "pending" or full in ("sought", "pending"):
+                print(f"{key}\t{title}\ttitle={stage}\tfulltext={full}")
         return 0
     who, reason = audit.identity(args, required=True)
     latest = _latest(p)
@@ -460,13 +590,22 @@ def handle(args, outdir, p):
         raise ValueError("only a human researcher can authorize or revoke an agent")
     evidence = {"authority": grant["id"]} if as_agent else {"authority": "reviewer"}
 
+    revisions = _paper_revisions(p)
+
     def record(action, target, value, **proof):
         prev = latest.get((action, target))
+        previous = [prev] if prev else []
+        if action in _PAPER_ACTIONS:
+            previous = revisions.previous(action, set(proof["records"]))
+            proof["prior_decisions"] = _prior_values(previous)
+            prev = previous[-1] if previous else None
         entry = audit.record(p, action, target, prev["after"] if prev else None, value,
-                             who, reason, evidence=dict(evidence, **proof))
+                             who, reason, evidence=dict(evidence, **proof), prior=prev)
+        if action in _PAPER_ACTIONS:
+            revisions.apply(entry, previous)
         latest[(action, target)] = entry
-        if prev:
-            print(f"Corrected {prev['id']} recorded by {prev['who']}.")
+        for earlier in previous:
+            print(f"Corrected {earlier['id']} recorded by {earlier['who']}.")
         print(f"{entry['id']}  {action}  {target}")
         return entry
 
@@ -480,8 +619,11 @@ def handle(args, outdir, p):
         return 0
 
     requested = getattr(args, "members", None)
-    if requested and len(set(requested)) != len(requested):
-        raise ValueError("--members contains repeated archive IDs")
+    if requested:
+        index = project._archive_index(outdir, p)
+        requested = [project.resolve_member(index, operand) for operand in requested]
+        if len(set(requested)) != len(requested):
+            raise ValueError("--members contains repeated archive IDs")
     d = report.load_project(outdir, member_refs=requested) if requested else report.load_project(outdir)
     scope = d["screening_members"]
     if requested and set(requested) != set(scope or ()):
@@ -502,38 +644,50 @@ def handle(args, outdir, p):
         cluster = sorted(groups.get(canonical, {key}))
         return {"records": cluster, "members": sorted({m for k in cluster for m in sources[k]})}
 
-    def correction_key(action, key):
-        if aliases:
-            for entry in reversed(p.get("history", [])):
-                old = entry["target"]
-                if entry["action"] == action and aliases.get(old, old) == aliases.get(key, key):
-                    return old
-        return key
+    def operand(key):
+        normalized = project.rec_key({"doi": key})
+        return normalized if normalized.startswith("10.") else key
 
     if cmd == "screen":
-        canonical = paper(args.record)
+        key = operand(args.record)
+        canonical = paper(key)
         title = _decision(events, "screen-title", canonical)[0]
         if args.stage == "title" and args.outcome not in ("include", "exclude"):
             raise ValueError(f"{args.outcome} applies only to fulltext")
         if args.stage == "fulltext" and (title == "exclude" or ("database" in routes[canonical] and title != "include")):
             raise ValueError("a database record needs an included title decision before full-text screening")
         action = "screen-" + args.stage
-        record(action, correction_key(action, args.record), args.outcome, **proof(args.record))
+        record(action, key, args.outcome, **proof(key))
     elif cmd in ("link-study", "unlink-study"):
         keys = args.records if cmd == "link-study" else [args.record]
         study = args.study.strip() if cmd == "link-study" else None
         if cmd == "link-study" and not study:
             raise ValueError("supply a study ID")
-        papers = [(key, paper(key)) for key in dict.fromkeys(keys)]
+        papers = [(key, paper(key)) for key in dict.fromkeys(map(operand, keys))]
         for key, canonical in papers:
             if cmd == "link-study" and _decision(events, "screen-fulltext", canonical)[0] != "include":
                 raise ValueError(f"{key} needs an included full-text decision")
         for key, _ in papers:
-            record("study", correction_key("study", key), study, **proof(key))
+            record("study", key, study, **proof(key))
     elif cmd.endswith("-duplicate"):
-        a, b = sorted((args.left, args.right))
-        paper(a)
-        paper(b)
+        a, b = sorted(map(operand, (args.left, args.right)))
+        prior_pair = latest.get(("duplicate", _encoded([a, b])))
+        historical = d["historical_sources"]
+        for key, other in ((a, b), (b, a)):
+            if key in refs:
+                continue
+            if cmd == "revoke-duplicate" and prior_pair and prior_pair["after"]:
+                # Withdrawal refers to this exact saved confirmation even if an archive is gone.
+                sources[key].update(prior_pair["evidence"]["members"])
+                continue
+            # Resolve a former occurrence only against an included correction
+            # descended from that exact verified archive, never from row similarity.
+            allowed = {prior for member in sources[other]
+                       for prior in d["correction_ancestors"].get(member, ())}
+            matched = allowed.intersection(historical.get(key, ()))
+            if other not in refs or not matched:
+                paper(key)   # issue the ordinary unknown-record error
+            sources[key].update(matched)
         if a == b:
             raise ValueError("duplicate decisions require two distinct record keys")
         target = _encoded([a, b])

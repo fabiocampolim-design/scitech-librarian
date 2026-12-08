@@ -35,6 +35,7 @@ class DecisionHistoryTests(unittest.TestCase):
 
     def test_project_changes_preserve_actor_reason_values_and_correction_in_a_portable_history(self):
         self.cli("init", "--name", "Oxygen", "--backends", "ads", who="Fabio", reason="Approved protocol")
+        project.write_json(self.study / "runs" / "batch" / "counts.json", {"A": {"ads": 0}})
         for command, who, reason in [
                 (["label", "batch", "pilot"], "Ana", "Initial classification"),
                 (["label", "batch", "formal"], "Fabio", "Verified against protocol"),

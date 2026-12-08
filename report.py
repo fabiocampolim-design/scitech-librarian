@@ -400,7 +400,7 @@ def _archived_replays(run, meta, records, junk):
     return set(), {}
 
 
-def load_run(run: Path) -> dict:
+def load_run(run: Path, *, with_context=True) -> dict:
     """Everything the report needs, read from one archived run directory.
     Runs made before meta.json existed still load; missing pieces degrade."""
     run = Path(run)
@@ -418,7 +418,7 @@ def load_run(run: Path) -> dict:
     blocks = _run_map(run, "blocks", modern)
     uniq = _json(run / "all_records.json", [], required=modern)
     junk = _run_junk(run, meta)
-    prisma = _screening(run / "prisma.json")
+    prisma = _screening(run / "prisma.json") if with_context else {}
     raw = {}
     if _project:
         member = {"path": run, "id": run.name, "kind": "run", "meta": meta,
@@ -445,7 +445,7 @@ def load_run(run: Path) -> dict:
     if replays:
         state["status"] = "partial"
     log = (run / "run.log").read_text(encoding="utf-8", errors="replace") \
-        if (run / "run.log").exists() else ""
+        if with_context and (run / "run.log").exists() else ""
     outdir = run.parent.parent
     if "started" not in meta:
         m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})", run.name.partition("-")[0])
@@ -463,8 +463,8 @@ def load_run(run: Path) -> dict:
             "counts": counts, "errors": errors, "state": state.get("status"), "oa": _run_oa(run, meta), "queries": queries, "blocks": blocks,
             "block_names": block_names, "backends": backends,
             "unique": uniq, "raw": raw, "junk": junk, "prisma": prisma,
-            "log": log, "history": _history(outdir), "project": None, "members": [],
-            "journals": _journals.load_store(outdir) if _journals else {},
+            "log": log, "history": _history(outdir) if with_context else None, "project": None, "members": [],
+            "journals": _journals.load_store(outdir) if with_context and _journals else {},
             "prisma_file": run / "prisma.json", "outdir": outdir, "filters": {}}
 
 
@@ -542,7 +542,7 @@ def _manual_selection(d, backends=None, blocks=None):
         # database hit count establishes how many records the search identified.
         m["identified_by_block"] = {}
         block = src.get("block") or "MANUAL"
-        block = d["project"]["block_aliases"].get(block, block)
+        block = d["resolved_block_aliases"].get(block, block)
         if backends and backend not in backends:
             continue
         search = src.get("search_id") or m["id"]
@@ -816,6 +816,22 @@ def _retry_review_context(archive, retry_roots, project):
     return populations, identity_conflicts, context
 
 
+def _correction_ancestors(archive, selected):
+    parents = {_project.member_ref(m): "manual/" + m["source"]["supersedes"] for m in archive
+               if m["kind"] == "manual" and m.get("source", {}).get("supersedes")}
+    result = {}
+    for m in selected:
+        child = _project.member_ref(m)
+        seen = set()
+        prior = parents.get(child)
+        while prior and prior != child and prior not in seen:
+            seen.add(prior)
+            prior = parents.get(prior)
+        if seen:
+            result[child] = sorted(seen)
+    return result
+
+
 def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = False,
                  sources: str = "all", extra_records: list | None = None, *, member_refs=None) -> dict:
     """Merge every member of a research directory into the same shape
@@ -827,10 +843,13 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
     # An exclusion or narrower report view changes retrievals, but an archived
     # occurrence still establishes when the project first encountered a paper.
     archive = _project.members(outdir, dict(p, exclude=[]), draft=True)
+    index = _project.member_index(_project.member_ref(m) for m in archive)
+    excluded, _, project_notes = _project.member_settings(p, index)
+    aliases = _project.resolved_aliases(p["block_aliases"], project_notes)
     if until:
         archive = [m for m in archive if m["date"][:10] <= until]
     retry_roots = _retry_families(archive)
-    ms = [m for m in archive if m["id"] not in p["exclude"]]
+    ms = [m for m in archive if _project.member_ref(m) not in excluded]
     included = [m for m in ms if not m.get("exploratory")]
     if sources != "all":
         ms = [m for m in ms if m["kind"] == ("run" if sources == "auto" else "manual")]
@@ -849,7 +868,9 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
             continue
         ms.append(extra)
         archive.append(extra)
-    aliases = p["block_aliases"]
+    correction_ancestors = _correction_ancestors(archive, ms)
+    prior_members = {ref for refs in correction_ancestors.values() for ref in refs}
+    historical_sources = defaultdict(list)
     raw, junk, counts, queries, blocks = {}, [], defaultdict(dict), {}, {}
     failed_calls, known_counts = [], defaultdict(Counter)
     observations = defaultdict(dict)
@@ -873,6 +894,10 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
             recs, dropped, omitted, replays, unreadable_stems = populations.pop(m["path"])
         else:
             recs, dropped, omitted, replays, unreadable_stems = _member_population(m, aliases)
+        ref = _project.member_ref(m)
+        if ref in prior_members and ref in excluded and m.get("verified_inputs") and not m.get("damage"):
+            for key in {_project.rec_key(row) for row in recs}:
+                historical_sources[key].append(ref)
         for row in chain(recs, dropped):
             _note_discovery(provenance, row, m, order[m["path"]], duplicate_map)
         m["n_records"] = len(recs)
@@ -1018,7 +1043,7 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
         screening_scoped = confirmed is None or sorted(confirmed) != screening_members
     else:
         # Older forms describe the unrestricted project and carry no evidence of a narrower selection.
-        screening_scoped = bool(since or until or latest or sources != "all" or extra_records or p["exclude"]
+        screening_scoped = bool(since or until or latest or sources != "all" or extra_records or excluded
                                 or exploratory or (member_refs is not None and len(ms) != len(included)))
     journals = _draft_read(project_files, "metrics", _journals.load_store, {}, outdir) if _journals else {}
     if project_files.get("damage"):
@@ -1037,6 +1062,10 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
             "prisma_file": outdir / "screening.json", "outdir": outdir,
             "filters": {k: v for k, v in (("since", since), ("until", until),
                                           ("latest", latest), ("sources", sources)) if v}}
+    data.update(retry_parents={m["id"]: m["meta"]["retry_of"] for m in archive if m.get("retry_root")},
+                invalid_retry_links={m["id"]: m["retry_error"] for m in archive if m.get("retry_error")},
+                resolved_block_aliases=aliases, project_notes=project_notes,
+                correction_ancestors=correction_ancestors, historical_sources=dict(historical_sources))
     data["damaged_members"] = damaged
     # A display filter cannot reconcile a discrepancy about the same search.
     data["search_count_issues"] = _import_count_issues(included)
@@ -1044,6 +1073,8 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
     data["incomplete_counts"] = any({"counts", "manifest"}.intersection(m.get("damage", {})) for m in ms)
     _manual_selection(data)
     data["unique"] = _project_unique(chain.from_iterable(raw.values()), provenance)
+    if correction_ancestors and _review:
+        data["orphan_notes"] = _review.correction_orphans(data)
     if since or until or latest or sources != "all" or extra_records or member_refs is not None:
         # Compute context against the formal project population, including records
         # outside this report's window, only when a screening tally could exist.
@@ -1273,7 +1304,7 @@ def _failed_calls(d):
 def _acquisitions(d):
     """Read per-call settings from the selected archives, including zero-retained calls."""
     runs = d["members"] if d.get("project") else [{"kind": "run", "id": d.get("stamp", ""), "meta": d["meta"]}]
-    aliases = (d.get("project") or {}).get("block_aliases", {})
+    aliases = d.get("resolved_block_aliases", {})
     for member in runs:
         if member["kind"] != "run":
             continue
@@ -1600,7 +1631,19 @@ def diagnostics(d: dict, lang: str = "en", *, s=None) -> list[str]:
     """Show search, archive and matching diagnostics in the report language."""
     _ = _i18n.translator(lang)
     findings = _findings(d)
-    out = []
+    out = list(d.get("project_notes", ()))
+    if d.get("project"):
+        out.extend(_project.correction_notes(d["members"]))
+        form = d["prisma"]
+        if (d.get("screening_scoped") and "members" in form and d["screening_members"] is not None
+                and set(form["members"] or ()) != set(d["screening_members"])):
+            recorded = set(form["members"] or ())
+            selected = set(d["screening_members"] or ())
+            out.append("screening.json totals withheld because the member scope differs. "
+                       f"Only in form: {', '.join(sorted(recorded - selected)) or 'none'}. "
+                       f"Only in selection: {', '.join(sorted(selected - recorded)) or 'none'}.")
+        if _review:
+            out.extend(_review.review_notes(d))
     if (d.get("project") or {}).get("_history_error"):
         out.append(d["project"]["_history_error"])
     for m in d.get("members", []):
@@ -1611,7 +1654,7 @@ def diagnostics(d: dict, lang: str = "en", *, s=None) -> list[str]:
             for error in call["errors"]:
                 out.append(f"{m['id']} / {call['provider']} / {call['seed']} / {call['direction']}: {error}")
     for (search, block, backend), values in d.get("retry_conflicts", {}).items():
-        if d["project"]["block_aliases"].get(block, block) in d["block_names"] and backend in d["backends"]:
+        if d["resolved_block_aliases"].get(block, block) in d["block_names"] and backend in d["backends"]:
             observed = ", ".join(f"{m}={_.num(v)}" for m, v in values.items())
             out.append(_("Retry attempts disagree on reported hits for {search} / {block} / {backend} "
                          "({observations}). The search hit count is unknown.",
@@ -1625,7 +1668,7 @@ def diagnostics(d: dict, lang: str = "en", *, s=None) -> list[str]:
                              "Review decisions for this key require verification.", key=key, matches=", ".join(matches)))
     for ((search, block, backend), native), dois in d.get("retry_identity_conflicts", {}).items():
         if (search in selected_searches and backend in d["backends"]
-                and d["project"]["block_aliases"].get(block, block) in d["block_names"]):
+                and d["resolved_block_aliases"].get(block, block) in d["block_names"]):
             out.append(_("Search {search} / {block} / {backend} returned provider ID {native} with "
                          "different DOIs ({dois}). Distinct works are retained.",
                          search=search, block=block, backend=backend, native=native, dois=", ".join(dois)))
@@ -1956,7 +1999,7 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
             src = member.get("source", {})
             block = src.get("block") or "MANUAL"
             if (src.get("search_query") and _manual_backend(member) in backends
-                    and proj["block_aliases"].get(block, block) == n):
+                    and d["resolved_block_aliases"].get(block, block) == n):
                 qrows.append([member["id"], src["search_query"]])
         if qrows:
             N.append(("table", [_("Backend"), _("Query string sent")], qrows))
@@ -2127,7 +2170,7 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                     line = f"{au}. {r.get('journal', '')} ({r.get('year', '')}). " + (
                         _("Cited by {k}.", k=_.num(cited)) if cited is not None else _("Citation count unknown."))
                     found = r.get("found_by") or sorted(s["found_by"].get(_key(r), {r.get('backend', '?')}))
-                    line += _(" Found by: {who}.", who=", ".join(found))
+                    line += _(" Found by (project-wide): {who}." if proj else " Found by: {who}.", who=", ".join(found))
                     if proj and r.get("first_seen"):
                         line += _(" First seen in project on {date}.", date=r["first_seen"][:10])
                     if have_metrics:
@@ -2314,6 +2357,15 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
     by_method = defaultdict(list)
     for m in manual:
         by_method[m.get("method", "other")].append(m["id"])
+    database_searches = defaultdict(list)
+    for m in manual:
+        if m["method"] == "database":
+            database_searches[m["source"].get("search_id") or m["id"]].append(m)
+    database_sources = []
+    for search, batches in database_searches.items():
+        names = dict.fromkeys(m["source"].get("display_name") or _manual_backend(m) for m in batches)
+        ids = ", ".join(m["id"] for m in batches)
+        database_sources.append(f"{' / '.join(names)} (search {search}, batches {ids})")
     dbs = [b for b in backends if not b.startswith("manual:")]
     n_runs = sum(1 for m in d.get("members") or [] if m["kind"] == "run")
     if d.get("project"):
@@ -2339,7 +2391,7 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
     auto = {
         "1": "; ".join(part for part in (
              _("{dbs} (documented public APIs)", dbs=", ".join(dbs)) if dbs else "",
-             _("Manual database exports: {names}", names=", ".join(by_method["database"]))
+             _("Manual database exports: {names}", names="; ".join(database_sources))
              if by_method["database"] else "") if part) or missing,
         "2": (_("1 database, one structural query per block rendered into each native grammar; "
                 "see Search strategy") if len(dbs) == 1 else
@@ -2588,6 +2640,17 @@ def main() -> int:
         ap.add_argument("--verbose", "-v", action="store_true")
     args = ap.parse_args()
     outdir = _project.resolve_outdir(args.outdir) if _project else Path(args.outdir or "lit")
+    if args.run and not (args.latest or args.project or args.replay):
+        run = Path(args.run).resolve()
+        if not (run / "counts.json").is_file():
+            print(f"{run} is not a run directory (no counts.json)", file=sys.stderr)
+            return 2
+        if not args.outdir:
+            outdir = run.parent.parent if run.parent.name == "runs" else run
+    if (_project and (args.project or args.latest or args.replay) and not args.records
+            and not _project.has_project_evidence(outdir)):
+        print(f"No research project evidence in {outdir}", file=sys.stderr)
+        return 2
     log = _project.setup_logging("report", args, outdir) if _project else None
     try:
         return _dispatch(args, outdir, log, ap)

@@ -75,7 +75,7 @@ _UNSET = object()
 # ---------------------------------------------------------------------------
 
 def add_common_args(ap: argparse.ArgumentParser, outdir_help: str = "research directory") -> None:
-    ap.add_argument("--who", help="person or authorized agent acting (or LIBRARIAN_ACTOR)")
+    ap.add_argument("--who", help="operator attribution (or LIBRARIAN_ACTOR); review commands enforce recorded agent grants")
     ap.add_argument("--reason", help="why the action is being taken (or LIBRARIAN_REASON)")
     ap.add_argument("--outdir", default=None,
                     help=f"{outdir_help} (default: ./lit, or the project root's lit/ when "
@@ -90,7 +90,21 @@ def resolve_outdir(value) -> Path:
     if value:
         return Path(value).resolve()
     cwd = Path.cwd()
-    return (ROOT if HERE.name == "tools" and cwd.is_relative_to(ROOT) else cwd) / "lit"
+    return ((ROOT if HERE.name == "tools" and cwd.is_relative_to(ROOT) else cwd) / "lit").resolve()
+
+
+def has_project_evidence(outdir: Path, *, allow_unpublished=False) -> bool:
+    """Recognize standalone research evidence before opening a read-only invocation log."""
+    if allow_unpublished and (outdir / "manual").is_dir() and any((outdir / "logs").glob("project_*.log")):
+        return True  # A failed standalone import can have a staging directory and log but no published member.
+    return any((outdir / file).is_file() for file in
+               ("project.json", "screening.json", "counts_history.csv", "journals/metrics.json", "manual_wos/CHECKLIST.md")) or any(
+        path.is_file() for pattern in (
+            "runs/*/*.json", "runs/*/records/*.json", "manual/*/*.json", "manual_wos/*.json", "manual_wos/queries/*.txt", "manual_wos/ris/**/*.ris",
+            "audit/*/*.json", "audit/reports/*/receipt.json", "audit/pending/*/*.json",
+            "inbox/*", "inbox/.ingesting-*/*", "citation_searches/*/state.json",
+            "pdfs/downloads/*/*.json", "verification/*/artifact.json", "screening_assistance/*/artifact.json")
+        for path in outdir.glob(pattern))
 
 
 def setup_logging(script: str, args, outdir: Path | None = None) -> logging.Logger:
@@ -734,13 +748,14 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
     if method is None:
         method = search_source.get("method", "other")
     if block is None:
-        block = previous.get("block") or "MANUAL"
+        block = previous.get("block") or search_source.get("block") or "MANUAL"
     if name is None:
-        name = previous_name or (Path(files[0]).stem if files else "manual")
+        name = (previous_name or search_source.get("display_name") or search_source.get("name")
+                or (Path(files[0]).stem if files else "manual"))
     if reported_hits is _UNSET and method == "database":
         reported_hits = previous.get("reported_hits", _UNSET)
     if search_date is None:
-        search_date = previous.get("search_date", "")
+        search_date = previous.get("search_date") or search_source.get("search_date", "")
     if origin is None:
         origin = previous.get("origin", "")
     if acquisition_id is None:
@@ -1077,7 +1092,21 @@ def _check_database_approver(history, who):
         raise ValueError("A screening agent cannot approve a change of databases. Record the researcher's approval.")
 
 
-def save_project(outdir: Path, p: dict, *, who=None, reason=None) -> None:
+def _check_backend_names(names, backends_file):
+    try:
+        from librarian import load_backends
+    except ImportError:
+        try:
+            from litscan import load_backends
+        except ImportError as error:
+            raise ValueError("Database approval requires the installed provider catalog.") from error
+    available = load_backends(backends_file)
+    unknown = sorted(set(names) - available.keys())
+    if unknown:
+        raise ValueError(f"Unknown databases: {', '.join(unknown)}. Available: {', '.join(sorted(available))}")
+
+
+def save_project(outdir: Path, p: dict, *, who=None, reason=None, backends_file=None) -> None:
     """Persist Python API settings changes with their history, serialized against other writers."""
     path = Path(outdir) / "project.json"
     with file_lock(path):
@@ -1098,9 +1127,18 @@ def save_project(outdir: Path, p: dict, *, who=None, reason=None) -> None:
         candidate["history"] = events
         if changes:
             who, reason = audit.identity(argparse.Namespace(who=who, reason=reason), required=True)
+            if candidate["block_aliases"] != current["block_aliases"]:
+                resolved_aliases(candidate["block_aliases"])
+            changed_members = [target for action, target, _, new in changes if
+                               (action == "label" and new is not None) or (action == "exclude" and new)]
+            if changed_members:
+                index = _archive_index(outdir, current)
+                for target in changed_members:
+                    resolve_member(index, target)
             for action, target, old, new in changes:
                 if action == "approved_backends":
                     _check_database_approver(events, who)
+                    _check_backend_names(new or [], backends_file)
                 audit.record(candidate, action, target, old, new, who, reason)
         write_json(path, candidate)
         p["history"] = events
@@ -1215,7 +1253,7 @@ def _source(path):
             or src["citation_search"]["acquisition_id"] != src.get("acquisition_id")
             or sum(call["retrieved"] for call in src["citation_search"]["calls"]) != src.get("n_records")):
         raise ValueError(f"{file}: invalid citation search evidence")
-    for k in ("name", "display_name", "block", "ingested", "search_id", "method"):
+    for k in ("name", "display_name", "block", "ingested", "search_id", "method", "supersedes", "same_search_as"):
         if k in src and not isinstance(src[k], str):
             raise ValueError(f"{file}: invalid {k}")
     if any(not _nonnegative(src[k]) for k in ("n_records", "same_time_order") if k in src):
@@ -1248,15 +1286,82 @@ def _source(path):
     return src
 
 
+def member_ref(member):
+    return ("runs/" if member["kind"] == "run" else "manual/") + member["id"]
+
+
+def member_index(refs):
+    index = {}
+    for ref in refs:
+        index[ref] = [ref]
+        index.setdefault(ref.split("/", 1)[1], []).append(ref)
+    return index
+
+
+def _archive_index(outdir, project):
+    return member_index(member_ref(m) for m in members(outdir, dict(project, exclude=[]), draft=True))
+
+
+def resolve_member(index, operand):
+    matches = index.get(operand, [])
+    if len(matches) != 1:
+        detail = "ambiguous" if matches else "unknown"
+        raise ValueError(f"{detail} archive member: {operand}" + (f" ({', '.join(matches)})" if matches else ""))
+    return matches[0]
+
+
+def member_settings(project, index):
+    """Resolve old bare settings only when their target is unambiguous."""
+    excluded, labels, notes = set(), {}, []
+    for operand in project["exclude"]:
+        try:
+            excluded.add(resolve_member(index, operand))
+        except ValueError as error:
+            notes.append(f"project.json exclusion: {error}")
+    for operand, label in project["labels"].items():
+        try:
+            labels[resolve_member(index, operand)] = label
+        except ValueError as error:
+            notes.append(f"project.json label: {error}")
+    return excluded, labels, notes
+
+
+def resolved_aliases(aliases, problems=None):
+    resolved, cyclic = {}, set()
+    for start in aliases:
+        trail = {}
+        key = start
+        while key in aliases and key not in resolved and key not in cyclic:
+            if key in trail:
+                message = "block alias cycle: " + " -> ".join([*trail, key])
+                if problems is None:
+                    raise ValueError(message)
+                problems.append(message)
+                cyclic.update(trail)
+                break
+            trail[key] = None
+            key = aliases[key]
+        if key in cyclic:
+            cyclic.update(trail)
+        else:
+            resolved.update(dict.fromkeys(trail, resolved.get(key, key)))
+    return resolved
+
+
 def members(outdir: Path, project: dict | None = None, *, draft=False) -> list[dict]:
     """Included completed runs and archived manual sources, oldest first."""
     outdir = Path(outdir)
     p = project or load_project(outdir)
-    out = [m for m in run_members(outdir, draft=draft) if m["id"] not in p["exclude"]]
+    runs = run_members(outdir, draft=draft)
+    manual = sorted(d for d in (outdir / "manual").glob("*") if d.is_dir() and not d.name.startswith(".")
+                    and any((d / name).exists() for name in ("source.json", "records.json", "originals")))
+    index = member_index([member_ref(m) for m in runs] + ["manual/" + d.name for d in manual])
+    excluded, labels, _ = member_settings(p, index)
+    out = [m for m in runs if member_ref(m) not in excluded]
     for m in out:
-        m["label"] = p["labels"].get(m["id"], "")
-    for d in sorted((outdir / "manual").glob("*")):
-        if not d.is_dir() or d.name.startswith(".") or d.name in p["exclude"]:
+        m["label"] = labels.get(member_ref(m), "")
+    for d in manual:
+        if "manual/" + d.name in excluded:
             continue
         try:
             src = _source(d)
@@ -1268,7 +1373,7 @@ def members(outdir: Path, project: dict | None = None, *, draft=False) -> list[d
             if not draft:
                 raise
             member = _damaged_member(d, "manual", error)
-        member["label"] = p["labels"].get(d.name, "")
+        member["label"] = labels.get(member_ref(member), "")
         out.append(member)
     return sorted(out, key=lambda m: (m["date"], m.get("source", {}).get("same_time_order", 0)))
 
@@ -1342,7 +1447,7 @@ def _read_manual_records(member):
 
 def member_records(m: dict, aliases: dict | None = None, *, problems=None) -> list[dict]:
     """Raw records with stable occurrence IDs. Check expected evidence before merging."""
-    aliases = aliases or {}
+    aliases = resolved_aliases(aliases or {}, problems=[])
     path = m["path"]
     recs = []
     if m["kind"] == "run":
@@ -1639,19 +1744,65 @@ def oa_pass(outdir: Path, member_ids=None, log: logging.Logger | None = None, *,
     return stats
 
 
+def correction_notes(selected):
+    included = {m["id"] for m in selected if m["kind"] == "manual" and not m.get("exploratory")}
+    notes = []
+    for member in selected:
+        prior = member.get("source", {}).get("supersedes")
+        if prior in included and member["id"] in included:
+            notes.append(f"Both the correction {member['id']} and original {prior} are included. "
+                         f"After checking the correction, use project.py exclude {prior} to omit the original.")
+    return notes
+
+
 def status(outdir: Path) -> str:
+    import report
+    import review_decisions
     p = load_project(outdir)
     ms = members(outdir, p)
     lines = [f"project: {p['name']}  ({outdir})", p["description"] or "", ""]
-    lines.append(f"{'member':28s} {'kind':7s} {'date':19s} {'records':>8s}  {'method':12s} source / label")
+    draft = report.load_project(outdir)
+    children = {}
+    for child, parent in draft["retry_parents"].items():
+        children.setdefault(parent, []).append(child)
     for m in ms:
-        n = len(member_records(m))
         source = m.get("source", {})
         label = " / ".join(filter(None, [source.get("display_name") or source.get("name"), m["label"]]))
-        if m.get("exploratory"):
-            label = f"[exploratory] {label}".rstrip()
-        lines.append(f"{m['id']:28s} {m['kind']:7s} {m['date'][:19]:19s} {n:8d}  "
-                     f"{m['method']:12s} {label}")
+        if m["kind"] == "run":
+            data = report.load_run(m["path"], with_context=False)
+            counts = report.stats(data)
+            reported, retrieved, retained = counts["n_identified"], counts["n_retrieved"], counts["n_fetched"]
+            state = data.get("state") or "legacy (state unknown)"
+        else:
+            retained = retrieved = len(member_records(m))
+            reported = source.get("reported_hits")
+            state = source.get("citation_search", {}).get("status", "archived")
+        flags = ["exploratory"] if m.get("exploratory") else []
+        relation = source or m.get("meta", {})
+        for field in ("retry_of", "same_search_as", "supersedes", "search_id"):
+            if relation.get(field):
+                flags.append(f"{field}={relation[field]}")
+        if m["kind"] == "run" and m["id"] in children:
+            flags.append("retried_by=" + ", ".join(children[m["id"]]))
+        lines.append(f"{member_ref(m)}  {m['date'][:19]}  {m['method']}  {label}  {state}  "
+                     f"reported={reported if reported is not None else 'unknown'} "
+                     f"retrieved={retrieved} retained={retained}  " + " ".join(flags))
+        if m["kind"] == "run":
+            if m["id"] in draft["invalid_retry_links"]:
+                lines.append(f"Invalid retry link for {m['id']}: {draft['invalid_retry_links'][m['id']]}")
+            for _, block, backend, detail in report._failed_calls(data):
+                lines.append(f"Failed call {block}/{backend}: {detail.get('message') or 'details unknown'}")
+    if not ms and not p["exclude"]:
+        lines.append("No published archives. Check the invocation logs for prior attempts.")
+    if draft["members"]:
+        totals = report.stats(draft)
+        hits, retrieved, unique = (totals[k] if totals[k] is not None else "unknown"
+                                   for k in ("n_identified", "n_retrieved", "n_unique"))
+        lines.append(f"Formal project: database hits={hits} retrieved={retrieved} unique={unique}")
+        lines.append(review_decisions.screening_progress(draft))
+    lines.extend(draft["project_notes"])
+    lines.extend(correction_notes(ms))
+    lines.extend(review_decisions.review_notes(draft))
     if p["exclude"]:
         lines.append(f"\nexcluded: {', '.join(p['exclude'])}")
     for state_file in sorted((Path(outdir) / "citation_searches").glob("*/state.json")):
@@ -1663,9 +1814,11 @@ def status(outdir: Path) -> str:
     if inbox.exists() and any(inbox.iterdir()):
         lines.append("\ninbox has files waiting: python project.py ingest --inbox")
         lines.extend(_inbox_recovery(Path(outdir)))
-    reports = sorted((Path(outdir) / "reports").glob("*")) if (Path(outdir) / "reports").exists() else []
-    if reports:
-        lines.append(f"\nlast project report: {reports[-1]}")
+    receipts = [e for e in audit.stored_events(outdir, groups=("reports",))
+                if e["action"] == "report" and e["target"] == "project"]
+    if receipts:
+        last = max(receipts, key=audit.chronological_key)
+        lines.append(f"\nlast project report: {last['at']} (receipt {last['id']})")
     if (Path(outdir) / "pdfs").exists():
         import pdf_downloads
         lines.extend(pdf_downloads.status_lines(outdir))
@@ -1773,14 +1926,16 @@ def main() -> int:
     s.add_argument("--name", required=True)
     s.add_argument("--description", default="")
     s.add_argument("--backends", nargs="+", help="record the databases approved for this project")
-    sub.add_parser("approve-backends", help="record a revised approved database list").add_argument(
-        "backends", nargs="+")
+    s.add_argument("--backends-file", help="provider configuration for validating the approved names")
+    s = sub.add_parser("approve-backends", help="record a researcher-approved database list")
+    s.add_argument("backends", nargs="+")
+    s.add_argument("--backends-file", help="provider configuration for validating the approved names")
     s = sub.add_parser("history", help="show project decisions, corrections and archived actions")
     s.add_argument("--json", action="store_true", help="return the event list as JSON (unknown fields are null)")
     s = sub.add_parser("clarify", help="append a dated clarification to an existing event")
     s.add_argument("event_id")
     s.add_argument("text")
-    s = sub.add_parser("verify-evidence", help="record independent verification of a project evidence file")
+    s = sub.add_parser("verify-evidence", help="record a dated checksum of a project evidence file (point-in-time verification)")
     s.add_argument("file", help="path relative to the research directory")
     review_decisions.add_parsers(sub)
     sub.add_parser("status", help="members, counts, inbox, last report")
@@ -1852,6 +2007,9 @@ def main() -> int:
         ap.print_help()
         return 2
     outdir = resolve_outdir(args.outdir)
+    if args.cmd in ("status", "records", "history") and not has_project_evidence(outdir, allow_unpublished=args.cmd == "status"):
+        print(f"No research project evidence in {outdir}", file=sys.stderr)
+        return 2
     changes = {"init", "label", "exclude", "include", "alias", "approve-backends", "clarify", "verify-evidence"}
     changes.update(review_decisions.COMMANDS - {"records"})
     log = setup_logging("project", args, outdir)
@@ -1863,6 +2021,9 @@ def main() -> int:
             with file_lock(outdir / "project.json"):
                 return _dispatch(args, outdir, log, editing=True)
         return _dispatch(args, outdir, log)
+    except KeyboardInterrupt:
+        log.error("Interrupted %s. Check status and history for completed actions.", args.cmd)
+        return 130
     except (RuntimeError, ValueError, OSError) as e:
         # a refusal from the tool itself (no CONTACT_EMAIL for the Unpaywall
         # pass, say) is a message, not a traceback -- librarian.py --pdfs has
@@ -1885,6 +2046,13 @@ def _dispatch(args, outdir: Path, log: logging.Logger, *, editing=False) -> int:
         history.extend(audit.project_observations(raw, history))
         if args.cmd == "approve-backends" or args.cmd == "init" and args.backends:
             _check_database_approver(history, who)
+            _check_backend_names(args.backends, args.backends_file)
+        if args.cmd in ("include", "exclude", "label"):
+            index = _archive_index(outdir, p)
+            ref = resolve_member(index, args.member)
+            operands = {key for key in (ref, ref.split("/", 1)[1]) if index.get(key) == [ref]}
+            action = "label" if args.cmd == "label" else "exclude"
+            previous = next((e for e in reversed(history) if e["action"] == action and e["target"] in operands), None)
     if args.cmd in review_decisions.COMMANDS:
         review_decisions.handle(args, outdir, p)
         if editing:
@@ -1918,6 +2086,8 @@ def _dispatch(args, outdir: Path, log: logging.Logger, *, editing=False) -> int:
     elif args.cmd == "status":
         print(status(outdir))
     elif args.cmd == "ingest":
+        if args.inbox and args.files:
+            raise ValueError("Choose explicit import files or --inbox.")
         options = dict(block=args.block, kind=args.kind, who=who or "", reason=reason, origin=args.origin,
                        method=args.method, note=args.note, log=log,
                        supersedes=args.supersedes, same_search_as=args.same_search_as,
@@ -1991,27 +2161,37 @@ def _dispatch(args, outdir: Path, log: logging.Logger, *, editing=False) -> int:
         return int(state["status"] != "complete")
     elif args.cmd in ("exclude", "include"):
         ex = set(p["exclude"])
-        audit.record(p, "exclude", args.member, args.member in ex, args.cmd == "exclude", who, reason)
-        (ex.add if args.cmd == "exclude" else ex.discard)(args.member)
+        audit.record(p, "exclude", ref, bool(ex & operands), args.cmd == "exclude", who, reason, prior=previous)
+        ex.difference_update(operands)
+        if args.cmd == "exclude":
+            ex.add(ref)
         p["exclude"] = sorted(ex)
         log.info("%s %s", args.cmd, args.member)
     elif args.cmd == "label":
-        audit.record(p, "label", args.member, p["labels"].get(args.member), args.text, who, reason)
-        p["labels"][args.member] = args.text
+        old = next((p["labels"][k] for k in (ref, args.member, ref.split("/", 1)[1])
+                    if k in operands and k in p["labels"]), None)
+        audit.record(p, "label", ref, old, args.text, who, reason, prior=previous)
+        for key in operands:
+            p["labels"].pop(key, None)
+        p["labels"][ref] = args.text
+        log.info("Labelled %s: %s", ref, args.text)
     elif args.cmd == "alias":
+        resolved_aliases({**p["block_aliases"], args.old: args.new})
         audit.record(p, "alias", args.old, p["block_aliases"].get(args.old), args.new, who, reason)
         p["block_aliases"][args.old] = args.new
+        log.info("Block alias %s -> %s", args.old, args.new)
     elif args.cmd == "approve-backends":
         approved = list(dict.fromkeys(args.backends))
         audit.record(p, "approved_backends", "project", p.get("approved_backends"), approved, who, reason)
         p["approved_backends"] = approved
+        log.info("Approved databases: %s", ", ".join(approved))
     elif args.cmd == "clarify":
         entry = next((e for e in history_entries(outdir, p, raw) if e["id"] == args.event_id), None)
         if entry is None:
             raise ValueError("Unknown event ID. Find the original event with project.py history.")
         if entry["action"] == "screening-form" and entry["id"] not in {e["id"] for e in p["history"]}:
             p["history"].append(entry)
-        audit.record(p, "clarification", args.event_id, None, args.text, who, reason)
+        audit.record(p, "clarification", args.event_id, None, args.text, who, reason, prior=None)
     elif args.cmd == "verify-evidence":
         file = (outdir / args.file).resolve()
         parts = file.relative_to(outdir).parts

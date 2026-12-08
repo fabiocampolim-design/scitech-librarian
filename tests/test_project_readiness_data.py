@@ -148,10 +148,12 @@ class ReadinessDataTests(unittest.TestCase):
 
     def test_simultaneous_labels_keep_each_edit(self):
         labels = [str(i) for i in range(12)]
+        for key in labels:
+            self.write(self.root / "runs" / key / "counts.json", {"A": {"ads": 0}})
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as workers:
             results = list(workers.map(lambda key: self.cli("project.py", "label", key, key), labels))
         self.assertTrue(all(result.returncode == 0 for result in results))
-        self.assertEqual(project.load_project(self.root)["labels"], dict(zip(labels, labels)))
+        self.assertEqual(project.load_project(self.root)["labels"], {"runs/" + key: key for key in labels})
 
     def test_malformed_record_fields_and_missing_legacy_occurrences_are_visible(self):
         run = self.root / "runs" / "January"

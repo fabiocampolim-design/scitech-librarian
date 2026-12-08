@@ -30,7 +30,7 @@ def validate(events):
     if not isinstance(events, list):
         raise ValueError("project.json: history must be a list of decision events")
     ids = set()
-    for e in events:
+    for index, e in enumerate(events):
         if (not isinstance(e, dict)
                 or not all(isinstance(e.get(k), str) and e[k] for k in ("id", "action", "target"))
                 or not all(k in e for k in ("at", "before", "after", "who", "reason", "supersedes"))
@@ -38,15 +38,20 @@ def validate(events):
                 or (e["supersedes"] is not None and (not isinstance(e["supersedes"], str)
                                                       or e["supersedes"] not in ids))
                 or e["id"] in ids):
-            raise ValueError("project.json: invalid or duplicate decision history event")
+            ident = e.get("id") if isinstance(e, dict) else None
+            raise ValueError(f"project.json: invalid or duplicate decision history event at history[{index}] ({ident})")
         ids.add(e["id"])
 
 
-def record(project, action, target, before, after, who, reason, *, evidence=None):
+_AUTO = object()
+
+
+def record(project, action, target, before, after, who, reason, *, evidence=None, prior=_AUTO):
     """Caller persists this event and the state it describes in one locked project.json replacement."""
     events = project.setdefault("history", [])
     entry = event(action, target, before, after, who, reason, evidence=evidence)
-    prior = next((e for e in reversed(events) if (e["action"], e["target"]) == (action, target)), None)
+    if prior is _AUTO:
+        prior = next((e for e in reversed(events) if (e["action"], e["target"]) == (action, target)), None)
     if prior:
         entry["supersedes"] = prior["id"]
     events.append(entry)
@@ -147,12 +152,14 @@ def unavailable(root, path, error):
             "target": target, "before": None, "after": None, "supersedes": None, "evidence": str(error)}
 
 
-def stored_events(root):
+def stored_events(root, *, groups=("pending", "events", "reports")):
     root = Path(root)
     folder = root / "audit"
     entries = {}
     # Read pending first. A transaction published during enumeration retains the same event ID.
     for group, pattern in (("pending", "**/*.json"), ("events", "*.json"), ("reports", "*/receipt.json")):
+        if group not in groups:
+            continue
         for path in sorted((folder / group).glob(pattern)):
             if path.parent.name.startswith("."):
                 continue
@@ -207,7 +214,10 @@ def project_observations(raw, events):
     """Expose surviving legacy settings without inventing change dates or previous owners."""
     latest = {(e["action"], e["target"]): e for e in events}
     settings = {key: value for key, value in project_settings(raw).items() if value or key in latest}
-    for pair in latest:
+    superseded = {e["supersedes"] for e in events}
+    for pair, event in latest.items():
+        if event["id"] in superseded and pair not in settings:
+            continue   # An attributed correction can qualify an older bare member target.
         if pair[0] == "exclude":
             settings.setdefault(pair, False)
         elif pair[0] in ("label", "alias"):
