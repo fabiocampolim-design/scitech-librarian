@@ -2731,9 +2731,12 @@ def _history_source(run):
             continue
         try:
             source = json.loads(path.read_bytes())
-        except (ValueError, OSError):
+            if not isinstance(source, dict):
+                raise ValueError("expected a JSON object")
+        except FileNotFoundError:
             continue
-        if not isinstance(source, dict):
+        except (ValueError, OSError) as error:
+            print(f"Acquisition clock evidence unavailable for {path}: {error}", file=sys.stderr)
             continue
         if type(source.get("exploratory")) is bool:
             exploratory = source["exploratory"]
@@ -3875,15 +3878,14 @@ def _main() -> int:
                 _project.close_logging(logging.getLogger("librarian"))
             return 2
     t_start = time.time()
-    start = time.localtime(t_start)
-    stamp = time.strftime("%Y%m%dT%H%M%S", start)
-    started = time.strftime("%Y-%m-%d %H:%M:%S", start)
+    start = datetime.fromtimestamp(t_start, timezone.utc).astimezone()
+    stamp = start.strftime("%Y%m%dT%H%M%S")
     who, reason = _operator(args)
     run = None
     try:
         run = reserve_run(OUTDIR, stamp)
         with _history_lock(run / "writer"):
-            return _run_search(run, args, backends, definitions, queries, search_id, t_start, stamp, started,
+            return _run_search(run, args, backends, definitions, queries, search_id, t_start, stamp, start,
                                who, reason, want, _project)
     except KeyboardInterrupt:
         print(f"Interrupted. Finalize saved evidence offline with --outdir {OUTDIR} --recover-run {run.name}."
@@ -3897,9 +3899,10 @@ def _main() -> int:
             _project.close_logging(logging.getLogger("librarian"))
 
 
-def _run_search(run, args, backends, definitions, queries, search_id, t_start, stamp, started, who, reason, want, _project):
-    state = {"status": "running", "started": datetime.fromtimestamp(t_start, timezone.utc).isoformat(),
-             "recorded_local": datetime.fromtimestamp(t_start, timezone.utc).astimezone().isoformat(),
+def _run_search(run, args, backends, definitions, queries, search_id, t_start, stamp, start, who, reason, want, _project):
+    started = start.strftime("%Y-%m-%d %H:%M:%S")
+    state = {"status": "running", "started": start.astimezone(timezone.utc).isoformat(),
+             "recorded_local": start.isoformat(),
              "who": who, "reason": reason, "run_id": run.name, "search_id": search_id or run.name,
              "blocks": args.blocks, "backends": backends, "limit": args.limit, "counts_only": args.counts_only,
              "keep_junk": args.keep_junk, "exploratory": args.exploratory, "pdfs": args.pdfs}

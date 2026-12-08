@@ -288,6 +288,38 @@ class ProjectRetryTests(unittest.TestCase):
         save(self.out / "project.json", {"exclude": [FIRST]})
         self.assertEqual(self.numbers(report.load_project(self.out)), (5, 2, 2, 0))
 
+    def test_out_of_day_formal_parent_retains_only_count_comparison_credit(self):
+        parent_id = FIRST.replace("20260101T120000", "20260202T003000")
+        child_id = SECOND.replace("20260102T120000", "20260201T235900")
+        parent = self.attempt(parent_id, {"Q": (4, [article(3)])}, partial=True)
+        child = self.attempt(child_id, {"Q": (5, [article(1), article(2)])}, parent=parent_id, root=parent_id)
+        for path, local in ((parent, "2026-02-02T00:30:00+09:00"), (child, "2026-02-01T23:59:00-03:00")):
+            meta = json.loads((path / "meta.json").read_bytes())
+            save(path / "meta.json", dict(meta, recorded_local=local, recorded_at=local))
+        data = report.load_project(self.out, until="2026-02-01")
+        self.assertEqual([m["id"] for m in data["members"]], [child_id])
+        self.assertEqual(self.numbers(data), (None, 2, 2, 0))
+        self.assertIn(f"{parent_id}=4", " ".join(report.diagnostics(data)))
+        save(self.out / "project.json", {"exclude": [parent_id]})
+        self.assertEqual(self.numbers(report.load_project(self.out, until="2026-02-01")), (5, 2, 2, 0))
+
+    def test_out_of_day_retry_comparison_requires_a_verified_formal_link(self):
+        parent_id = FIRST.replace("20260101T120000", "20260202T003000")
+        child_id = SECOND.replace("20260102T120000", "20260201T235900")
+        child = self.attempt(child_id, {"Q": (5, [article(1), article(2)])}, parent=parent_id, root=parent_id)
+        def set_meta(path, **fields):
+            meta = json.loads((path / "meta.json").read_bytes())
+            save(path / "meta.json", dict(meta, **fields))
+        set_meta(child, recorded_local="2026-02-01T23:59:00-03:00")
+        for pilot, query in ((True, "stellar"), (False, "different")):
+            parent = self.attempt(parent_id, {"Q": (4, [article(3)])}, partial=True, query=query)
+            set_meta(parent, recorded_local="2026-02-02T00:30:00+09:00", exploratory=pilot)
+            with self.subTest(pilot=pilot, query=query):
+                result = report.load_project(self.out, until="2026-02-01")
+                self.assertEqual(self.numbers(result), (5, 2, 2, 0))
+                self.assertEqual(result["members"][0]["id"], child_id)
+                self.assertIn("retry", " ".join(report.diagnostics(result)).lower())
+
     def test_broken_or_incompatible_links_leave_occurrences_in_separate_attempts(self):
         self.attempt(FIRST, {"Q": (1, [article(1)])}, partial=True)
         for parent, root, query in ((FIRST, FIRST, "different"), (FIRST, THIRD, "stellar"),
@@ -308,6 +340,70 @@ class ProjectRetryTests(unittest.TestCase):
         self.assertEqual([m["id"] for m in latest["members"]], [FIRST])
         data = report.apply_filters(latest, diff=True)
         self.assertEqual([r["doi"] for r in data["unique"]], ["10.1234/2"])
+
+    def test_equal_instant_dependency_agrees_across_latest_and_history(self):
+        root = FIRST[:-1] + "9"
+        parent = self.attempt(root, {"Q": (2, [article(1)])}, partial=True)
+        child = self.attempt(FIRST, {"Q": (2, [article(1), article(2)])}, parent=root, root=root)
+        for path, clock in ((parent, "2026-01-01T12:00:00Z"), (child, "2026-01-01T09:00:00-03:00")):
+            meta = json.loads((path / "meta.json").read_bytes())
+            save(path / "meta.json", dict(meta, recorded_at=clock))
+        (self.out / "counts_history.csv").write_text("timestamp,block,backend,count,run_id\n" + "".join(
+            f"{p.name[:15]},Q,openalex,2,{p.name}\n" for p in (parent, child)))
+        self.assertEqual(report.load_project(self.out, latest=True)["members"][-1]["id"], child.name)
+        for project_module, reader in ((project, librarian), (None, librarian), (None, None)):
+            with self.subTest(project=bool(project_module), reader=bool(reader)), \
+                    patch.object(report, "_project", project_module), patch.object(report, "_lib", reader):
+                args = ["report.py", "--latest", "--outdir", str(self.out), "--format", "md"]
+                with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
+                        patch.object(report, "load_run", wraps=report.load_run) as loaded:
+                    self.assertEqual(report.main(), 0)
+                    self.assertEqual(loaded.call_args_list[0].args[0], child)
+                data = report.load_run(child)
+                item = dict((n, v) for n, _, v in report._prisma_s_rows(data, report.stats(data)))["12"]
+                self.assertIn("No strictly earlier", item)
+        events = [e["target"] for e in project.history_entries(self.out, {}, {}) if e["action"] == "search"]
+        self.assertEqual(events, [root, FIRST])
+
+    def test_equal_instant_rejects_unevidenced_standalone_dependencies(self):
+        root = FIRST[:-1] + "9"
+        parent = self.attempt(root, {"Q": (2, [article(1)])}, partial=True)
+        child = self.attempt(FIRST, {"Q": (2, [article(2)])}, parent=root, root=root)
+        for path, file, change in (
+                (child, "queries", {"Q": {"openalex": "changed"}}),
+                (parent, "backends", {}),
+                (child, "meta", {"exploratory": True}),
+                (parent, "state", {"status": "complete"}),
+                (parent, "state", {"status": "running"}),
+                (child, "meta", {"retry_of": "../" + root}),
+                (parent, "meta", {"retry_of": FIRST, "search_id": root}),
+                (child, "queries", None)):
+            with self.subTest(path=path.name, file=file, change=change):
+                target = path / (file + ".json")
+                raw = target.read_bytes()
+                try:
+                    if change is None:
+                        target.unlink()
+                    else:
+                        save(target, dict(json.loads(raw), **change) if file == "meta" else change)
+                    clocks = {parent: ("same", None), child: ("same", root)}
+                    for reader in (librarian, None):
+                        with patch.object(report, "_project", None), patch.object(report, "_lib", reader), \
+                                redirect_stderr(io.StringIO()):
+                            self.assertEqual(report._tied_run_orders(clocks), {})
+                finally:
+                    target.write_bytes(raw)
+
+    def test_equal_time_verification_rejects_linked_or_misnamed_evidence(self):
+        root = FIRST[:-1] + "9"
+        parent = self.attempt(root, {"Q": (2, [article(1)])}, partial=True)
+        for ident, linked in ((FIRST, parent / "queries.json"), ("20260231T120000", None)):
+            child = self.attempt(ident, {"Q": (2, [article(2)])}, parent=root, root=root)
+            for reader in (librarian, None):
+                with self.subTest(reader=bool(reader), ident=ident), patch.object(report, "_project", None), \
+                        patch.object(report, "_lib", reader), patch.object(Path, "is_symlink", lambda p: p == linked), \
+                        redirect_stderr(io.StringIO()):
+                    self.assertEqual(report._tied_run_orders({parent: ("same", None), child: ("same", root)}), {})
 
     def test_conflicting_dois_on_one_native_identifier_keep_both_works_and_provenance(self):
         self.attempt(FIRST, {"Q": (2, [article(1)])}, partial=True)

@@ -1050,8 +1050,9 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
         # A fixed or coarse system clock can date both actions identically. Record
         # their known dependency so a repeat never receives first-discovery credit.
         for earlier in linked.values():
-            if (earlier.get("recorded_at") == src["recorded_at"] or
-                    not earlier.get("recorded_at") and earlier.get("ingested") == src["ingested"]):
+            prior_at = audit.known_stamp(earlier.get("recorded_at"), earlier.get("recorded_local"), earlier.get("ingested"))
+            if (audit.parse_clock(prior_at) == started or
+                    not prior_at and audit.parse_clock(earlier.get("ingested")) == started.replace(tzinfo=None)):
                 src["same_time_order"] = max(src.get("same_time_order", 0),
                                              earlier.get("same_time_order", 0) + 1)
         while True:
@@ -1457,6 +1458,19 @@ def _damaged_member(path, kind, error):
             "damage": {"manifest": [str(error)]}}
 
 
+def _tied_run_orders(clocks):
+    if not any(parent for _, parent in clocks.values()):
+        return {}
+    try:
+        from report import _tied_run_orders as verified_orders
+    except ImportError:
+        by_name = {p.name: clock for p, (clock, _) in clocks.items()}
+        if any(isinstance(parent, str) and by_name.get(parent) == clock for clock, parent in clocks.values()):
+            print("Equal-time retry ordering unavailable without the report companion.", file=sys.stderr)
+        return {}
+    return verified_orders(clocks)
+
+
 def run_members(outdir: Path, *, draft=False) -> list[dict]:
     """Discover finalized archives, including legacy archives with counts."""
     runs = []
@@ -1471,6 +1485,10 @@ def run_members(outdir: Path, *, draft=False) -> list[dict]:
             member = _damaged_member(path, "run", error)
         if member is not None:
             runs.append(member)
+    orders = _tied_run_orders({m["path"]: (member_clock(m), m["meta"].get("retry_of")) for m in runs})
+    for m in runs:
+        if m["path"] in orders:
+            m["retry_order"] = orders[m["path"]]
     return sorted(runs, key=member_order)
 
 
@@ -1613,7 +1631,7 @@ def member_clock(member):
 
 
 def member_order(member):
-    return (member_clock(member), member.get("source", {}).get("same_time_order", 0),
+    return (member_clock(member), member.get("retry_order") or member.get("source", {}).get("same_time_order", 0),
             member["kind"] == "manual", member["id"])
 
 
@@ -1919,9 +1937,7 @@ def merge(records: list[dict], *, record_key=rec_key, legacy_bibliography=False)
             evidence = observations.setdefault(k, [])
             if observation not in evidence:
                 evidence.append(observation)
-        first_date = r.get("member_date", "")
-        if k not in by or r.get("first_seen_at"):
-            first_date = r.get("first_seen") or first_date
+        first_date = r.get("first_seen") or r.get("member_date", "")
         first_at = r.get("first_seen_at")
         if not first_at and first_date == r.get("member_date"):
             first_at = r.get("member_recorded_at")
@@ -2212,10 +2228,11 @@ def history_entries(outdir, p, raw):
     known = {e["id"] for e in rows}
     rows.extend(e for key, e in forms.items() if key not in known)
 
+    tie_orders = {}
+    run_clocks = {}
+
     def acquisition(action, key, ident, source, at, evidence, supersedes=None):
         local = source.get("recorded_local") or source.get("ingested")
-        if action == "search":
-            local = local or source.get("started") or _stamp_to_date(ident)
         rows.append({"id": key, "at": at or None, "recorded_local": local, "recording_zone": audit.clock_zone(local or at),
                      "action": action, "target": ident,
                      "who": source.get("who") or None, "reason": source.get("reason") or None,
@@ -2229,6 +2246,7 @@ def history_entries(outdir, p, raw):
                 rows.append(audit.unavailable(outdir, folder / "source.json", error))
                 continue
             prior = src.get("supersedes")
+            tie_orders["manual/" + folder.name] = src.get("same_time_order", 0)
             acquisition("import", "manual/" + folder.name, folder.name, src,
                         src.get("recorded_at") or src.get("recorded_local") or src.get("ingested"), "manual/" + folder.name + "/source.json",
                         "manual/" + prior if prior else None)
@@ -2240,7 +2258,10 @@ def history_entries(outdir, p, raw):
                 fallback = _stamp_to_date(folder.name)
                 at = (meta.get("recorded_at") or state.get("started") or meta.get("recorded_local")
                       or meta.get("started") or (fallback if audit.parse_clock(fallback) else None))
-                acquisition("search", "runs/" + folder.name, folder.name, {**state, **meta}, at,
+                source = {**state, **meta, "recorded_local": (meta.get("recorded_local") or state.get("recorded_local")
+                                                             or meta.get("started") or fallback)}
+                run_clocks[folder] = (audit.clock_key(at), meta.get("retry_of"))
+                acquisition("search", "runs/" + folder.name, folder.name, source, at,
                             {"archive": "runs/" + folder.name, "status": state.get("status"),
                              "retry_of": meta.get("retry_of", state.get("retry_of")),
                              "search_id": meta.get("search_id", state.get("search_id")),
@@ -2271,7 +2292,8 @@ def history_entries(outdir, p, raw):
                          "search_date": item.get("search_date")})
     # For old observations the time is unknown. The stable list order retains
     # the transaction order when a clock resolution is shared by two events.
-    return sorted(rows, key=audit.chronological_key)
+    tie_orders.update(("runs/" + run.name, rank) for run, rank in _tied_run_orders(run_clocks).items())
+    return sorted(rows, key=lambda e: (audit.chronological_key(e), tie_orders.get(e["id"], 0)))
 
 
 def main() -> int:

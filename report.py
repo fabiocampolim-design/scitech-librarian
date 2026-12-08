@@ -666,6 +666,112 @@ def _project_unique(records, provenance):
     return unique
 
 
+def _retry_inputs(run, meta):
+    files = ("meta.json", "state.json", "backends.json", "queries.json")
+    if run.is_symlink() or run.parent.is_symlink() or any((run / name).is_symlink() for name in files):
+        raise ValueError("linked archive evidence")
+    if meta.get("run_id") != run.name or meta.get("archive_version") != 2:
+        raise ValueError("invalid or unsupported retry metadata")
+    _validate_meta(run, meta)
+    queries = _run_map(run, "queries", True)
+    definitions = _json(run / "backends.json", {}, required=True)
+    if (set(meta.get("blocks", ())) != set(queries) or not queries or not definitions
+            or set(meta.get("backends", ())) != set(definitions)
+            or any(set(calls) != set(definitions) for calls in queries.values())):
+        raise ValueError("inconsistent block or provider selection")
+    return queries, definitions
+
+
+def _check_retry_id(ident):
+    if not isinstance(ident, str) or not re.fullmatch(
+            r"[0-9]{8}T[0-9]{6}(?:-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})?", ident):
+        raise ValueError("invalid retry archive ID")
+    datetime.strptime(ident[:15], "%Y%m%dT%H%M%S")
+
+
+def _standalone_retry_signature(run, meta):
+    # Only used to order a clock tie when the acquisition script is absent.
+    queries, definitions = _retry_inputs(run, meta)
+    required = ("counts_only", "keep_junk", "limit")
+    if (any(key not in meta for key in required) or type(meta.get("junk_count")) is not int
+            or meta["junk_count"] < 0 or len(meta["blocks"]) != len(queries)
+            or len(meta["backends"]) != len(definitions)):
+        raise ValueError("incomplete retry configuration")
+    return (queries, definitions, meta["counts_only"], meta["keep_junk"],
+            0 if meta["counts_only"] else meta["limit"], meta.get("exploratory", False))
+
+
+def _verified_retry_root(run, meta, *, ordering=False):
+    if not meta.get("retry_of"):
+        raise ValueError("invalid or unsupported retry metadata")
+    if hasattr(_lib, "retry_lineage"):
+        queries, definitions = _retry_inputs(run, meta)
+        root, pilot = _lib.retry_lineage(run.parent, meta["retry_of"], queries=queries,
+                                        definitions=definitions, settings=_lib.retry_settings(meta))
+        if root != meta.get("search_id") or pilot != meta.get("exploratory", False):
+            raise ValueError("inconsistent search ID or exploratory designation")
+        return root
+    if not ordering:
+        raise ValueError("invalid or unsupported retry metadata")
+    signature = _standalone_retry_signature(run, meta)
+    root = meta.get("search_id")
+    seen = {run.name}
+    while "retry_of" in meta:
+        ident = meta["retry_of"]
+        _check_retry_id(ident)
+        if ident in seen:
+            raise ValueError("cyclic retry ID")
+        seen.add(ident)
+        run = run.parent / ident
+        if run.is_symlink() or (run / "meta.json").is_symlink():
+            raise ValueError("linked retry archive")
+        meta = _json(run / "meta.json", {}, required=True)
+        if (_standalone_retry_signature(run, meta) != signature
+                or _json(run / "state.json", {}, required=True).get("status") != "partial"
+                or meta.get("search_id", ident) != root):
+            raise ValueError("inconsistent partial retry ancestor")
+    if run.name != root:
+        raise ValueError("inconsistent retry root")
+    return root
+
+
+def _tied_run_orders(clocks):
+    """Only a verified same-clock parent can give a run a later tie position."""
+    names = {p.name: p for p in clocks}
+    parents = {}
+    for run, (clock, ident) in clocks.items():
+        parent = names.get(ident) if isinstance(ident, str) else None
+        if parent is None or clocks[parent][0] != clock:
+            continue
+        try:
+            _check_retry_id(run.name)
+            if (run.is_symlink() or run.parent.is_symlink() or (run / "meta.json").is_symlink()
+                    or (run / "state.json").is_symlink()):
+                raise ValueError("linked retry archive")
+            meta = _json(run / "meta.json", {}, required=True)
+            state = _json(run / "state.json", {}, required=True)
+            if meta.get("retry_of") != ident or state.get("status") not in ("partial", "complete"):
+                raise ValueError("missing finalized retry evidence")
+            _verified_retry_root(run, meta, ordering=True)
+            parents[run] = parent
+        except (OSError, ValueError) as error:
+            print(f"Unverified equal-time dependency for {run}: {error}", file=sys.stderr)
+    orders = {}
+    for run in parents:
+        trail = {}
+        current = run
+        while current in parents and current not in orders:
+            if current in trail:
+                # Inconsistent reads if archive evidence changed during discovery.
+                print(f"Conflicting equal-time retry dependencies for {run}", file=sys.stderr)
+                return {}
+            trail[current] = None
+            current = parents[current]
+        for child in reversed(trail):
+            orders[child] = orders.get(parents[child], 0) + 1
+    return orders
+
+
 def _retry_families(archive):
     """Accept a link only when the child and each archived ancestor describe the same search."""
     roots = {}
@@ -677,40 +783,11 @@ def _retry_families(archive):
         if "retry_of" not in meta and meta.get("search_id", ident) == ident:
             continue
         try:
-            run = m["path"]
-            files = ("meta.json", "state.json", "backends.json", "queries.json")
-            if run.is_symlink() or any((run / name).is_symlink() for name in files):
-                raise ValueError("linked archive evidence")
-            if (not _lib or not hasattr(_lib, "retry_lineage") or not meta.get("retry_of")
-                    or meta.get("run_id") != ident or meta.get("archive_version") != 2):
-                raise ValueError("invalid or unsupported retry metadata")
-            _validate_meta(run, meta)
-            queries = _run_map(run, "queries", True)
-            definitions = _json(run / "backends.json", {}, required=True)
-            if (set(meta.get("blocks", ())) != set(queries) or not queries or not definitions
-                    or set(meta.get("backends", ())) != set(definitions)
-                    or any(set(calls) != set(definitions) for calls in queries.values())):
-                raise ValueError("inconsistent block or provider selection")
-            root, pilot = _lib.retry_lineage(run.parent, meta["retry_of"], queries=queries,
-                                            definitions=definitions, settings=_lib.retry_settings(meta))
-            if root != meta.get("search_id") or pilot != m.get("exploratory", False):
-                raise ValueError("inconsistent search ID or exploratory designation")
+            root = _verified_retry_root(m["path"], meta)
             roots[ident] = roots[root] = root
             m["retry_root"] = root
         except (ValueError, OSError) as error:
             m["retry_error"] = str(error)
-    if roots:
-        # Wall-clock timestamps only resolve seconds. Within a tie a verified
-        # child necessarily follows its parent, whatever their random UUIDs.
-        parents = {m["id"]: m["meta"]["retry_of"] for m in archive if m.get("retry_root")}
-        def retry_depth(member):
-            ident = member["id"]
-            depth = 0
-            while member["kind"] == "run" and ident in parents:
-                ident = parents[ident]
-                depth += 1
-            return depth
-        archive.sort(key=lambda m: (_project.member_clock(m), retry_depth(m)))
     return roots
 
 
@@ -1114,7 +1191,19 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
     failed_calls, known_counts = [], defaultdict(Counter)
     observations = defaultdict(dict)
     earlier_hits = defaultdict(dict)
-    formal_paths = {m["path"] for m in included}
+    comparison_paths = {m["path"] for m in included}
+    # A selected retry can start on an earlier local calendar day than its
+    # verified parent. Only that ancestor's count participates in comparison.
+    earlier_attempts = {m["id"]: m for m in archive if m["kind"] == "run"}
+    traced = set()
+    for m in ms:
+        while m.get("retry_root") and m["id"] not in traced:
+            traced.add(m["id"])
+            m = earlier_attempts.get(m["meta"]["retry_of"])
+            if m is None:
+                break
+            if _project.member_ref(m) not in excluded and not m.get("exploratory"):
+                comparison_paths.add(m["path"])
     retry_conflicts, retry_surpluses = {}, {}
     counts_only_searches, nonempty_or_unknown_probes = set(), set()
     retry_acquired, credited_slots, estimated_calls = Counter(), set(), set()
@@ -1143,7 +1232,7 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
             _note_discovery(provenance, row, m, order[m["path"]], duplicate_map)
         m["n_records"] = len(recs)
         if m["path"] not in selected_paths:
-            if m["kind"] == "run" and m["id"] in retry_roots and m["path"] in formal_paths:
+            if m["kind"] == "run" and m["id"] in retry_roots and m["path"] in comparison_paths:
                 run_counts = _draft_read(m, "counts", _run_map, {}, m["path"], "counts",
                                          m["meta"].get("archive_version") == 2)
                 for original, calls in run_counts.items():
@@ -2379,8 +2468,10 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
     elif meta.get("mixed_modes") and not meta.get("counts_only"):
         mode = _("Mixed acquisition settings (see individual runs)")
     started = meta.get("started", d["stamp"])
-    if not proj and _project:
-        started = meta.get("recorded_local") or f"{started} ({_project.audit.clock_zone(started)})"
+    if not proj:
+        started = meta.get("recorded_local") or started
+        if _aware_clock(started) is None:
+            started = f"{started} (timezone unknown)"
     if meta.get("date_range"):
         start, end = meta["date_range"]
         started = _("{start} to {end}", start=start, end=end)
@@ -3280,26 +3371,50 @@ def main() -> int:
             _project.close_logging(log)
 
 
+def _aware_clock(stamp):
+    if isinstance(stamp, str):
+        try:
+            value = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            if value.tzinfo is not None:
+                return value.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
 def _standalone_clock(run):
     # report.py can be installed with only its rendering companions.
     if _lib:
         key, pilot, retry = _lib._history_source(run)
         return key or _lib._wall_key(run.name), bool(key), pilot, retry
-    meta = _json(run / "meta.json", {})
-    state = _json(run / "state.json", {})
-    pilot, retry = meta.get("exploratory"), meta.get("retry_of")
-    for stamp in (meta.get("recorded_at"), state.get("started"), meta.get("recorded_local"), meta.get("started")):
-        if isinstance(stamp, str):
-            try:
-                instant = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-                if instant.tzinfo is not None:
-                    return instant.astimezone(timezone.utc).replace(tzinfo=None).isoformat(), True, pilot, retry
-            except (ValueError, OverflowError):
+    key, pilot, retry = "", None, None
+    legacy_wall = ""
+    if not run.is_symlink() and not run.parent.is_symlink():
+        for name, clocks in (("meta.json", ("recorded_at", "recorded_local", "started")), ("state.json", ("started",))):
+            path = run / name
+            if path.is_symlink():
                 continue
+            try:
+                src = _json(path, {})
+            except (OSError, ValueError) as error:
+                print(f"Acquisition clock evidence unavailable for {path}: {error}", file=sys.stderr)
+                continue
+            if name == "meta.json" and isinstance(src.get("started"), str):
+                legacy_wall = src["started"]
+            if type(src.get("exploratory")) is bool:
+                pilot = src["exploratory"]
+            if isinstance(src.get("retry_of"), str):
+                retry = src["retry_of"]
+            for field in clocks:
+                instant = _aware_clock(src.get(field))
+                if instant is not None and not key:
+                    key = instant.replace(tzinfo=None).isoformat()
+    if key:
+        return key, True, pilot, retry
     try:
         wall = datetime.strptime(run.name[:15], "%Y%m%dT%H%M%S").isoformat()
     except ValueError:
-        wall = meta.get("started") or ""
+        wall = legacy_wall
     return wall, False, pilot, retry
 
 
@@ -3327,7 +3442,12 @@ def _dispatch(args, outdir, log, ap):
             if _project:
                 runs = [m["path"] for m in _project.run_members(outdir)]
             else:
-                runs = sorted((p.parent for p in (outdir / "runs").glob("*/counts.json")), key=lambda p: (_standalone_clock(p)[0], p.name))
+                clocks = {}
+                for file in (outdir / "runs").glob("*/counts.json"):
+                    key, _, _, parent = _standalone_clock(file.parent)
+                    clocks[file.parent] = (key, parent)
+                orders = _tied_run_orders(clocks)
+                runs = sorted(clocks, key=lambda p: (clocks[p][0], orders.get(p, 0), p.name))
             if not runs:
                 print("no runs found", file=sys.stderr)
                 return 2

@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import math
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +28,23 @@ from test_run_archives import Fixture as SearchFixture
 
 
 class AcquisitionClockTests(SearchFixture):
+    def test_boundary_clock_recovers_its_own_archive(self):
+        before = math.nextafter(1800000000.0, 0)
+        with patch.object(lib.time, "time", return_value=before):
+            code, error = self.search(lambda q, want: (0, []))
+        self.assertEqual(code, 0, error)
+        run, = (self.out / "runs").iterdir()
+        state = json.loads((run / "state.json").read_bytes())
+        meta = json.loads((run / "meta.json").read_bytes())
+        local = datetime.fromisoformat(state["recorded_local"])
+        self.assertEqual(run.name[:15], local.strftime("%Y%m%dT%H%M%S"))
+        self.assertEqual(meta["started"], local.strftime("%Y-%m-%d %H:%M:%S"))
+        self.assertEqual(local, datetime.fromisoformat(state["started"]))
+        argv = ["librarian.py", "--recover-run", run.name, "--outdir", str(self.out),
+                "--who", "Tester", "--reason", "Confirm archive"]
+        with patch.object(sys, "argv", argv), redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            self.assertEqual(lib.main(), 0)
+
     def test_archived_utc_local_and_id_agree_and_survive_offline_recovery(self):
         code, error = self.search(lambda q, want: (0, []))
         self.assertEqual(code, 0, error)
@@ -167,6 +185,85 @@ class ChronologyTests(unittest.TestCase):
                 self.assertIn("1 earlier run", item)
             self.assertTrue((late / "report.txt").is_file())
             self.assertFalse((early / "report.txt").exists())
+
+    def test_manual_correction_tie_uses_the_parsed_observation(self):
+        now = datetime.fromisoformat("2026-01-02T12:00:00+00:00")
+        item = self.root / "paper.json"
+        project.write_json(item, [{"title": "Shared", "doi": "10.1234/shared"}])
+        for field, stamp in (("recorded_at", "2026-01-02T12:00:00Z"),
+                             ("ingested", "2026-01-02T08:00:00-04:00")):
+            out = self.root / field
+            with self.subTest(field=field), patch.object(project, "datetime") as clock, \
+                    patch.object(project.uuid, "uuid4", side_effect=["9", "1"]):
+                clock.now.return_value.astimezone.return_value = now
+                original = project.ingest(out, [item], "Source")
+                folder = out / "manual" / original["import_id"]
+                original.pop("recorded_at")
+                original.pop("recorded_local")
+                original[field] = stamp
+                project.write_json(folder / "source.json", original)
+                correction = project.ingest(out, [item], supersedes=original["import_id"], who="Tester", reason="Review")
+                self.assertEqual(correction.get("same_time_order"), 1)
+                self.assertEqual(report.load_project(out)["provenance"]["10.1234/shared"]["first_member"],
+                                 ("manual", original["import_id"]))
+
+    def test_remerged_legacy_discovery_is_independent_of_input_order(self):
+        paper = {"title": "Shared", "doi": "10.1234/shared"}
+        legacy = dict(paper, member_date="2026-03-01", member_recorded_at="2026-03-01T00:00:00Z",
+                      first_seen="2026-01-01")
+        february = dict(paper, member_date="2026-02-01", member_recorded_at="2026-02-01T00:00:00Z")
+        for rows in ([legacy, february], [february, legacy]):
+            result, = project.merge(rows)
+            self.assertEqual(result["first_seen"], "2026-01-01")
+            self.assertNotIn("first_seen_at", result)
+
+    def test_invalid_sibling_clock_keeps_other_sources_and_csv_rows(self):
+        early = self.run_fixture("20261101T015500", "2026-11-01T05:55:00Z", 2)
+        middle = self.run_fixture("20261101T015900", "", 7)
+        late = self.run_fixture("20261101T010500", "2026-11-01T06:05:00Z", 1)
+        for run in (early, middle, late):
+            project.write_json(run / "all_records.json", [])
+        (middle / "meta.json").write_text("{")
+        project.write_json(middle / "state.json", {"started": "2026-11-01T06:00:00Z"})
+        path = self.root / "counts_history.csv"
+        path.write_text("timestamp,block,backend,count\n" + "".join(
+            f"{r.name},A,x,{n}\n" for r, n in ((early, 2), (middle, 7), (late, 1))))
+        for runtime in (lib, None):
+            with self.subTest(runtime=runtime), patch.object(report, "_project", None), patch.object(report, "_lib", runtime):
+                log = io.StringIO()
+                args = ["report.py", "--latest", "--outdir", str(self.root), "--format", "txt"]
+                with patch.object(sys, "argv", args), redirect_stderr(log), redirect_stdout(io.StringIO()):
+                    self.assertEqual(report.main(), 0, log.getvalue())
+                    data = report.load_run(late)
+                self.assertTrue((late / "report.txt").exists())
+                self.assertEqual(len(data["history"]), 3)
+                affected = next(r for r in data["history"] if r["run_id"] == middle.name)
+                self.assertTrue(affected["known_instant"])
+                item = dict((n, val) for n, _, val in report._prisma_s_rows(data, report.stats(data)))["12"]
+                self.assertIn("2 earlier run", item)
+                self.assertIn(middle.name, log.getvalue())
+                self.assertIn("meta.json", log.getvalue())
+
+    def test_history_keeps_state_only_utc_separate_from_original_local_wall_time(self):
+        run = self.root / "runs/20260201T235900"
+        utc = "2026-02-02T02:59:00Z"
+        project.write_json(run / "state.json", {"started": utc, "status": "running"})
+        event, = [e for e in project.history_entries(self.root, {}, {}) if e["action"] == "search"]
+        self.assertEqual((event["at"], event["recorded_local"], event["recording_zone"]),
+                         (utc, "2026-02-01 23:59:00", "timezone unknown"))
+
+    def test_stripped_single_run_displays_offset_or_uncertainty(self):
+        run = self.run_fixture("20260201T235900", "2026-02-02T02:59:00Z", 1)
+        project.write_json(run / "all_records.json", [])
+        path = run / "meta.json"
+        for local in ("2026-02-01T23:59:00-03:00", ""):
+            meta = json.loads(path.read_bytes())
+            meta.update(started="2026-02-01 23:59:00", recorded_local=local)
+            project.write_json(path, meta)
+            with self.subTest(local=local), patch.object(report, "_project", None), patch.object(report, "_lib", None):
+                md = report.render_md(*report.build(report.load_run(run)))
+                row = next(line for line in md.splitlines() if "Run started" in line)
+                self.assertIn(local or "timezone unknown", row)
 
     def test_local_aware_legacy_import_supplies_its_own_instant(self):
         stamps = {"first": "2026-02-02T00:30:00+09:00", "second": "2026-02-01T23:59:00-03:00"}
