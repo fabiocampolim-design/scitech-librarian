@@ -13,8 +13,8 @@ Document model
 --------------
   ("h", level, text)   ("p", text)   ("ul", [items])   ("code", text)
   ("table", headers, rows)   ("prisma", numbers)   ("hr",)
-Table cells are strings or ("link", text, url). Paragraph text may carry
-`inline code` which HTML and LaTeX render as code.
+Table cells are strings or ("link", text, url). Paragraphs and lists support
+`inline code`. An optional third field "literal" preserves backticks in data.
 """
 
 from __future__ import annotations
@@ -23,8 +23,11 @@ import html
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import textwrap
 from pathlib import Path
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import i18n as _i18n
 
@@ -264,28 +267,86 @@ def _cell_text(c) -> str:
     return c[1] if isinstance(c, tuple) else str(c)
 
 
+def _http_url(value):
+    """Normalize the target before quoting it for any markup language."""
+    if not isinstance(value, str) or re.search(r"[\x00-\x1f\x7f]", value):
+        return None
+    try:
+        value = re.sub(r"%(?![0-9a-fA-F]{2})", "%25", value.strip())
+        parts = urlsplit(value)
+        if (parts.scheme not in ("http", "https") or not parts.hostname
+                or re.search(r"[\s\\{}<>]", parts.netloc)):
+            return None
+        # Keep IPv6 brackets in the authority, but encode delimiters in paths.
+        safe = "/:?&=;,+@!%~-"
+        return urlunsplit((parts.scheme, quote(parts.netloc, safe="[]:.@-%"),
+                           quote(parts.path, safe=safe), quote(parts.query, safe=safe),
+                           quote(parts.fragment, safe=safe)))
+    except (ValueError, UnicodeError):
+        return None
+
+
+def _render_cell(cell, escape, link):
+    label = escape(_cell_text(cell))
+    if isinstance(cell, tuple):
+        url = _http_url(cell[2])
+        if url:
+            return link(label, url)
+        if isinstance(cell[2], str) and cell[2] != cell[1]:
+            return f"{label} ({escape(cell[2])})"
+    return label
+
+
+def _md_text(value):
+    # One node occupies one block or cell. In particular, an embedded blank
+    # line, tab or leading indent cannot begin another Markdown block.
+    text = re.sub(r"[\r\n\t\f\v]+", " ", str(value))
+    text = re.sub(r"([\\`*\[\]|<>~$^{}#])", r"\\\1", text)
+    text = re.sub(r"(?<!\w)_|_(?!\w)", r"\\_", text)
+    return re.sub(r"&(?=#?\w+;)", "&amp;", text)
+
+
+def _md_code(text):
+    runs = re.findall(r"`+", text)
+    fence = "`" * max(3, 1 + max(map(len, runs), default=0))
+    return f"{fence}\n{text}\n{fence}\n"
+
+
+def _md_prose(text, literal=False):
+    # Legacy paragraphs can contain authored inline code. Bibliographic
+    # paragraphs bypass that convention, including backticks in abstracts.
+    parts = [text] if literal else re.split(r"(`[^`\r\n]+`)", text)
+    escaped = "".join(part if i % 2 else _md_text(part)
+                      for i, part in enumerate(parts)).strip()
+    return re.sub(r"^([-+=:%])|^(\d+)([.)])(?=\s)", lambda m: (
+        "\\" + m[1] if m[1] else m[2] + "\\" + m[3]), escaped)
+
+
 def render_md(title: str, nodes: list) -> str:
     out = []
     for nd in nodes:
         k = nd[0]
+        literal = len(nd) > 2 and nd[2] == "literal"
         if k == "h":
-            out.append("#" * nd[1] + " " + nd[2] + "\n")
+            out.append("#" * nd[1] + " " + _md_text(nd[2]) + "\n")
         elif k == "p":
-            out.append(nd[1] + "\n")
+            out.append(_md_prose(nd[1], literal=literal) + "\n")
         elif k == "ul":
-            out.append("\n".join(f"- {it}" for it in nd[1]) + "\n")
+            out.append("\n".join(f"- {_md_prose(it, literal=literal)}" for it in nd[1]) + "\n")
         elif k == "code":
-            out.append("```\n" + nd[1] + "\n```\n")
+            out.append(_md_code(nd[1]))
         elif k == "table":
-            esc = lambda c: (f"[{c[1]}]({c[2]})" if isinstance(c, tuple)  # noqa: E731
-                             else str(c).replace("|", "\\|").replace("\n", " "))
-            out.append("| " + " | ".join(nd[1]) + " |")
+            def esc(cell):
+                return _render_cell(cell, _md_text,
+                                    lambda label, url: f"[{label}]({html.escape(url, quote=False)})")
+
+            out.append("| " + " | ".join(map(_md_text, nd[1])) + " |")
             out.append("|" + "---|" * len(nd[1]))
             for row in nd[2]:
                 out.append("| " + " | ".join(esc(c) for c in row) + " |")
             out.append("")
         elif k == "prisma":
-            out.append("```\n" + _ascii_flow(nd[1]) + "\n```\n")
+            out.append(_md_code(_ascii_flow(nd[1])))
         elif k == "hr":
             out.append("---\n")
     return "\n".join(out)
@@ -360,17 +421,18 @@ def render_html(title: str, nodes: list, lang: str = "en") -> str:
            f"<title>{e(title)}</title><style>{_CSS}</style></head><body>"]
     for nd in nodes:
         k = nd[0]
+        literal = len(nd) > 2 and nd[2] == "literal"
         if k == "h":
             out.append(f"<h{nd[1]}>{e(nd[2])}</h{nd[1]}>")
         elif k == "p":
-            out.append(f"<p>{_html_inline(nd[1])}</p>")
+            out.append(f"<p>{_html_inline(nd[1], literal=literal)}</p>")
         elif k == "ul":
-            out.append("<ul>" + "".join(f"<li>{_html_inline(i)}</li>" for i in nd[1]) + "</ul>")
+            out.append("<ul>" + "".join(f"<li>{_html_inline(i, literal=literal)}</li>" for i in nd[1]) + "</ul>")
         elif k == "code":
             out.append(f"<pre>{e(nd[1])}</pre>")
         elif k == "table":
-            cell = lambda c: (f'<a href="{e(c[2])}">{e(c[1])}</a>' if isinstance(c, tuple)  # noqa: E731
-                              else e(str(c)))
+            def cell(value):
+                return _render_cell(value, e, lambda label, url: f'<a href="{e(url)}">{label}</a>')
             out.append('<div class="wrap"><table><thead><tr>'
                        + "".join(f"<th>{e(h)}</th>" for h in nd[1]) + "</tr></thead><tbody>"
                        + "".join("<tr>" + "".join(f"<td>{cell(c)}</td>" for c in r) + "</tr>"
@@ -383,11 +445,27 @@ def render_html(title: str, nodes: list, lang: str = "en") -> str:
     return "\n".join(out)
 
 
-def _html_inline(text: str) -> str:
-    t = html.escape(text)
-    t = re.sub(r"`([^`]+)`", r"<code>\1</code>", t)
-    t = re.sub(r"(https?://[^\s)]+)", r'<a href="\1">\1</a>', t)
-    return t
+def _html_inline(text: str, literal=False) -> str:
+    def linkify(part):
+        out = []
+        end = 0
+        for match in re.finditer(r"""https?://[^\s<>"']+""", part, re.IGNORECASE):
+            raw = match[0].rstrip(".,;:!?")
+            if raw.endswith(")"):
+                unmatched = max(0, raw.count(")") - raw.count("("))
+                raw = raw[:max(len(raw.rstrip(")")), len(raw) - unmatched)]
+            url = _http_url(raw)
+            if url:
+                out.extend((html.escape(part[end:match.start()]),
+                            f'<a href="{html.escape(url)}">{html.escape(raw)}</a>'))
+                end = match.start() + len(raw)
+        out.append(html.escape(part[end:]))
+        return "".join(out)
+
+    if literal:
+        return linkify(text)
+    return "".join(f"<code>{html.escape(part[1:-1])}</code>" if i % 2 else linkify(part)
+                   for i, part in enumerate(re.split(r"(`[^`\r\n]+`)", text)))
 
 
 _TEX_ESC = {"\\": r"\textbackslash{}", "&": r"\&", "%": r"\%", "$": r"\$", "#": r"\#",
@@ -398,7 +476,7 @@ _TEX_ESC = {"\\": r"\textbackslash{}", "&": r"\&", "%": r"\%", "$": r"\$", "#": 
 
 
 def _tex(s: str) -> str:
-    return "".join(_TEX_ESC.get(ch, ch) for ch in str(s))
+    return "".join(_TEX_ESC.get(ch, ch) for ch in re.sub(r"[\r\n\t\f\v]+", " ", str(s)))
 
 
 def _tex_inline(s: str) -> str:
@@ -418,29 +496,33 @@ def render_tex(title: str, nodes: list, version: str = "", lang: str = "en") -> 
         "\\else\\usepackage{fontspec}\\fi",
         "\\usepackage[margin=2cm]{geometry}\\usepackage{longtable}\\usepackage{array}",
         "\\usepackage{tikz}\\usetikzlibrary{positioning,arrows.meta}",
-        "\\usepackage{xurl}\\usepackage[hidelinks]{hyperref}\\usepackage{fancyvrb}",
+        "\\usepackage{xurl}\\usepackage[hidelinks]{hyperref}",
         "\\setlength{\\parskip}{4pt}\\setlength{\\parindent}{0pt}\\setlength{\\tabcolsep}{3pt}",
         "\\tikzset{>={Latex}}",
-        f"\\title{{{_tex(title)}}}\\author{{{VERSION_LABEL} {version}}}\\date{{{date}}}",
+        f"\\title{{{_tex(title)}}}\\author{{{VERSION_LABEL} {_tex(version)}}}\\date{{{date}}}",
         "\\begin{document}\\maketitle",
     ]
     sec = {1: None, 2: "section", 3: "subsection", 4: "subsubsection"}
     for nd in nodes:
         k = nd[0]
+        literal = len(nd) > 2 and nd[2] == "literal"
         if k == "h":
             if sec.get(nd[1]):
                 out.append(f"\\{sec[nd[1]]}*{{{_tex(nd[2])}}}")
         elif k == "p":
-            out.append(_tex_inline(nd[1]) + "\n")
+            out.append((_tex(nd[1]) if literal else _tex_inline(nd[1])) + "\n")
         elif k == "ul":
-            out.append("\\begin{itemize}" + "".join(f"\\item {_tex_inline(i)}" for i in nd[1])
+            escape = _tex if literal else _tex_inline
+            out.append("\\begin{itemize}" + "".join(f"\\item {escape(i)}" for i in nd[1])
                        + "\\end{itemize}")
         elif k == "code":
-            wrapped = "\n".join(w for ln in nd[1].splitlines()
-                                for w in (textwrap.wrap(ln, 105, replace_whitespace=False,
-                                                        drop_whitespace=False) or [""]))
-            out.append("\\begin{Verbatim}[fontsize=\\scriptsize]\n" + wrapped
-                       + "\n\\end{Verbatim}")
+            lines = [w for ln in nd[1].expandtabs().splitlines()
+                     for w in (textwrap.wrap(ln, 105, replace_whitespace=False,
+                                             drop_whitespace=False) or [""])]
+            out.append(r"{\scriptsize\ttfamily\raggedright\setlength{\parskip}{0pt}")
+            for line in lines:
+                out.append(r"\noindent\strut " + _tex(line).replace(" ", r"\ ") + r"\par")
+            out.append("}")
         elif k == "table":
             out.append(_tex_table(nd[1], nd[2]))
         elif k == "prisma":
@@ -466,16 +548,17 @@ def _tex_table(headers, rows) -> str:
     widths = [max(0.045, usable * ln / total) for ln in lens]
     scale = usable / sum(widths)
     spec = "".join(f"p{{{w * scale:.3f}\\linewidth}}" for w in widths)
-    # % starts a TeX comment even inside \href's target: an encoded DOI
-    # (10.1/a%2Fb) silently ate the rest of its row (3.5.0).
-    cell = lambda c: (f"\\href{{{c[2].replace('%', chr(92) + '%')}}}{{{_tex(c[1])}}}"  # noqa: E731
-                      if isinstance(c, tuple) else _tex(c))
+
+    def href(label, url):
+        target = re.sub(r"([%&#_])", r"\\\1", url)
+        return f"\\href{{{target}}}{{{label}}}"
+
     lines = ["{\\scriptsize\\begin{longtable}{" + spec + "}", "\\hline",
              " & ".join(f"\\textbf{{{_tex(h)}}}" for h in headers) + " \\\\ \\hline",
              "\\endhead"]
     for r in rows:
         r = list(r) + [""] * (n - len(r))
-        lines.append(" & ".join(cell(c) for c in r[:n]) + " \\\\")
+        lines.append(" & ".join(_render_cell(c, _tex, href) for c in r[:n]) + " \\\\")
     lines += ["\\hline", "\\end{longtable}}"]
     return "\n".join(lines)
 
@@ -484,12 +567,14 @@ def _tex_table(headers, rows) -> str:
 # PDF: LaTeX -> pandoc -> built-in text writer
 # ---------------------------------------------------------------------------
 
-def _pdf_builtin(text: str, path: Path, *, unicode_source: Path | None = None) -> None:
+def _pdf_builtin(text: str, path: Path, *, unicode_source: Path | None = None, save_unicode=None) -> None:
     """Minimal stdlib PDF: Courier 8pt, wrapped monospaced text, page breaks.
     Ugly but dependency-free -- the guarantee that --format pdf never fails."""
     try:
         text.encode("cp1252")
     except UnicodeEncodeError:
+        if save_unicode:
+            unicode_source = save_unicode(text)
         if unicode_source is None:
             # Preserve any existing, unrelated text report alongside the PDF.
             unicode_source = path.with_suffix(".txt")
@@ -504,8 +589,10 @@ def _pdf_builtin(text: str, path: Path, *, unicode_source: Path | None = None) -
                         break
                     suffix += 1
                     unicode_source = path.with_name(f"{path.stem}.unicode-{suffix}.txt")
-        notice = ("This PDF uses U+ codes for characters outside its built-in font. "
-                  f"Original Unicode text: {unicode_source.name}")
+        name = unicode_source.name
+        reference = name if name.isascii() else quote(name) + " (percent-encoded filename)"
+        notice = ("This PDF uses U+ codes for characters outside its built-in font.\n"
+                  f"Original Unicode text: {reference}")
         text = notice + "\n\n" + text
         supported = set(bytes(range(256)).decode("cp1252", errors="ignore"))
         text = "".join(ch if ch in supported else f"[U+{ord(ch):04X}]" for ch in text)
@@ -556,23 +643,31 @@ def _run(cmd: list, cwd: Path, timeout: int = 1800) -> bool:
     # 30 min per pass: a full-level report on a few thousand records is >1000
     # pages and takes xelatex several minutes.
     try:
-        r = subprocess.run(cmd, cwd=str(cwd), stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=timeout)
-        return r.returncode == 0
+        with tempfile.TemporaryFile() as log:
+            r = subprocess.run(cmd, cwd=str(cwd), stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
+            if r.returncode:
+                return False
+            log.seek(0)
+            return not any(b"missing character:" in line.lower() for line in log)
     except (OSError, subprocess.SubprocessError):
         return False
 
 
-def make_pdf(tex_path: Path, md_path: Path, txt: str, pdf_path: Path) -> str:
+def make_pdf(tex_path: Path, md_path: Path, txt: str, pdf_path: Path, *, save_unicode=None) -> str:
     """Try LaTeX engines, then pandoc, then the built-in writer. Returns the
-    name of the method that produced the file."""
+    name of the method that produced the file. If supplied, save_unicode(text)
+    persists UTF-8 text and returns its path when the builtin font lacks a glyph."""
     cwd = pdf_path.parent
     stem = tex_path.stem
     for eng in ("xelatex", "lualatex", "pdflatex"):
         if shutil.which(eng):
-            ok = all(_run([eng, "-interaction=nonstopmode", "-halt-on-error", tex_path.name], cwd)
-                     for _ in range(2))
+            cmd = [eng, "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", "./" + tex_path.name]
+            ok = all(_run(cmd, cwd) for _ in range(2))
             produced = cwd / f"{stem}.pdf"
+            log = cwd / f"{stem}.log"
+            if ok and log.is_file():
+                with log.open("rb") as messages:
+                    ok = not any(b"missing character:" in line.lower() for line in messages)
             for ext in (".aux", ".log", ".out", ".toc"):
                 try:
                     (cwd / f"{stem}{ext}").unlink()
@@ -582,10 +677,17 @@ def make_pdf(tex_path: Path, md_path: Path, txt: str, pdf_path: Path) -> str:
                 if produced != pdf_path:
                     produced.replace(pdf_path)
                 return eng
+            print(f"warning: {eng} failed or reported missing characters. Trying a PDF fallback.",
+                  file=sys.stderr)
     if shutil.which("pandoc") and md_path.exists():
-        if _run(["pandoc", md_path.name, "-o", pdf_path.name], cwd) and pdf_path.exists():
+        reader = "markdown_strict+pipe_tables+backtick_code_blocks+all_symbols_escapable-raw_tex-raw_html"
+        if _run(["pandoc", "--from=" + reader,
+                 "--fail-if-warnings", "--pdf-engine-opt=-no-shell-escape", "-o", pdf_path.name,
+                 "--", md_path.name], cwd) and pdf_path.exists():
             return "pandoc"
-    _pdf_builtin(txt, pdf_path)
+    print("warning: using the builtin PDF writer. Typesetting was unavailable or unsuccessful.",
+          file=sys.stderr)
+    _pdf_builtin(txt, pdf_path, save_unicode=save_unicode)
     return "builtin"
 
 

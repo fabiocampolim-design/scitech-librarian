@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: Apache-2.0
+import json
+from html.parser import HTMLParser
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import render
+
+
+class Links(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.urls = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.urls.append(dict(attrs).get("href"))
+
+
+class LiteralRenderingTests(unittest.TestCase):
+    def test_only_http_targets_become_links(self):
+        targets = ["local:example", "data:text/plain,example", "file:example", "//example.org"]
+        rows = [[("link", "Local reference", url)] for url in targets]
+        url = "https://example.org/a_(b)%20c?x=1&y=2#part"
+        rows.append([("link", "x|y", url)])
+        nodes = [("table", ["Citation"], rows)]
+        urls = Links()
+        urls.feed(render.render_html("", nodes))
+        expected = "https://example.org/a_%28b%29%20c?x=1&y=2#part"
+        self.assertEqual(urls.urls, [expected])
+        md = render.render_md("", nodes)
+        self.assertEqual(md.count("]("), 1)
+        self.assertIn(r"x\|y", md)
+        tex = render.render_tex("", nodes)
+        self.assertEqual(tex.count(r"\href{"), 1)
+        for document in (md, tex, render.render_html("", nodes)):
+            self.assertIn("Local reference", document)
+            self.assertIn("local:example", document)
+
+    def test_tex_target_encodes_literal_delimiters(self):
+        nodes = [("table", ["source"], [[("link", "Source", r"https://example.org/{sample}\note")]])]
+        tex = render.render_tex("", nodes)
+        self.assertIn(r"\href{https://example.org/\%7Bsample\%7D\%5Cnote}", tex)
+
+    def test_html_inline_url_keeps_parameters_and_excludes_prose_punctuation(self):
+        nodes = [("p", "See (https://example.org/a(b)?x=1&y=2).")]
+        parser = Links()
+        parser.feed(render.render_html("", nodes))
+        self.assertEqual(parser.urls, ["https://example.org/a%28b%29?x=1&y=2"])
+
+    @unittest.skipUnless(shutil.which("pandoc"), "optional Markdown consumer")
+    def test_markdown_consumer_keeps_literal_nodes(self):
+        nodes = [("h", 2, "Paper\n\n# Another heading"),
+                 ("p", "  > quoted\n\n<img> [sample](file:sample) *stars*"),
+                 ("table", ["A|B"], [["x|y"]]),
+                 ("code", "example\n```\n# still code")]
+        document = render.render_md("", nodes)
+        result = subprocess.run(["pandoc", "-f", "gfm", "-t", "json"], text=True, check=True,
+                                capture_output=True, input=document)
+        blocks = json.loads(result.stdout)["blocks"]
+        self.assertEqual([b["t"] for b in blocks], ["Header", "Para", "Table", "CodeBlock"])
+        self.assertEqual(blocks[-1]["c"][-1], nodes[-1][1])
+        for tag in ("RawInline", "RawBlock", "Link", "Emph"):
+            self.assertNotIn(f'"t":"{tag}"', result.stdout.replace(" ", ""))
+
+    def test_tex_diagnostic_terminator_and_multiline_heading_stay_literal(self):
+        nodes = [("h", 2, "A\n\nB"), ("code", "first\n" + r"\end{Verbatim}" + "\nlast")]
+        tex = render.render_tex("", nodes)
+        self.assertIn(r"\section*{A B}", tex)
+        self.assertNotIn("\n" + r"\end{Verbatim}" + "\nlast", tex)
+
+    @unittest.skipUnless(all(shutil.which(name) for name in ("xelatex", "pdfinfo", "pdftotext")),
+                         "optional TeX and PDF consumers")
+    def test_pdf_consumers_read_literal_diagnostics_prose_and_link_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            tex = folder / "paper.tex"
+            cmd = ["xelatex", "-no-shell-escape", "-halt-on-error", "-interaction=nonstopmode", tex.name]
+            tex.write_text(render.render_tex("Baseline", []), encoding="utf-8")
+            if subprocess.run(cmd, cwd=folder, capture_output=True).returncode:
+                self.skipTest("local TeX packages/fonts cannot compile the baseline report")
+            nodes = [("h", 2, "A & 10% #1"),
+                     ("code", "A_B\n" + r"\end{Verbatim}" + "\n" + r"\Sample{literal}"),
+                     ("table", ["Citation"], [[("link", "A_B", r"https://example.org/{sample}\note"
+                                                "?x=1&y=2#part")]])]
+            tex.write_text(render.render_tex("Example", nodes), encoding="utf-8")
+            result = subprocess.run(cmd, cwd=folder, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout[-2000:])
+            pdf = str(tex.with_suffix(".pdf"))
+            text = subprocess.check_output(["pdftotext", pdf, "-"]).decode("utf-8")
+            for token in ("A & 10% #1", "A_B", r"\end{Verbatim}", r"\Sample{literal}"):
+                self.assertIn(token, text)
+            links = subprocess.check_output(["pdfinfo", "-url", pdf]).decode()
+            self.assertIn("https://example.org/%7Bsample%7D%5Cnote?x=1&y=2#part", links)
+
+    @unittest.skipUnless(shutil.which("pandoc"), "optional Markdown consumer")
+    def test_pandoc_fallback_reader_preserves_table_label_and_plain_prose(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            md = folder / "paper.md"
+            tex = folder / "paper.tex"
+            pdf = folder / "paper.pdf"
+            nodes = [("p", "<sample> $10 #2", "literal"),
+                     ("table", ["Reference"], [[("link", "x|y", "https://example.org/?x=1&y=2")]])]
+            md.write_text(render.render_md("", nodes), encoding="utf-8")
+
+            def observe_reader(cmd, cwd):
+                # Inspect the real Pandoc reader without depending on its PDF engine/fonts.
+                options = [arg for arg in cmd if arg.startswith("--from=")]
+                result = subprocess.run(["pandoc", *options, "-t", "json", md.name], cwd=cwd,
+                                        check=True, capture_output=True)
+                pdf.write_bytes(result.stdout)
+                return True
+
+            with patch.object(render.shutil, "which", side_effect=lambda name: name == "pandoc"), \
+                 patch.object(render, "_run", side_effect=observe_reader):
+                self.assertEqual(render.make_pdf(tex, md, "", pdf), "pandoc")
+            ast = json.loads(pdf.read_bytes())
+            self.assertEqual([part["c"] for part in ast["blocks"][0]["c"] if part["t"] == "Str"],
+                             ["<sample>", "$10", "#2"])
+            self.assertIn('"x|y"', json.dumps(ast))
+            self.assertIn('"https://example.org/?x=1&y=2"', json.dumps(ast))
+
+    def test_unicode_companion_name_remains_resolvable_in_builtin_font(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pdf = Path(temp) / "β.pdf"
+            render._pdf_builtin("李", pdf)
+            self.assertEqual(pdf.with_suffix(".txt").read_text(encoding="utf-8"), "李")
+            self.assertIn(b"%CE%B2.txt", pdf.read_bytes())
+
+    def test_missing_glyph_and_unsafe_engine_settings_cannot_yield_a_success(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            tex, md, pdf = (folder / ("source." + fmt) for fmt in ("tex", "md", "pdf"))
+            md.write_text("β", encoding="utf-8")
+            tex.write_text(render.render_tex("β", []), encoding="utf-8")
+            calls = []
+
+            def synthetic_engine(cmd, **kwargs):
+                calls.append(cmd)
+                pdf.write_bytes(b"synthetic missing glyph")
+                (folder / "source.log").write_bytes(b"Missing character: There is no glyph.")
+                if cmd[0] == "pandoc":
+                    kwargs["stdout"].write(b"[WARNING] Missing character: example.")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(render.shutil, "which", side_effect=lambda name: name), \
+                 patch.object(render.subprocess, "run", side_effect=synthetic_engine):
+                how = render.make_pdf(tex, md, "β", pdf)
+            self.assertEqual(how, "builtin")
+            self.assertIn(b"U+03B2", pdf.read_bytes())
+            self.assertTrue(all("-no-shell-escape" in cmd for cmd in calls if cmd[0] != "pandoc"))
+            pandoc, = [cmd for cmd in calls if cmd[0] == "pandoc"]
+            self.assertIn("--pdf-engine-opt=-no-shell-escape", pandoc)
+            self.assertIn("--fail-if-warnings", pandoc)
+            self.assertTrue(any("-raw_tex" in arg and "-raw_html" in arg for arg in pandoc))

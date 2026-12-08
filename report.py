@@ -69,6 +69,7 @@ import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from itertools import chain
 from pathlib import Path
 
@@ -1892,7 +1893,7 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
     if diag:
         N.append(("h", 2, _("Diagnostics")))
         N.append(("p", _("Review these archive diagnostics before interpreting the results.")))
-        N.append(("ul", diag))
+        N.append(("ul", diag, "literal"))
 
     # --- 2. sources (project) -------------------------------------------------
     if proj:
@@ -2140,9 +2141,9 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                     if "is_oa" in r:
                         line += _(" OA: {yn}", yn=_("yes") if r.get("is_oa") else _("no")) \
                                 + (f" ({r['oa_pdf']})" if r.get("oa_pdf") else "")
-                    N.append(("p", line))
+                    N.append(("p", line, "literal"))
                     if r.get("abstract"):
-                        N.append(("p", _("Abstract: ") + r["abstract"]))
+                        N.append(("p", _("Abstract: ") + r["abstract"], "literal"))
             else:
                 N.append(("table", rec_hdr, _rec_rows(d, sel, metric=metric if have_metrics else None)))
 
@@ -2445,8 +2446,18 @@ def write_reports(run: Path | None = None, level: str = "simple", formats=("md",
     title, nodes = build(d, level, lang=lang, **build_kw)
     # Rendering in a private directory gives concurrent named reports their own
     # PDF intermediates and preserves exactly the bytes this invocation published.
-    with tempfile.TemporaryDirectory(dir=out_dir, prefix=".rendering-") as tmp:
-        staged = _render_outputs(Path(tmp), title, nodes, basename, formats, quiet, lang)
+    with tempfile.TemporaryDirectory(dir=out_dir, prefix=".rendering-") as tmp, ExitStack() as cleanup:
+        def publish_companion(text):
+            # Reserve an ASCII filename that the builtin PDF font can print, even
+            # when the report's basename uses another script. Keep prior outputs.
+            with tempfile.NamedTemporaryFile(dir=out_dir, prefix="report-unicode-", suffix=".txt",
+                                             delete=False) as output:
+                path = Path(output.name)
+                cleanup.callback(path.unlink, missing_ok=True)
+                output.write(text.encode("utf-8"))
+            return path
+
+        staged = _render_outputs(Path(tmp), title, nodes, basename, formats, quiet, lang, publish_companion)
         if _archive and d.get("outdir"):
             who, reason = _archive.audit.identity(argparse.Namespace(who=who, reason=reason))
             options = dict(build_kw, level=level, lang=lang, basename=basename, formats=formats)
@@ -2458,7 +2469,9 @@ def write_reports(run: Path | None = None, level: str = "simple", formats=("md",
                                        staged, who, reason, arguments)
         else:
             receipt = None
-        written = {fmt: path.replace(out_dir / path.name) for fmt, path in staged.items()}
+        written = {fmt: path.replace(out_dir / path.name) if path.parent == Path(tmp) else path
+                   for fmt, path in staged.items()}
+        cleanup.pop_all()
     if not quiet:
         for f, p in written.items():
             print(f"    report ({level}): {p}")
@@ -2467,7 +2480,7 @@ def write_reports(run: Path | None = None, level: str = "simple", formats=("md",
     return written
 
 
-def _render_outputs(out_dir, title, nodes, basename, formats, quiet, lang):
+def _render_outputs(out_dir, title, nodes, basename, formats, quiet, lang, publish_companion):
     written = {}
     need = set(formats)
     if "pdf" in need:
@@ -2501,7 +2514,13 @@ def _render_outputs(out_dir, title, nodes, basename, formats, quiet, lang):
         tex_p, tex_tmp = _src("tex")
         md_p, md_tmp = _src("md")
         pdf_p = out_dir / f"{basename}.pdf"
-        how = make_pdf(tex_p, md_p, rendered["txt"], pdf_p)
+
+        def companion(text):
+            if "txt" not in written:
+                written["txt"] = publish_companion(text)
+            return written["txt"]
+
+        how = make_pdf(tex_p, md_p, rendered["txt"], pdf_p, save_unicode=companion)
         for p, tmp in ((tex_p, tex_tmp), (md_p, md_tmp)):
             if tmp:
                 try:

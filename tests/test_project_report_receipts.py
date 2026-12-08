@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 import hashlib
 import json
+import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import report
 
@@ -73,6 +76,40 @@ class ReportReceiptTests(unittest.TestCase):
         self.cli("--replay", receipt["id"], "--out", replay)
         for fmt, content in original.items():
             self.assertEqual((replay / ("report." + fmt)).read_bytes(), content)
+
+    def test_quiet_pdf_only_publishes_and_replays_its_unicode_companion(self):
+        self.write(self.run / "records/Q_ads.json", [{"title": "Study β 李", "year": "2025"}])
+        dest = self.base / "named"
+        dest.mkdir()
+        (dest / "report.txt").write_bytes(b"unrelated")
+        with patch.dict(os.environ, {"PATH": ""}):
+            result = subprocess.run([sys.executable, str(ROOT / "report.py"), str(self.run),
+                                     "--quiet", "--format", "pdf", "--out", str(dest)],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("builtin", result.stderr)
+        pdf = (dest / "report.pdf").read_bytes()
+        name = re.search(rb"Original Unicode text: ([A-Za-z0-9._-]+)", pdf).group(1).decode()
+        self.assertEqual((dest / "report.txt").read_bytes(), b"unrelated")
+        self.assertIn("Study β 李", (dest / name).read_text(encoding="utf-8"))
+        receipt, = self.receipts()
+        replay = self.base / "replay"
+        self.cli("--replay", receipt.parent.name, "--out", replay)
+        self.assertEqual({p.name for p in replay.iterdir()}, {"report.pdf", name})
+        for p in replay.iterdir():
+            self.assertEqual(p.read_bytes(), (dest / p.name).read_bytes())
+
+    def test_failed_receipt_leaves_existing_outputs_and_no_orphan_companion(self):
+        self.write(self.run / "records/Q_ads.json", [{"title": "Study β", "year": "2025"}])
+        dest = self.base / "named"
+        dest.mkdir()
+        (dest / "report.pdf").write_bytes(b"existing")
+        with patch("render.shutil.which", return_value=None), \
+             patch.object(report._archive, "publish", side_effect=OSError("receipt unavailable")), \
+             self.assertRaisesRegex(OSError, "receipt unavailable"):
+            report.write_reports(self.run, formats=["pdf"], out_dir=dest, quiet=True)
+        self.assertEqual([p.name for p in dest.iterdir()], ["report.pdf"])
+        self.assertEqual((dest / "report.pdf").read_bytes(), b"existing")
 
     def test_single_run_report_is_registered_with_its_own_scope(self):
         self.cli(self.run, "--out", self.base / "single")
