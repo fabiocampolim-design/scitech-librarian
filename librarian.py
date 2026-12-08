@@ -175,9 +175,10 @@ def load_blocks(path: str | Path | None = None) -> dict[str, dict]:
     write a query once instead of once per database.
     """
     global QUERY_FILE
-    cands = [Path(path)] if path else [HERE / "queries.json", ROOT / "queries.json",
-                                       HERE / "queries.example.json",
-                                       ROOT / "queries.example.json"]
+    roots = list(dict.fromkeys((Path.cwd(), HERE, ROOT)))
+    cands = ([Path(path)] if path else
+             [root / "queries.json" for root in roots] +
+             [root / "queries.example.json" for root in roots])
     for p in cands:
         if p and p.exists():
             QUERY_FILE = str(p)          # provenance: the file READ, not the one assumed
@@ -244,7 +245,7 @@ def query_file_label() -> str:
 def _q(term: str) -> str:
     """Quote anything that is not a bare alphanumeric word. Periods matter:
     unquoted `k.p` is parsed as a field/operator by some engines."""
-    return term if term.isalnum() else f'"{term}"'
+    return term if term.isalnum() and term.casefold() not in {"and", "or", "not", "near", "same"} else f'"{term}"'
 
 
 def build_query(groups, syntax: dict, blk: dict | None = None) -> str:
@@ -254,6 +255,12 @@ def build_query(groups, syntax: dict, blk: dict | None = None) -> str:
         groups = [groups[i] for i in idx] if idx else groups[:limit]
     if syntax.get("mode") == "first_terms":
         return syntax.get("group_join", " ").join(grp[0] for grp in groups)
+    for group in groups:
+        for value in group:
+            if '"' in value:
+                raise ValueError(f"embedded quotation mark in literal term {value!r}")
+            if syntax.get("search_filter") and re.search(r",\s*[\w.\-]+:", value):
+                raise ValueError(f"filter separator in literal term {value!r}")
     term = syntax.get("term", "auto")
     if term == "auto":
         fmt = _q
@@ -269,7 +276,7 @@ def build_query(groups, syntax: dict, blk: dict | None = None) -> str:
 
 def _syntax(backend: str) -> dict:
     _ensure_backends()
-    return BACKENDS_CFG[backend].get("syntax", {})
+    return _entry_syntax(BACKENDS_CFG[backend])
 
 
 # Named wrappers, kept because wos_manual.py and the tests import them.
@@ -558,7 +565,17 @@ def _get(url: str, headers: dict | None = None, tries: int = 3,
 
 
 def _json(url: str, headers: dict | None = None) -> dict:
-    return json.loads(_get(url, headers).decode("utf-8", "replace"))
+    response = _get(url, headers)
+    try:
+        return json.loads(response.decode("utf-8", "replace"))
+    except ValueError as exc:
+        raise _malformed_response("JSON", response, exc) from exc
+
+
+def _malformed_response(kind, body, exc):
+    error = BackendError(f"Malformed {kind} response: {exc}", kind="response")
+    error.response_body = body
+    return error
 
 
 # Repositories that OpenAlex indexes without editorial curation. On the
@@ -724,7 +741,7 @@ def _crossref_name_details(items):
             if person.get("literal") or person.get("name"):
                 details = {"literal": person.get("literal") or person["name"]}
             else:
-                details = {field: person[field] for field in (*_CSL_NAME_TEXT_FIELDS, *_CSL_NAME_BOOL_FIELDS) if field in person}
+                details = {field: person[field] for field in (*_CSL_NAME_TEXT_FIELDS, *_CSL_NAME_BOOL_FIELDS) if person.get(field) is not None}
             result.append(dict(details, display=display))
     return result
 
@@ -790,6 +807,8 @@ class ProviderPage(NamedTuple):
     returned: int | None = None  # Response entries before a cap or counts-only mode omits them.
     entry_digest: bytes | None = None  # Ordered source entries, before normalization or a retrieval cap.
     repeat_of: int | None = None
+    received: int | None = None  # All source entries, including provider-specific placeholders.
+    repeat_token_of: int | None = None
 
     def failure(self) -> BackendError | None:
         returned = len(self.rows) if self.returned is None else self.returned
@@ -800,8 +819,10 @@ class ProviderPage(NamedTuple):
                 message += " " + self.error
             return BackendError(message, kind="count_mismatch")
         if self.error or hits is None:
-            return BackendError(self.error or "Provider response has no valid hit total",
-                                kind="repeated_page" if self.repeat_of is not None else "other")
+            kind = "repeated_page" if self.repeat_of is not None else "other"
+            if self.repeat_token_of is not None and self.repeat_of is None:
+                kind = "repeated_token"
+            return BackendError(self.error or "Provider response has no valid hit total", kind=kind)
         return None
 
 
@@ -867,7 +888,10 @@ def bk_arxiv(q, want):
         # a VPN. Short timeout and 2 tries -- arXiv is the one backend that hangs
         # rather than erroring, so we fail it fast instead of waiting it out.
         response = _get(f"https://export.arxiv.org/api/query?{p}", tries=2, timeout=min(TIMEOUT, 25))
-        root = ET.fromstring(response)
+        try:
+            root = ET.fromstring(response)
+        except ET.ParseError as exc:
+            raise _malformed_response("XML", response, exc) from exc
         total = _reported_total(root.findtext(f"{_OS}totalResults"))
         entries = root.findall(f"{_ATOM}entry")
         if entries and "/api/errors" in (entries[0].findtext(f"{_ATOM}id") or ""):
@@ -922,8 +946,10 @@ def unpaywall_cached(dois, cfile: Path, progress=None, sleep: float = 0.1, *, er
             try:
                 pending[doi] = unpaywall(doi)
             except Exception as exc:
-                errors[doi] = {"kind": getattr(exc, "kind", "lookup"),
-                               "code": getattr(exc, "code", None)}
+                code = getattr(exc, "code", None)
+                errors[doi] = {"kind": getattr(exc, "kind", "lookup"), "code": code}
+                if code == 404:
+                    errors[doi].update(kind="not_found", observed_at=datetime.now(timezone.utc).isoformat())
             if i % 25 == 0:
                 checkpoint()
             if progress and (i % 25 == 0 or i == len(todo)):
@@ -1028,10 +1054,11 @@ DEFAULT_BACKENDS: dict[str, dict] = {
     "semanticscholar": {
         "syntax": {"term": "always", "term_join": " | ", "group_join": " + "},
         "auth": {"env": "S2_API_KEY", "header": "x-api-key", "optional": True},
+        "hit_count_kind": "estimate",
         "request": {"url": "https://api.semanticscholar.org/graph/v1/paper/search/bulk",
                     "params": {"query": "{q}",
                                "fields": "title,year,abstract,externalIds,venue,authors,citationCount"},
-                    "paging": {"style": "none"}},
+                    "paging": {"style": "token", "next": "token", "size": 1000, "max_records": 10000000}},
         "parse": {"total": "total", "items": "data",
                   "fields": {"title": "title", "year": "year", "doi": "externalIds.DOI",
                              "journal": "venue", "authors": "authors[].name",
@@ -1416,6 +1443,8 @@ def _make_fetch(entry: dict, provider_name: str | None = None):
         acquired = 0
         cursor = paging.get("start", "")
         page, start = 1, 0
+        seen_tokens = {}
+        cap = min(want, paging.get("max_records", want)) if style == "token" else want
         n = (min(want, size) if want else paging.get("count_size", 1))
         while True:
             if want and style == "offset":
@@ -1427,25 +1456,49 @@ def _make_fetch(entry: dict, provider_name: str | None = None):
             params = {k: str(v).format(**subst) for k, v in req["params"].items()
                       if contact or str(v) != "{contact}"}
             params.update(_auth_params(entry))
+            if style == "token" and cursor:
+                params["token"] = cursor
             d = _json(req["url"] + "?" + urllib.parse.urlencode(params), hdr)
             total_path = parse["total"]
             if isinstance(total_path, dict):
                 total_path = total_path["path"]
             total = _reported_total(_extract(d, total_path))
-            items = (_extract(d, parse["items"]) or []) if want or total == 0 else []
+            items = _extract(d, parse["items"]) or []
             numbered = _numbered_entries(items, parse)
             if not want:
                 recs, error = [], ""
             elif numbered is not None:
-                recs, error = _parse_page(numbered[:want - acquired], _json_record, parse["fields"], record_id_path)
+                recs, error = _parse_page(numbered[:cap - acquired], _json_record, parse["fields"], record_id_path)
             else:
                 recs, error = [], "Malformed provider response: expected a list of records"
             digest = _page_digest([item for _, item in numbered]) if recs else None
-            yield ProviderPage(total, recs, d, error, len(numbered) if numbered is not None else None, digest)
+            if style == "page" and want and total is not None and numbered and len(items) < n and (
+                    acquired + len(recs) < min(want, total)):
+                error = " ".join(filter(None, (error, "Short fixed-number page leaves a gap in rank coverage.")))
+            token = _extract(d, paging["next"]) if style == "token" and want else None
+            repeat_token = None
+            if token is not None and acquired + len(recs) < cap:
+                if not isinstance(token, str):
+                    error = " ".join(filter(None, (error, "Invalid bulk continuation token.")))
+                elif token in seen_tokens:
+                    repeat_token = seen_tokens[token]
+                    error = " ".join(filter(None, (error, f"Repeated bulk continuation token from page {repeat_token}.")))
+            yield ProviderPage(total, recs, d, error, len(numbered) if numbered is not None else None, digest,
+                               received=len(items) if isinstance(items, list) else None, repeat_token_of=repeat_token)
             acquired += len(recs)
-            if not want or total is None or not numbered or acquired >= min(want, total):
+            if style == "token" and total is not None and want:
+                cursor = token
+                if acquired >= want or not cursor:
+                    break
+                if acquired >= cap:
+                    raise BackendError(f"Bulk paging reached the provider limit of {cap} records", kind="provider_limit")
+                if not numbered:
+                    raise BackendError("Empty bulk page with a continuation token")
+                seen_tokens[cursor] = page
+                page += 1
+            elif not want or total is None or not numbered or acquired >= min(want, total):
                 break
-            if style == "cursor":
+            elif style == "cursor":
                 next_cursor = _extract(d, paging["next"])
                 if not next_cursor:
                     break
@@ -1458,7 +1511,7 @@ def _make_fetch(entry: dict, provider_name: str | None = None):
             elif style == "page":
                 page += 1
             elif style == "offset":
-                start += n
+                start += len(items)
                 if start >= min(want, total):
                     break
             else:
@@ -1495,12 +1548,21 @@ def load_backends(path: str | Path | None = None) -> dict[str, dict]:
     return {k: v for k, v in cfg.items() if not v.get("disabled")}
 
 
+def _entry_syntax(entry):
+    syntax = entry.get("syntax", {})
+    req = entry.get("request", {})
+    if ((urllib.parse.urlsplit(req.get("url", "")).hostname or "").lower() == "api.openalex.org"
+            and ".search:{q}" in req.get("params", {}).get("filter", "")):
+        return dict(syntax, search_filter=True)
+    return syntax
+
+
 def compile_backends(cfg: dict[str, dict]) -> dict:
     """-> {name: (fetch_fn, query_fn, required_env_or_None)}"""
     out = {}
     for name, entry in cfg.items():
         fetch = DRIVERS[entry["driver"]](entry) if "driver" in entry else _make_fetch(entry, name)
-        qfn = (lambda syn: lambda g, blk=None: build_query(g, syn, blk))(entry.get("syntax", {}))
+        qfn = (lambda syn: lambda g, blk=None: build_query(g, syn, blk))(_entry_syntax(entry))
         auth = entry.get("auth") or {}
         env = auth.get("env") if not auth.get("optional") else None
         out[name] = (fetch, qfn, env)
@@ -1720,7 +1782,7 @@ def _search_pages(fetch, query, want):
         yield page._replace(rows=valid)
 
 
-def _outcome(entry, want, hits, retrieved, retained, error):
+def _effective_limit(entry, want):
     request = entry.get("request", {})
     paging = request.get("paging", {})
     key = paging.get("next_page_key")
@@ -1729,24 +1791,51 @@ def _outcome(entry, want, hits, retrieved, retained, error):
         effective_limit = min(want, paging["size"])
     elif entry.get("driver") == "arxiv":
         effective_limit = min(want, 30000)
+    elif paging.get("style") == "token" and "max_records" in paging:
+        effective_limit = min(want, paging["max_records"])
+    elif paging.get("style") == "none" and request.get("url") == DEFAULT_BACKENDS["semanticscholar"]["request"]["url"]:
+        effective_limit = min(want, 1000)
     elif paging.get("style") == "none" and "size" in paging:
         effective_limit = min(want, paging["size"])
+    return effective_limit
+
+
+def _outcome(entry, want, hits, retrieved, retained, error):
     if error:
-        reason = error["kind"] if error["kind"] in ("interrupted", "not_attempted", "repeated_page") else "incomplete"
+        reasons = {"interrupted", "not_attempted", "repeated_page", "repeated_token", "provider_limit"}
+        reason = error["kind"] if error["kind"] in reasons else "incomplete"
     elif not want:
         reason = "counts_only"
-    elif hits > want:
+    elif entry.get("hit_count_kind") == "estimate" and retrieved < want:
+        reason = "continuation_exhausted"
+    elif hits > want or (entry.get("hit_count_kind") == "estimate" and retrieved == want):
         reason = "requested_limit"
     else:
         reason = "reported_total_reached"
-    params = request.get("params", {})
+    params = entry.get("request", {}).get("params", {})
     ordering = next((params[k] for k in ("sort", "sortField", "sortBy", "sort_field") if k in params),
                     "provider default")
     if "sort_field" in params and params.get("sort_order"):
         ordering = f"{ordering} {params['sort_order']}"
     return {"reported_hits": hits if isinstance(hits, int) else None, "retrieved": retrieved,
-            "retained": retained, "requested_limit": want, "effective_limit": effective_limit,
-            "ordering": ordering, "stop_reason": reason}
+            "retained": retained, "requested_limit": want, "effective_limit": _effective_limit(entry, want),
+            "ordering": ordering, "stop_reason": reason,
+            **({"hit_count_kind": "estimate"} if entry.get("hit_count_kind") == "estimate" else {})}
+
+
+def _save_page(run, stem, page, checkpoint):
+    checkpoint["sha256"] = _page_digest(checkpoint).hex()
+    atomic_json(run / "pages" / stem / f"{page:06d}.json", checkpoint, indent=None)
+
+
+def _diagnostic_excerpt(body, secrets):
+    text = _redact(body, secrets)
+    # An unparseable body cannot reliably delimit credential fields. Withhold
+    # the excerpt entirely if it resembles a field assignment or auth header.
+    fields = re.findall(r"""(?im)(?<![\w.-])["']?([\w.-]+)["']?\s*[:=]""", text)
+    withheld = any(_private_param(field) or field.casefold() == "set-cookie" for field in fields)
+    return {"diagnostic_excerpt": "[redacted credential fields]" if withheld else text[:2048],
+            "truncated": len(text) > 2048}
 
 
 def _acquire(run, started, block, backend, query, want, keep_junk, counts, junk):
@@ -1763,7 +1852,7 @@ def _acquire(run, started, block, backend, query, want, keep_junk, counts, junk)
         except StopIteration:
             if total is None:
                 error = BackendError("Provider response has no valid hit total")
-            elif retrieved < min(want, total):
+            elif retrieved < min(want, total) and BACKENDS_CFG[backend].get("hit_count_kind") != "estimate":
                 error = BackendError(f"Provider paging ended after {retrieved} of {min(want, total)} requested records")
                 page = max(1, page - 1)
             break
@@ -1772,6 +1861,11 @@ def _acquire(run, started, block, backend, query, want, keep_junk, counts, junk)
             break
         except Exception as exc:
             error = exc
+            if hasattr(exc, "response_body"):
+                excerpt = _diagnostic_excerpt(exc.response_body.decode("utf-8", "replace"), secrets)
+                _save_page(run, stem, page, {"block": block, "backend": backend, "page": page, "reported_hits": None,
+                                            **excerpt,
+                                            "error": {"kind": exc.kind, "message": str(exc)}, "rows": []})
             break
 
         hits = _reported_total(result.total)
@@ -1779,11 +1873,19 @@ def _acquire(run, started, block, backend, query, want, keep_junk, counts, junk)
             total = hits
         error = result.failure()
         checkpoint = {"block": block, "backend": backend, "page": page, "reported_hits": hits}
+        received = result.received if result.received is not None else result.returned
+        if received is not None:
+            checkpoint["received"] = received
+        if result.repeat_token_of is not None:
+            checkpoint["repeat_token_of"] = result.repeat_token_of
         if result.repeat_of is not None:
             checkpoint["repeat_of"] = result.repeat_of
         if result.response is not None and (want or (error and error.kind == "count_mismatch")):
             checkpoint["response"] = _safe_response(result.response, secrets)
-        atomic_json(run / "pages" / stem / f"{page:06d}.json", checkpoint, indent=None)
+        elif result.response is not None and error:
+            body = json.dumps(_safe_response(result.response, secrets), ensure_ascii=False)
+            checkpoint.update(_diagnostic_excerpt(body, secrets))
+        normalized = []
         for row in result.rows:
             r = _safe_response(row, secrets, prose=True)
             if r.get("doi") != row.get("doi"):
@@ -1795,11 +1897,16 @@ def _acquire(run, started, block, backend, query, want, keep_junk, counts, junk)
                     del r["provider_record_id"]
             r.update(block=block, backend=backend, member=run.name, member_date=started,
                      occurrence_id=f"{run.name}/{stem}/{retrieved}")
+            normalized.append(r)
             retrieved += 1
             if keep_junk or not is_junk(r):
                 kept.append(r)
             else:
                 junk.append(r)
+        checkpoint["rows"] = normalized
+        if error:
+            checkpoint["error"] = {"kind": error.kind, "code": error.code, "message": _redact(str(error), secrets)}
+        _save_page(run, stem, page, checkpoint)
         if kept:
             atomic_json(run / "records" / (stem + ".json"), kept, indent=1)
         if junk:
@@ -2079,17 +2186,23 @@ def read_history(path: Path) -> list:
 
 
 @contextmanager
-def _history_lock(path: Path):
+def _history_lock(path: Path, *, blocking=True):
     # A permanent sibling keeps all writers on the same inode across replacements.
     # Closing the handle releases the OS lock, including when a writer exits.
     with path.with_suffix(".lock").open("a+b") as lock:
-        if os.name == "nt":
-            import msvcrt
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+                fcntl.flock(lock, flags)
+        except OSError as exc:
+            if not blocking and exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise ValueError("Archive has an active writer") from exc
+            raise
         yield
 
 
@@ -2283,7 +2396,7 @@ def _source_identity() -> dict:
 
 
 def run_meta(stamp: str, args, backends: list, t_start: float, interrupted: bool,
-             run_id: str = "", definitions=None) -> dict:
+             run_id: str = "", definitions=None, source=None) -> dict:
     """Everything report.py needs to describe the run that is not in the
     counts/records themselves."""
     if definitions is None:
@@ -2295,7 +2408,7 @@ def run_meta(stamp: str, args, backends: list, t_start: float, interrupted: bool
         cfg[b] = {"url": e.get("request", {}).get("url", "(driver: %s)" % e.get("driver", "?")),
                   "auth": auth.get("env", "none"),
                   "paging": e.get("request", {}).get("paging", {}).get("style", "-")}
-    return {"version": VERSION, **_source_identity(), "stamp": stamp, "run_id": run_id or stamp,
+    return {"version": VERSION, **(_source_identity() if source is None else source), "stamp": stamp, "run_id": run_id or stamp,
             "started": time.strftime("%Y-%m-%d %H:%M:%S", time.strptime(stamp, "%Y%m%dT%H%M%S")),
             "duration_s": round(time.time() - t_start, 1),
             "query_file": query_file_label(),
@@ -2360,6 +2473,32 @@ def _prev_counts(history: list, stamp: str) -> tuple:
     return prev, last
 
 
+def comparable_history(run, history, queries, exploratory):
+    """Annotate earlier counts whose exact query and formal/pilot scope are evidenced."""
+    archives = {}
+    result = []
+    for row in history or []:
+        ident = row.get("run_id") or row["timestamp"]
+        if not (RUN_ID.fullmatch(ident) or _valid_stamp(ident)) or ident == run.name:
+            continue
+        previous = run.parent / ident
+        if ident not in archives:
+            try:
+                saved = json.loads((previous / "queries.json").read_text(encoding="utf-8"))
+                meta_path = previous / "meta.json"
+                meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+                compatible = isinstance(meta, dict) and meta.get("exploratory", False) is exploratory
+                archives[ident] = saved if compatible and isinstance(saved, dict) else {}
+            except (OSError, ValueError):
+                archives[ident] = {}
+        block, backend = row["block"], row["backend"]
+        prior = archives[ident].get(block)
+        query = queries.get(block, {}).get(backend)
+        matched = isinstance(prior, dict) and isinstance(query, str) and prior.get(backend) == query
+        result.append(dict(row, comparable=matched))
+    return result
+
+
 def diagnose(counts: dict, errors: dict, backends: list, blocks: list,
              cfg: dict | None = None, history: list | None = None,
              stamp: str = "") -> list[dict]:
@@ -2394,6 +2533,11 @@ def diagnose(counts: dict, errors: dict, backends: list, blocks: list,
         bad = []
         for n in blocks:
             error = (errors.get(n) or {}).get(b) or {}
+            if error.get("kind") in ("interrupted", "not_attempted") or (
+                    error and (n, b) not in disputed and (isinstance(val(n, b), int) or error.get("retrieved"))):
+                out.append({"kind": "call_stage", "block": n, "backend": b, "cause": error.get("kind"),
+                            "retrieved": error.get("retrieved", 0), "message": error.get("message", "")})
+                continue
             if (n, b) not in disputed and error.get("kind") != "repeated_page" and (val(n, b) == "ERR" or error):
                 bad.append((n, error))
         if not bad:
@@ -2405,18 +2549,21 @@ def diagnose(counts: dict, errors: dict, backends: list, blocks: list,
             failed_all.add(b)
         out.append({"kind": "backend_failed", "backend": b, "cause": cause, "code": code,
                     "blocks": [n for n, _e in bad], "n_failed": len(bad), "n_total": len(blocks),
-                    "all_failed": len(bad) == len(blocks), "hint": hint(b),
+                    "all_failed": len(bad) == len(blocks), "hint": hint(b) if cause in ("auth", "config") else "",
                     "message": next((e.get("message", "") for _n, e in bad if e.get("message")), "")})
 
     # --- a backend that used to answer and does not any more ---------------
-    prev, when = _prev_counts(history or [], stamp)
-    for b in db:
-        got = [num(n, b) for n in blocks]
-        alive = any(v for v in got if v)
-        if alive or not prev.get(b) or any((n, b) in disputed for n in blocks):
-            continue
-        out.append({"kind": "regression", "backend": b, "prev": prev[b], "when": when,
-                    "failed": b in failed_all})
+    for block in blocks:
+        for backend in db:
+            if num(block, backend) != 0:
+                continue
+            earlier = [r for r in history or [] if r.get("comparable") and r["block"] == block
+                       and r["backend"] == backend and r["timestamp"] < stamp.partition("-")[0]]
+            if earlier:
+                last = max(earlier, key=lambda r: r.get("run_id") or r["timestamp"])
+                if str(last.get("count", "")).isdigit() and int(last["count"]) > 0:
+                    out.append({"kind": "regression", "backend": backend, "block": block,
+                                "prev": int(last["count"]), "when": last.get("run_id") or last["timestamp"]})
 
     # --- 0 hits everywhere while the others found records ------------------
     best_other = 0
@@ -2468,20 +2615,17 @@ def diagnosis_lines(findings: list) -> list[str]:
                          " block's synonyms for characters it treats as operators, or --skip it.")
             elif f["cause"] in ("server", "network"):
                 line += " Check the database and network connection."
-                if f["cause"] == "network" and f["backend"] in ("scopus", "wos"):
-                    line += " " + INSTITUTIONAL_ACCESS_HINT
             if f.get("hint"):
                 line += f" Hint: {f['hint']}."
             if not f["all_failed"]:
                 line += (f" Affected {f['backend']} blocks: {' '.join(f['blocks'])}"
                          f" (rerun: --blocks {' '.join(f['blocks'])} --backends {f['backend']}).")
             out.append(line)
+        elif f["kind"] == "call_stage":
+            out.append(f"{f['block']} / {f['backend']}: {f['cause']}, {f['retrieved']} retrieved. {f['message']}")
         elif f["kind"] == "regression":
-            out.append(
-                f"{f['backend']} returned {f['prev']:,} hits on {f['when']} and "
-                + ("every call failed today." if f["failed"] else "nothing today.")
-                + " Unless you changed the queries, that is an outage or an expired"
-                  " credential, not a result -- do not report today's zero.")
+            out.append(f"{f['block']} / {f['backend']}: the same query returned {f['prev']:,} hits "
+                       f"in {f['when']} and 0 in this run.")
         elif f["kind"] == "silent_zero":
             out.append(
                 f"{f['backend']} returned 0 hits on every block while other databases found up "
@@ -2500,20 +2644,339 @@ def diagnosis_lines(findings: list) -> list[str]:
 
 # ---------------------------------------------------------------------------
 
+def _unique_records(everything, run, started, _project):
+    uniq = []
+    if everything:
+        if _project:                                  # one dedup rule for runs and projects
+            uniq = _project.merge(everything)
+        else:
+            by_key = {}
+            for r in sorted(everything, key=lambda x: x["cited_by"] if x.get("cited_by") is not None else -1,
+                            reverse=True):
+                key = r["doi"].casefold()
+                title = " ".join(r["title"].casefold().split())
+                authors = tuple(" ".join(a.casefold().split()) for a in r["authors"] if a.strip())
+                if not key:
+                    if (title and re.fullmatch(r"\d{4}", r["year"]) and authors
+                            and not any("[redacted]" in v for v in (title, *authors))):
+                        key = (title, r["year"], authors)
+                    else:
+                        key = r["occurrence_id"]
+                if key not in by_key:
+                    by_key[key] = dict(r, first_seen=started, found_by=[], blocks=[])
+                    if key == r["occurrence_id"]:
+                        by_key[key]["match_review"] = "insufficient bibliographic metadata"
+                saved = by_key[key]
+                source = f"{r['backend']}@{run.name}"
+                if source not in saved["found_by"]:
+                    saved["found_by"].append(source)
+                if r["block"] not in saved["blocks"]:
+                    saved["blocks"].append(r["block"])
+            uniq = list(by_key.values())
+    return uniq
+
+
+def _write_combined(run, uniq):
+    if uniq:
+        write_csv(uniq, run / "all_records.csv")
+        write_ris(uniq, run / "all_records.ris")
+        write_bibtex(uniq, run / "all_records.bib")
+        write_csl(uniq, run / "all_records.csl.json")
+    atomic_json(run / "all_records.json", uniq, indent=1)
+
+
+def _recovery_json(path, expected, default=None):
+    if not path.exists() and default is not None:
+        return default
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, expected):
+        raise ValueError(f"{path}: unexpected evidence type")
+    return data
+
+
+def _legacy_page_rows(page, definition, available):
+    """Reparse only the supplied provider response. Older checkpoints have no row digest."""
+    body = page.get("response")
+    if page.get("repeat_of") or available == 0:
+        return []
+    if definition.get("driver") == "arxiv":
+        xml = ET.fromstring(body)
+        entries = xml.findall(f"{_ATOM}entry")
+        total = _reported_total(xml.findtext(f"{_OS}totalResults"))
+        rows, _ = _parse_page(enumerate(entries[:available], 1), _arxiv_record)
+    else:
+        parse = definition["parse"]
+        path = parse["total"]
+        total = _reported_total(_extract(body, path["path"] if isinstance(path, dict) else path))
+        items = _extract(body, parse["items"])
+        if items is None and isinstance(body, dict):
+            items = []
+        entries = _numbered_entries(items, parse)
+        if not isinstance(body, dict) or entries is None:
+            raise ValueError("Cannot verify legacy provider response")
+        record_id = parse.get("record_id", _WORK_ID_PATHS.get(definition["request"]["url"]))
+        rows, _ = _parse_page(entries[:available], _json_record, parse["fields"], record_id)
+    if total != page["reported_hits"]:
+        raise ValueError("Legacy response disagrees with checkpoint count")
+    return rows
+
+
+def _recovery_call(run, state, block, backend, definition, started, limit):
+    stem = f"{block}_{backend}"
+    kept, dropped = [], []
+    total, page_error = None, None
+    for index, path in enumerate(sorted((run / "pages" / stem).glob("*.json")), 1):
+        page = _recovery_json(path, dict)
+        if (path.name != f"{index:06d}.json" or page.get("block") != block or page.get("backend") != backend
+                or type(page.get("page")) is not int or page["page"] != index or page_error):
+            raise ValueError(f"{path}: inconsistent page identity or sequence")
+        hits = page["reported_hits"]
+        if hits is not None and (type(hits) is not int or hits < 0):
+            raise ValueError(f"{path}: invalid hit count")
+        if total is None:
+            total = hits
+        offset = len(kept) + len(dropped)
+        if state.get("writer_protocol"):
+            digest = page.pop("sha256", None)
+            if digest != _page_digest(page).hex() or not isinstance(page.get("rows"), list):
+                raise ValueError(f"{path}: checkpoint integrity failed")
+            rows = page["rows"]
+            page_error = page.get("error")
+        else:
+            rows = _legacy_page_rows(page, definition, limit - offset)
+        if len(rows) > limit - offset:
+            raise ValueError(f"{path}: persisted rows exceed the requested limit")
+        for ordinal, row in enumerate(rows, offset):
+            _require_reference(row)
+            identity = dict(member=run.name, block=block, backend=backend, member_date=started,
+                            occurrence_id=f"{run.name}/{stem}/{ordinal}")
+            if state.get("writer_protocol") and any(row.get(k) != v for k, v in identity.items()):
+                raise ValueError(f"{path}: inconsistent record identity")
+            row.update(identity)
+            (kept if state["keep_junk"] or not is_junk(row) else dropped).append(row)
+    return total, kept, dropped, page_error
+
+
+def _recover_run(outdir, args, project):
+    ident = args.recover_run
+    if not RUN_ID.fullmatch(ident) or not _valid_stamp(ident[:15]):
+        raise ValueError("expected a run ID in this project's runs directory")
+    run = outdir / "runs" / ident
+    if any(p.is_symlink() for p in (run, run.parent, run / "writer.lock", run / "state.json")):
+        raise ValueError("linked run directory or writer lock")
+    who, reason = _operator(args)
+    initial = _recovery_json(run / "state.json", dict)
+    if (initial.get("status") == "running" and "writer_protocol" not in initial
+            and not (args.confirm_stopped and who and reason)):
+        raise ValueError("Stop the legacy worker and attest with --confirm-stopped --who NAME --reason TEXT")
+    with _history_lock(run / "writer", blocking=False):
+        state = _recovery_json(run / "state.json", dict)
+        if state.get("run_id") != ident:
+            raise ValueError("state identity disagrees with archive directory")
+        protocol = state.get("writer_protocol")
+        if "writer_protocol" in state and (type(protocol) is not int or protocol != 1):
+            raise ValueError("unsupported writer protocol")
+        if state.get("status") in ("partial", "complete"):
+            return _publish_or_report(run)
+        if state.get("status") != "running":
+            raise ValueError("unsupported archive state")
+        if not protocol and not (args.confirm_stopped and who and reason):
+            raise ValueError("Stop the legacy worker and attest with --confirm-stopped --who NAME --reason TEXT")
+        if any(path.is_symlink() for path in run.rglob("*")):
+            raise ValueError("linked archive evidence")
+        _finalize_recovery(run, state, project, who, reason, not protocol)
+        return _publish_or_report(run)
+
+
+def _finalize_recovery(run, state, project, who, reason, confirmed):
+    """Validate all source checkpoints and existing derivatives before publishing any recovery output."""
+    limit = retry_settings(state)["limit"]
+    blocks, backends = state["blocks"], state["backends"]
+    if (not all(isinstance(v, list) and v and all(isinstance(k, str) and k for k in v)
+                for v in (blocks, backends))
+            or not all(type(state.get(k)) is bool for k in ("pdfs", "exploratory"))):
+        raise ValueError("invalid archived selection")
+    stems = [f"{n}_{b}" for n in blocks for b in backends]
+    _portable_names(stems)
+    inputs = state.get("inputs", {})
+    scope = {}
+    for key, names in (("blocks", blocks), ("backends", backends), ("queries", blocks)):
+        scope[key] = _recovery_json(run / (key + ".json"), dict, inputs.get(key))
+        if (set(scope[key]) != set(names) or not all(isinstance(v, dict) for v in scope[key].values())
+                or key in inputs and inputs[key] != scope[key]):
+            raise ValueError(f"inconsistent archived {key}")
+    if any(set(q) != set(backends) or not all(isinstance(v, str) for v in q.values())
+           for q in scope["queries"].values()):
+        raise ValueError("invalid archived queries")
+    if (any(p.stem not in stems for p in (run / "records").glob("*.json"))
+            or any(p.is_dir() and p.name not in stems for p in (run / "pages").glob("*"))):
+        raise ValueError("unexpected block/provider evidence")
+    started = datetime.strptime(run.name[:15], "%Y%m%dT%H%M%S").strftime("%Y-%m-%d %H:%M:%S")
+    previous = _recovery_json(run / "meta.json", dict, {})
+    if previous and (previous.get("run_id") != run.name or previous.get("archive_version") != 2
+                     or any(previous.get(k) != state[k] for k in ("blocks", "backends", "limit", "counts_only",
+                                                                   "exploratory", "keep_junk", "pdfs"))):
+        raise ValueError("finalization metadata disagrees with running state")
+    old_counts = _recovery_json(run / "counts.json", dict, {})
+    errors = _recovery_json(run / "errors.json", dict, {})
+    saved_calls = _recovery_json(run / "acquisition.json", dict, previous.get("acquisition", {}))
+    for data in (old_counts, errors, saved_calls):
+        if set(data) - set(blocks) or any(not isinstance(v, dict) or set(v) - set(backends) for v in data.values()):
+            raise ValueError("saved call scope disagrees with selection")
+    counts, calls, files, junk = {}, {}, {}, []
+    entry_errors = copy.deepcopy(errors)
+    for block in blocks:
+        counts[block], calls[block] = {}, {}
+        errors.setdefault(block, {})
+        for backend in backends:
+            stem = f"{block}_{backend}"
+            entry = scope["backends"][backend]
+            hits, kept, dropped, page_error = _recovery_call(run, state, block, backend, entry, started, limit)
+            count = hits if hits is not None else "ERR"
+            if old_counts.get(block, {}).get(backend, count) != count:
+                raise ValueError(f"{stem}: existing count disagrees with page evidence")
+            counts[block][backend] = count
+            rows = _recovery_json(run / "records" / (stem + ".json"), list, [])
+            if len(rows) > len(kept):
+                raise ValueError(f"{stem}: missing page evidence for saved records")
+            for old, observed in zip(rows, kept):
+                # OA enrichment can be committed after the acquisition checkpoint.
+                extras = {k: v for k, v in old.items() if k in ("is_oa", "oa_pdf", "oa_url", "oa_version")}
+                if dict(observed, **extras) != old or extras and type(extras.get("is_oa")) is not bool:
+                    raise ValueError(f"{stem}: retained records disagree with page evidence")
+                observed.update(extras)
+            if kept:
+                files[stem] = kept
+            junk.extend(dropped)
+            received = len(kept) + len(dropped)
+            call = saved_calls.get(block, {}).get(backend)
+            error = errors[block].get(backend)
+            if error is not None and (not isinstance(error, dict) or not isinstance(error.get("kind"), str)
+                                      or error.get("retrieved", received) != received):
+                raise ValueError(f"{stem}: invalid saved call failure")
+            if call is not None:
+                if (not isinstance(call, dict) or call.get("reported_hits") != hits or call.get("retrieved") != received
+                        or call.get("retained") != len(kept) or call.get("requested_limit") != limit
+                        or previous and (previous.get("acquisition") or {}).get(block, {}).get(backend) != call):
+                    raise ValueError(f"{stem}: saved outcome disagrees with page evidence")
+            else:
+                if error is None:
+                    error = dict(page_error or {"kind": "interrupted", "message": "Call completion was not recorded."},
+                                 retrieved=received)
+                    errors[block][backend] = error
+                call = _outcome(entry, limit, hits, received, len(kept), error)
+                call["effective_limit"] = (state.get("effective_limits") or {}).get(backend)
+            calls[block][backend] = call
+    old_junk = _recovery_json(run / "junk.json", list, [])
+    if old_junk != junk[:len(old_junk)]:
+        raise ValueError("venue removals disagree with page evidence")
+    if confirmed and not any((run / "pages").glob("*/*.json")) and not any(entry_errors.values()):
+        raise ValueError("no legacy page or failed-call evidence to validate")
+    rows = [r for group in files.values() for r in group]
+    unique = _unique_records(rows, run, started, project)
+    if (run / "all_records.json").exists() and _recovery_json(run / "all_records.json", list) != unique:
+        raise ValueError("combined records disagree with archived occurrences")
+    manifest = {stem + ".json": len(group) for stem, group in files.items()}
+    if previous.get("status") == "complete" and (any(errors.values()) or any(
+            set(saved_calls.get(n, {})) != set(backends) for n in blocks)):
+        raise ValueError("completed metadata lacks consistent call evidence")
+    if previous and (previous.get("record_files") != manifest or previous.get("junk_count") != len(junk)):
+        raise ValueError("finalization record counts disagree with checkpoints")
+    oa = None
+    if state["pdfs"]:
+        targets = state.get("pdf_blocks", previous.get("pdf_blocks"))
+        if targets is None and not (run / "oa.json").is_file():
+            raise ValueError("missing legacy OA target scope")
+        if (run / "oa.json").exists():
+            oa = _recovery_json(run / "oa.json", dict)
+            targets = oa.get("blocks") if targets is None else targets
+        if not isinstance(targets, list) or set(targets) - set(blocks):
+            raise ValueError("invalid OA target scope")
+        pool = {doi_key(r["doi"]) for r in rows if r.get("doi") and r["block"] in targets}
+        resolved = {doi_key(r["doi"]): r["is_oa"] for r in rows if r.get("doi") and r["block"] in targets
+                    and type(r.get("is_oa")) is bool}
+        if oa is None:
+            oa = {"blocks": targets, "dois": len(pool), "open": sum(resolved.values()), "resolved": len(resolved),
+                  "unresolved": {doi: {"kind": "interrupted", "code": None} for doi in sorted(pool - resolved.keys())}}
+        elif (oa.get("blocks") != targets or oa.get("dois") != len(pool) or oa.get("resolved") != len(resolved)
+              or oa.get("open") != sum(resolved.values()) or not isinstance(oa.get("unresolved"), dict)
+              or (set(oa["unresolved"]) | set(oa.get("not_found", {}))) != pool - resolved.keys()):
+            raise ValueError("OA summary disagrees with archived records")
+    now = datetime.now(timezone.utc).isoformat()
+    receipt = previous.get("recovery") or {"who": who, "reason": reason, "at": now, "confirmed_stopped": confirmed}
+    final = {k: v for k, v in state.items() if k != "inputs"}
+    if previous and previous.get("status") not in ("partial", "complete"):
+        raise ValueError("invalid finalization status")
+    final.update(status=previous.get("status", "partial"), finished=previous.get("finished", receipt["at"]),
+                 recovery=receipt)
+    meta = dict(previous, **final)
+    meta.update(stamp=run.name[:15], started=started, recorded_at=state["started"],
+                interrupted=previous.get("interrupted", True),
+                archive_version=2, record_files=manifest, junk_count=len(junk), acquisition=calls,
+                checked_repeated_pages=bool(state.get("writer_protocol")))
+    for key, value in scope.items():
+        if not (run / (key + ".json")).exists():
+            atomic_json(run / (key + ".json"), value)
+    (run / "ris").mkdir(exist_ok=True)
+    for stem, group in files.items():
+        atomic_json(run / "records" / (stem + ".json"), group, indent=1)
+        write_ris(group, run / "ris" / (stem + ".ris"))
+    if junk:
+        atomic_json(run / "junk.json", junk, indent=1)
+    if oa is not None:
+        atomic_json(run / "oa.json", oa)
+    atomic_json(run / "counts.json", counts)
+    atomic_json(run / "errors.json", errors)
+    _write_combined(run, unique)
+    if not (run / "run.log").exists():
+        (run / "run.log").write_text("Offline recovery after interruption. See meta.json and errors.json.\n",
+                                     encoding="utf-8")
+    atomic_json(run / "meta.json", meta)
+    atomic_json(run / "state.json", final)
+
+
+def _portable_names(names):
+    import unicodedata
+    seen = set()
+    for name in names:
+        key = unicodedata.normalize("NFC", name).casefold()
+        if (not name or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
+                or name.endswith((".", " ")) or re.fullmatch(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]",
+                                                            name.split(".")[0].rstrip().upper())
+                or len((name + ".json").encode("utf-8")) > 255):
+            raise ValueError(f"Invalid portable archive file name {name!r}")
+        if key in seen:
+            raise ValueError(f"Archive file names must be distinct across filesystems: {name!r}")
+        seen.add(key)
+
+
+def _operator(args):
+    try:
+        import librarian_audit as audit
+    except ImportError:  # A standalone search also archives its operator and reason.
+        who = (args.who or os.environ.get("LIBRARIAN_ACTOR", "")).strip() or None
+        reason = (args.reason or os.environ.get("LIBRARIAN_REASON", "")).strip() or None
+    else:
+        who, reason = audit.identity(args)
+    return who, reason
+
+
 def main() -> int:
     global TIMEOUT, BLOCKS, OUTDIR
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--recover-run", metavar="RUN_ID", help="finalize an exited writer’s archive offline")
+    ap.add_argument("--confirm-stopped", action="store_true",
+                    help="attest that the worker for a legacy running archive exited (requires --who and --reason)")
     ap.add_argument("--publish-history", type=Path, metavar="RUN_DIR",
                     help="publish saved counts from a completed run to its project's history and exit")
     ap.add_argument("--queries", default=None,
                     help="path to the query JSON (default: ./queries.json)")
     ap.add_argument("--backends-file", default=None,
-                    help="path to a backends JSON (default: ./backends.json overlaid "
-                         "on the embedded defaults)")
+                    help="provider overlay for this invocation (default: shared installation backends.json)")
     ap.add_argument("--init-backends", action="store_true",
-                    help="write the embedded backend definitions to backends.json "
-                         "(next to .env / queries.json) for editing, then exit")
+                    help=f"write defaults to {ROOT / 'backends.json'} (shared by projects using this installation), "
+                         "or to the explicit --backends-file path, then exit")
     ap.add_argument("--blocks", nargs="+", default=None)
     ap.add_argument("--backends", nargs="+", default=None,
                     help="backends to search (default: the approved_backends list in project.json)")
@@ -2558,26 +3021,45 @@ def main() -> int:
         ap.add_argument("--reason", help="reason for this search")
     args = ap.parse_args()
 
+    if args.confirm_stopped and args.recover_run is None:
+        ap.error("--confirm-stopped requires --recover-run")
+    if args.recover_run is not None:
+        if (args.retry_of or args.publish_history or args.selftest or args.list or args.init_backends or
+                args.queries or args.backends_file or args.backends or args.blocks or args.skip or args.pdfs or
+                args.pdf_blocks or args.exploratory or args.keep_junk or args.counts_only):
+            ap.error("--recover-run uses only archived search settings")
+        outdir = Path(args.outdir).resolve() if args.outdir else default_outdir()
+        try:
+            return _recover_run(outdir, args, _project)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, ET.ParseError) as exc:
+            print(f"Cannot recover {args.recover_run}: {exc}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print("Recovery interrupted. Repeat --recover-run after the worker exits.", file=sys.stderr)
+            return 130
     if args.retry_of is not None and (args.selftest or args.list or args.init_backends or args.publish_history):
         print("--retry-of applies only to an acquisition.", file=sys.stderr)
         return 2
     if args.publish_history is not None:
         return _publish_or_report(args.publish_history.resolve())
 
+    if args.timeout <= 0:
+        print("--timeout must be positive", file=sys.stderr)
+        return 2
     TIMEOUT = args.timeout
     OUTDIR = Path(args.outdir).resolve() if args.outdir else default_outdir()
     if _project:
         _project.setup_logging("librarian", args, OUTDIR)
 
     if args.init_backends:
-        out = ROOT / "backends.json"        # next to .env and queries.json (project root for a tools/ drop-in)
+        out = Path(args.backends_file) if args.backends_file else ROOT / "backends.json"
         if out.exists():
             print(f"{out} already exists -- not overwriting.", file=sys.stderr)
             return 2
         out.write_text(json.dumps(DEFAULT_BACKENDS, indent=2, ensure_ascii=False) + "\n",
                        encoding="utf-8")
-        print(f"Wrote {out}. Edit it to add, change or disable databases; it is\n"
-              f"overlaid on the embedded defaults at startup.")
+        print(f"Wrote {out.resolve()}. " + ("Select this overlay with --backends-file." if args.backends_file else
+                                           "Shared by projects using this installation."))
         return 0
 
     try:
@@ -2594,6 +3076,8 @@ def main() -> int:
         print(f"Cannot load queries from {args.queries or 'queries.json'}: {e}", file=sys.stderr)
         return 2
 
+    if Path(QUERY_FILE).name == "queries.example.json":
+        print(f"Example query definitions: {query_file_label()}", flush=True)
     if args.list:
         print(f"BLOCKS  (from {query_file_label()}):")
         for n, b in BLOCKS.items():
@@ -2623,19 +3107,23 @@ def main() -> int:
         print("Select the databases with --backends, or set them for this project with "
               "project.py init --backends NAME ... --outdir DIR.", file=sys.stderr)
         return 2
-    backends = list(dict.fromkeys(b for b in selected if b not in args.skip))
-    if not backends or args.limit < 0:
-        print("Select at least one database and use a nonnegative --limit.", file=sys.stderr)
-        return 2
-    if any(re.search(r"[/\\]", v) or v in (".", "..") for v in (*backends, *args.blocks)):
-        print("Block and backend IDs must be valid file names without directory separators.", file=sys.stderr)
-        return 2
-    if len({f"{n}_{b}" for n in args.blocks for b in backends}) != len(args.blocks) * len(backends):
-        print("Block and backend IDs must produce distinct archive file names.", file=sys.stderr)
-        return 2
-    bad = [b for b in args.blocks if b not in BLOCKS] + [b for b in backends if b not in BACKENDS]
-    if bad:
-        print(f"unknown: {bad}", file=sys.stderr)
+    try:
+        for label, values, choices in (("block", args.blocks, BLOCKS), ("backend", selected, BACKENDS),
+                                       ("skip backend", args.skip, BACKENDS), ("PDF block", args.pdf_blocks, args.blocks)):
+            if len(set(values)) != len(values):
+                raise ValueError(f"Duplicate {label} selection: {values}")
+            unknown = [v for v in values if v not in choices]
+            if unknown:
+                raise ValueError(f"Unknown {label}: {unknown}. Available: {', '.join(choices)}")
+        backends = [b for b in selected if b not in args.skip]
+        if not backends or args.limit < 0:
+            raise ValueError("Select at least one database and use a nonnegative --limit.")
+        _portable_names([f"{n}_{b}" for n in args.blocks for b in backends])
+        if (not args.selftest and not args.queries and not args.exploratory
+                and Path(QUERY_FILE).name == "queries.example.json"):
+            raise ValueError("Example queries: use --queries FILE explicitly or --exploratory for a pilot.")
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
         return 2
 
     if args.selftest:
@@ -2659,7 +3147,7 @@ def main() -> int:
                 ok.append(b)
             except Exception as e:  # noqa: BLE001
                 msg = _redact(str(e), _provider_secrets(BACKENDS_CFG[b], b)).replace("\n", " ")[:150]
-                if b in ("scopus", "wos") and getattr(e, "kind", "") in ("auth", "network"):
+                if b in ("scopus", "wos") and getattr(e, "kind", "") == "auth":
                     msg += " " + INSTITUTIONAL_ACCESS_HINT
                 print(f"\r  {b:16s} FAIL     {msg}")
                 bad.append((b, msg))
@@ -2702,8 +3190,15 @@ def main() -> int:
 
     args.counts_only = args.counts_only or args.limit == 0
     want = 0 if args.counts_only else args.limit
-    queries = {n: {b: BACKENDS[b][1](BLOCKS[n]["groups"], BLOCKS[n]) for b in backends}
-               for n in args.blocks}
+    queries = {}
+    try:
+        for n in args.blocks:
+            queries[n] = {}
+            for b in backends:
+                queries[n][b] = BACKENDS[b][1](BLOCKS[n]["groups"], BLOCKS[n])
+    except ValueError as exc:
+        print(f"Invalid query for block {n!r}, backend {b!r}: {exc}", file=sys.stderr)
+        return 2
     definitions = {b: _archived_backend(BACKENDS_CFG[b], b) for b in backends}
     search_id = None
     if args.retry_of is not None:
@@ -2722,29 +3217,41 @@ def main() -> int:
     start = time.localtime(t_start)
     stamp = time.strftime("%Y%m%dT%H%M%S", start)
     started = time.strftime("%Y-%m-%d %H:%M:%S", start)
-    try:
-        import librarian_audit as audit
-    except ImportError:  # A standalone search also archives its operator and reason.
-        who = (args.who or os.environ.get("LIBRARIAN_ACTOR", "")).strip() or None
-        reason = (args.reason or os.environ.get("LIBRARIAN_REASON", "")).strip() or None
-    else:
-        who, reason = audit.identity(args)
+    who, reason = _operator(args)
+    run = None
     try:
         run = reserve_run(OUTDIR, stamp)
-        state = {"status": "running", "started": datetime.fromtimestamp(t_start, timezone.utc).isoformat(),
-                 "who": who, "reason": reason, "run_id": run.name, "search_id": search_id or run.name,
-                 "blocks": args.blocks, "backends": backends, "limit": args.limit, "counts_only": args.counts_only,
-                 "keep_junk": args.keep_junk, "exploratory": args.exploratory, "pdfs": args.pdfs}
-        if args.retry_of is not None:
-            state["retry_of"] = args.retry_of
-        atomic_json(run / "state.json", state)
-        (run / "records").mkdir()
-        (run / "ris").mkdir()
-    except OSError as e:
-        print(f"Cannot create run under {OUTDIR / 'runs'}: {e}", file=sys.stderr)
+        with _history_lock(run / "writer"):
+            return _run_search(run, args, backends, definitions, queries, search_id, t_start, stamp, started,
+                               who, reason, want, _project)
+    except KeyboardInterrupt:
+        print(f"Interrupted. Finalize saved evidence offline with --outdir {OUTDIR} --recover-run {run.name}."
+              if run is not None else "Interrupted before reserving a run.", file=sys.stderr)
+        return 130
+    except OSError as exc:
+        print(f"Cannot persist archive under {OUTDIR / 'runs'}: {exc}", file=sys.stderr)
+        return 1
+    finally:
         if _project:
             _project.close_logging(logging.getLogger("librarian"))
-        return 1
+
+
+def _run_search(run, args, backends, definitions, queries, search_id, t_start, stamp, started, who, reason, want, _project):
+    state = {"status": "running", "started": datetime.fromtimestamp(t_start, timezone.utc).isoformat(),
+             "who": who, "reason": reason, "run_id": run.name, "search_id": search_id or run.name,
+             "blocks": args.blocks, "backends": backends, "limit": args.limit, "counts_only": args.counts_only,
+             "keep_junk": args.keep_junk, "exploratory": args.exploratory, "pdfs": args.pdfs}
+    if args.retry_of is not None:
+        state["retry_of"] = args.retry_of
+    source = _source_identity()
+    state.update(source, version=VERSION, writer_protocol=1, query_file=query_file_label(), timeout=args.timeout,
+                 effective_limits={b: _effective_limit(definitions[b], want) for b in backends},
+                 pdf_blocks=list(args.pdf_blocks or args.blocks) if args.pdfs else [],
+                 source_selection="explicit" if args.backends else "project")
+    inputs = {"queries": queries, "blocks": {n: BLOCKS[n] for n in args.blocks}, "backends": definitions}
+    atomic_json(run / "state.json", dict(state, inputs=inputs))
+    (run / "records").mkdir()
+    (run / "ris").mkdir()
     log_lines, everything, junk_all = [], [], []
     counts = {n: {} for n in args.blocks}
     errors = {n: {} for n in args.blocks}  # block -> backend -> {kind, code, message}
@@ -2764,15 +3271,16 @@ def main() -> int:
     if args.exploratory:
         log("Exploratory search. Project PRISMA totals omit this run.")
     log(f"blocks:   {' '.join(args.blocks)}")
-    log(f"backends: {' '.join(backends)}")
+    selection = "explicit one-run selection" if args.backends else "project defaults"
+    log(f"backends: {' '.join(backends)} ({selection})")
+    log(f"Operator: {who or 'unknown'}. Reason: {reason or 'unknown'}.")
     log(f"mode:     {'counts only' if args.counts_only else f'full fetch (limit {args.limit})'}")
 
     interrupted = False
     record_files = {}
     acquisition = {n: {} for n in args.blocks}
-    atomic_json(run / "queries.json", queries)
-    atomic_json(run / "blocks.json", {n: BLOCKS[n] for n in args.blocks})
-    atomic_json(run / "backends.json", definitions)
+    for key, value in inputs.items():
+        atomic_json(run / (key + ".json"), value)
     for name in args.blocks:
         blk = BLOCKS[name]
         log(f"\n=== Block {name}: {blk['title']}")
@@ -2799,8 +3307,10 @@ def main() -> int:
             atomic_json(run / "errors.json", errors)
             hits = counts[name][bk]
             acquisition[name][bk] = _outcome(definitions[bk], want, hits, retrieved, len(kept), error)
+            atomic_json(run / "acquisition.json", acquisition)
             label = f"{hits:,}" if isinstance(hits, int) else "unknown"
-            log(f"    {bk:16s} {label} reported hits, {retrieved} retrieved, "
+            qualifier = "estimated" if definitions[bk].get("hit_count_kind") == "estimate" else "reported"
+            log(f"    {bk:16s} {label} {qualifier} hits, {retrieved} retrieved, "
                 f"{len(kept)} retained after venue filtering [{time.time()-t0:.1f}s]")
             try:
                 time.sleep(0.2)
@@ -2844,14 +3354,15 @@ def main() -> int:
                 if any("is_oa" in r for r in rows):
                     atomic_json(path, rows, indent=1)
         resolved = [cache[d] for d in pool if d in cache]
-        summary = {"blocks": list(targets), "dois": len(pool), "resolved": len(resolved),
+        not_found = {d: failures.pop(d) for d in list(failures) if failures[d]["kind"] == "not_found"}
+        summary = {"not_found": not_found, "blocks": list(targets), "dois": len(pool), "resolved": len(resolved),
                    "open": sum(r["is_oa"] for r in resolved), "unresolved": failures}
         if cache_error:
             summary["error"] = cache_error
         atomic_json(run / "oa.json", summary)
-        oa_partial = len(resolved) < len(pool)
+        oa_partial = bool(failures)
         log(f"    {summary['open']} open, {len(resolved)} resolved, "
-            f"{len(pool) - len(resolved)} unresolved of {len(pool)} DOIs")
+            f"{len(not_found)} not found (HTTP 404), {len(failures)} unresolved of {len(pool)} DOIs")
 
     # ---- always persist ----
     atomic_json(run / "counts.json", counts)
@@ -2872,6 +3383,7 @@ def main() -> int:
     except (OSError, ValueError) as e:
         log(f"Historical comparisons unavailable: {e}")
         hist_rows = []
+    hist_rows = comparable_history(run, hist_rows, queries, args.exploratory)
     findings = diagnose(counts, errors, backends, args.blocks, BACKENDS_CFG, hist_rows, stamp)
     if findings:
         log("\nDIAGNOSIS -- read this before the counts")
@@ -2880,39 +3392,8 @@ def main() -> int:
         log("  (the same findings, in the report language, are in the report's "
             "Diagnostics section)")
 
-    uniq = []
-    if everything:
-        if _project:                                  # one dedup rule for runs and projects
-            uniq = _project.merge(everything)
-        else:
-            by_key = {}
-            for r in sorted(everything, key=lambda x: x["cited_by"] if x.get("cited_by") is not None else -1,
-                            reverse=True):
-                key = r["doi"].casefold()
-                title = " ".join(r["title"].casefold().split())
-                authors = tuple(" ".join(a.casefold().split()) for a in r["authors"] if a.strip())
-                if not key:
-                    if (title and re.fullmatch(r"\d{4}", r["year"]) and authors
-                            and not any("[redacted]" in v for v in (title, *authors))):
-                        key = (title, r["year"], authors)
-                    else:
-                        key = r["occurrence_id"]
-                if key not in by_key:
-                    by_key[key] = dict(r, first_seen=started, found_by=[], blocks=[])
-                    if key == r["occurrence_id"]:
-                        by_key[key]["match_review"] = "insufficient bibliographic metadata"
-                saved = by_key[key]
-                source = f"{r['backend']}@{run.name}"
-                if source not in saved["found_by"]:
-                    saved["found_by"].append(source)
-                if r["block"] not in saved["blocks"]:
-                    saved["blocks"].append(r["block"])
-            uniq = list(by_key.values())
-        write_csv(uniq, run / "all_records.csv")
-        write_ris(uniq, run / "all_records.ris")
-        write_bibtex(uniq, run / "all_records.bib")
-        write_csl(uniq, run / "all_records.csl.json")
-    atomic_json(run / "all_records.json", uniq, indent=1)
+    uniq = _unique_records(everything, run, started, _project)
+    _write_combined(run, uniq)
     log(f"\n{len(everything) + len(junk_all)} records retrieved, {len(junk_all)} venue removals, "
         f"{len(uniq)} unique retained records")
     negative_citations = Counter((r["block"], r["backend"]) for r in chain(everything, junk_all)
@@ -2922,7 +3403,7 @@ def main() -> int:
             "Citations are unknown for those observations. See the archived provider pages.")
 
     (run / "run.log").write_text("\n".join(log_lines), encoding="utf-8")
-    meta = run_meta(stamp, args, backends, t_start, interrupted, run.name, definitions)
+    meta = run_meta(stamp, args, backends, t_start, interrupted, run.name, definitions, source)
     partial = interrupted or oa_partial or bool(negative_citations) or any(errors.values())
     state.update(status="partial" if partial else "complete",
                  finished=datetime.fromtimestamp(time.time(), timezone.utc).isoformat())

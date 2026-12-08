@@ -1811,9 +1811,13 @@ def oa_pass(outdir: Path, member_ids=None, log: logging.Logger | None = None, *,
         stats["members"] += 1
         opened.update(d for d in dois if cache.get(d, {}).get("is_oa"))
         log.info("  %-24s %s", m["id"], "updated" if touched else "nothing to add")
-    stats.update(dois=len(checked), oa=len(opened), unresolved=len(failures))
+    not_found = {doi: failures.pop(doi) for doi in list(failures) if failures[doi]["kind"] == "not_found"}
+    stats.update(dois=len(checked), oa=len(opened), unresolved=len(failures), not_found=len(not_found))
     audit.operation(outdir, "oa_lookup", "project", None, stats, who, reason,
-                    evidence={"provider": "Unpaywall", "selected_members": member_ids, "unresolved": failures})
+                    evidence={"provider": "Unpaywall", "selected_members": member_ids, "unresolved": failures,
+                              "not_found": not_found})
+    if not_found:
+        log.info("Unpaywall returned HTTP 404 for %d DOIs. Open-access status is unknown.", len(not_found))
     for doi, error in failures.items():
         log.warning("Unresolved Unpaywall DOI %s (%s, %s)", doi, error["kind"], error["code"])
     log.info("%d members, %d distinct DOIs, %d fetched, %d open access, %d unresolved",

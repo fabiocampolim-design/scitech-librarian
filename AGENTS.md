@@ -17,7 +17,10 @@ Keep credentials, queries and research exports in the researcher's workspace. Us
 | Look up open-access links with Unpaywall | `--pdfs`, optionally `--pdf-blocks ID ...` |
 | Save an editable provider configuration or use an overlay | `--init-backends`, `--backends-file FILE` |
 | Choose an automatic report | `--report-level`, `--report-format`, `--report-lang`, or `--no-report` |
+| Finalize an interrupted run offline after its worker exits | `--recover-run RUN_ID --outdir DIR` |
 | Replay saved count history offline | `--publish-history RUN_DIR` |
+
+Offline recovery verifies the saved scope, page checkpoints and existing records, then publishes the evidenced counts. Missing observations remain unknown. Repeat the command to publish the same history. For an older running archive without a writer lock, first verify that its original worker has exited, then add `--confirm-stopped --who NAME --reason TEXT`. The archive records this attestation separately from the original search operator. An active writer or unsupported lock protocol prevents recovery.
 
 Pass a saved `runs/<id>/backends.json` with `--backends-file` to reuse its provider definitions. If it contains redactions, supply the missing settings in a private copy before reuse.
 

@@ -181,7 +181,10 @@ class ArchiveReaderTests(Fixture):
         data = report.load_run(self.out / "runs" / IDS[0])
         self.assertEqual(lib._prev_counts(data["history"], IDS[0]), ({"x": 1}, self.legacy))
         self.assertEqual(lib._prev_counts(data["history"], "20270101T000000"), ({"x": 5}, IDS[-1]))
-        self.assertEqual(report._drift(data), [("A", 1, 99, self.legacy)])
+        self.assertEqual(report._drift(data), [])  # Legacy counts alone do not identify the exact query.
+        for archive in (data["run"], self.out / "runs" / self.legacy):
+            dump(archive / "queries.json", {"A": {"x": "same query"}})
+        self.assertEqual(report._drift(report.load_run(data["run"])), [("A", 1, 99, self.legacy)])
         report.write_reports(data["run"], "full", ["md"])
         md = (data["run"] / "report.md").read_text(encoding="utf-8")
         self.assertIn("1 earlier run(s)", md)

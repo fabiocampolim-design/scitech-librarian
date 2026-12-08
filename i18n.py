@@ -983,21 +983,11 @@ _C = {
         "export Zotero, une liste de références, une session Web of Science -- entrent avec `python "
         "project.py ingest FILE --method citation|database|...` et apparaissent ensuite dans la "
         "colonne « autres méthodes » du flux PRISMA."),
-    "Block {n}: total hits changed from {prev} (run {when}) to {now}; count drift is expected as "
-    "indexes grow, but a large jump usually means the query changed -- diff queries.json between "
-    "the runs.": (
-        "Bloco {n}: o total de acertos passou de {prev} (execução {when}) para {now}; alguma deriva é "
-        "esperada à medida que os índices crescem, mas um salto grande geralmente significa que a "
-        "consulta mudou -- compare o queries.json das duas execuções.",
-        "Bloque {n}: el total de aciertos pasó de {prev} (ejecución {when}) a {now}; cierta deriva es "
-        "esperable a medida que crecen los índices, pero un salto grande suele significar que la "
-        "consulta cambió -- compare queries.json entre las ejecuciones.",
-        "Block {n}: Treffersumme von {prev} (Lauf {when}) auf {now} geändert; Drift ist zu erwarten, "
-        "wenn Indizes wachsen, ein großer Sprung bedeutet aber meist eine geänderte Abfrage -- "
-        "queries.json der Läufe vergleichen.",
-        "Bloc {n} : le total de résultats est passé de {prev} (exécution {when}) à {now} ; une dérive "
-        "est attendue à mesure que les index grossissent, mais un grand saut signifie généralement "
-        "que la requête a changé -- comparez queries.json entre les exécutions."),
+    "Block {n}: the same queries returned {prev} total hits in {when} and {now} in this run.": (
+        "Bloco {n}: as mesmas consultas retornaram {prev} resultados em {when} e {now} nesta execução.",
+        "Bloque {n}: las mismas consultas devolvieron {prev} resultados en {when} y {now} en esta ejecución.",
+        "Block {n}: Dieselben Abfragen ergaben insgesamt {prev} Treffer in {when} und {now} in diesem Lauf.",
+        "Bloc {n} : les mêmes requêtes ont donné au total {prev} résultats lors de {when} et {now} cette fois-ci."),
     "Nothing flagged: counts are in a sensible range on every backend and every call succeeded. "
     "Next step is reading the small blocks by hand.": (
         "Nada a sinalizar: as contagens estão em uma faixa razoável em todos os backends e todas as "
@@ -1057,6 +1047,19 @@ _C = {
     "Screening": ("Triagem", "Cribado", "Sichtung", "Sélection"),
     "Included": ("Incluídos", "Incluidos", "Eingeschlossen", "Inclus"),
 
+    "{block} / {b}: {n} retrieved. {reason}": (
+        "{block} / {b}: {n} recuperados. {reason}", "{block} / {b}: {n} recuperados. {reason}",
+        "{block} / {b}: {n} abgerufen. {reason}", "{block} / {b} : {n} récupérés. {reason}"),
+    "{block} / {b}: the same query returned {prev} hits in {when} and 0 in this run.": (
+        "{block} / {b}: a mesma consulta retornou {prev} resultados em {when} e 0 nesta execução.",
+        "{block} / {b}: la misma consulta devolvió {prev} resultados en {when} y 0 en esta ejecución.",
+        "{block} / {b}: Dieselbe Abfrage ergab {prev} Treffer in {when} und 0 in diesem Lauf.",
+        "{block} / {b} : la même requête a donné {prev} résultats lors de {when} et 0 cette fois-ci."),
+    "{member}: Unpaywall returned HTTP 404 for {n} DOIs. Open-access status is unknown.": (
+        "{member}: o Unpaywall retornou HTTP 404 para {n} DOIs. A situação de acesso aberto é desconhecida.",
+        "{member}: Unpaywall devolvió HTTP 404 para {n} DOI. Se desconoce el acceso abierto.",
+        "{member}: Unpaywall lieferte HTTP 404 für {n} DOIs. Der Open-Access-Status ist unbekannt.",
+        "{member} : Unpaywall a renvoyé HTTP 404 pour {n} DOI. Le statut d’accès ouvert est inconnu."),
     # --- diagnostics (3.6.0) --------------------------------------------------
     # Backend names, flags, HTTP codes and the hints that come from
     # backends.json are data: they appear verbatim inside these sentences.
@@ -1158,26 +1161,12 @@ _C = {
                              "{b}: {scope} fehlgeschlagen.", "{b} : {scope} en échec."),
     " Hint: {hint}.": (" Dica: {hint}.", " Sugerencia: {hint}.", " Hinweis: {hint}.",
                        " Indice : {hint}."),
-    " Blocks with no {b} records: {blocks} (rerun: `--blocks {blocks} --backends {b}`).": (
-        " Blocos sem registros de {b}: {blocks} (reexecute: `--blocks {blocks} --backends {b}`).",
-        " Bloques sin registros de {b}: {blocks} (reejecute: `--blocks {blocks} --backends {b}`).",
-        " Blöcke ohne {b}-Datensätze: {blocks} (erneut ausführen: `--blocks {blocks} "
+    " Affected {b} blocks: {blocks} (rerun: `--blocks {blocks} --backends {b}`).": (
+        " Blocos afetados de {b}: {blocks} (reexecute: `--blocks {blocks} --backends {b}`).",
+        " Bloques afectados de {b}: {blocks} (reejecute: `--blocks {blocks} --backends {b}`).",
+        " Betroffene Blöcke für {b}: {blocks} (erneut ausführen: `--blocks {blocks} "
         "--backends {b}`).",
-        " Blocs sans notices de {b} : {blocks} (relancer : `--blocks {blocks} --backends {b}`)."),
-    "{b} returned {prev} hits on {when} and nothing today. Unless you changed the queries, that "
-    "is an outage or an expired credential, not a result -- do not report today's zero.": (
-        "{b} devolveu {prev} resultados em {when} e nada hoje. A menos que você tenha mudado as "
-        "consultas, isso é uma indisponibilidade ou uma credencial vencida, não um resultado -- "
-        "não relate o zero de hoje.",
-        "{b} devolvió {prev} resultados el {when} y nada hoy. A menos que haya cambiado las "
-        "consultas, es una caída del servicio o una credencial caducada, no un resultado -- no "
-        "informe el cero de hoy.",
-        "{b} lieferte am {when} {prev} Treffer und heute nichts. Sofern Sie die Anfragen nicht "
-        "geändert haben, ist das ein Ausfall oder eine abgelaufene Zugangsberechtigung, kein "
-        "Ergebnis -- berichten Sie die heutige Null nicht.",
-        "{b} a renvoyé {prev} résultats le {when} et rien aujourd'hui. Sauf si vous avez modifié "
-        "les requêtes, c'est une panne ou un identifiant expiré, pas un résultat -- ne rapportez "
-        "pas le zéro d'aujourd'hui."),
+        " Blocs concernés pour {b} : {blocks} (relancer : `--blocks {blocks} --backends {b}`)."),
     "{b} returned 0 hits on every block while other databases found up to {max}. Either it does "
     "not index this subject at all, or it ignored the query silently -- check one block by hand "
     "in its web interface before reporting its zero as evidence.": (

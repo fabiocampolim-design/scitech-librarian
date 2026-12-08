@@ -126,6 +126,13 @@ def to_clipboard(text: str) -> bool:
 
 
 def prep() -> None:
+    librarian._portable_names(BLOCKS.keys())
+    for name, blk in BLOCKS.items():
+        try:
+            q_wos(blk["groups"], blk)
+            q_wos_bare(blk["groups"], blk)
+        except ValueError as exc:
+            raise ValueError(f"Invalid Web of Science query for block {name!r}: {exc}") from exc
     QDIR.mkdir(parents=True, exist_ok=True)
     RDIR.mkdir(parents=True, exist_ok=True)
     lines = [
@@ -462,12 +469,16 @@ def main() -> int:
     outdir = resolve_outdir(args.outdir)
     BASE = outdir / "manual_wos"
     QDIR, RDIR = BASE / "queries", BASE / "ris"
-    if args.queries:
-        BLOCKS = _LazyBlocks(load_blocks(args.queries))
-        BLOCKS._loaded = True
     log = setup_logging("wos_manual", args, outdir)
     OUTDIR = outdir
     try:
+        if args.queries or args.cmd in ("prep", "walk"):
+            BLOCKS = _LazyBlocks(load_blocks(args.queries))
+            BLOCKS._loaded = True
+            if Path(librarian.QUERY_FILE).name == "queries.example.json":
+                print(f"Example query definitions: {librarian.query_file_label()}")
+                if args.cmd == "walk" and not args.queries and not args.exploratory:
+                    raise ValueError("Example search: select --queries explicitly or use --exploratory")
         if args.cmd == "walk":
             walk(args.new_search, args.exploratory, who=args.who, reason=args.reason)
         elif args.cmd == "ingest":

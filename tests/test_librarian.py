@@ -352,7 +352,7 @@ try:
                      {"error": "Result set has been truncated"}]}}
     sp2 = {"search-results": {"opensearch:totalResults": "30", "entry": []}}
     CANNED["start=0"] = json.dumps(sp1).encode()
-    CANNED["start=25"] = json.dumps(sp2).encode()
+    CANNED["start=2"] = json.dumps(sp2).encode()
     SEEN_HEADERS.clear()
     total, recs = lib.bk_scopus("q", 30)
     check("offset paging requests the next page then stops on empty",
@@ -1647,12 +1647,8 @@ _reg = lib.diagnose({"A": {"ads": "ERR"}, "B": {"ads": "ERR"}},
                      "B": {"ads": {"kind": "server", "code": 503}}},
                     ["ads"], ["A", "B"], {}, _hist, "20260906T120000")
 _regf = [f for f in _reg if f["kind"] == "regression"]
-check("diagnose: a backend that answered in the previous run and fails now is a regression",
-      len(_regf) == 1 and _regf[0]["prev"] == 1000 and _regf[0]["when"] == "20260901T090000",
-      str(_regf))
-check("the regression line refuses to let today's zero be reported as a result",
-      any("do not report today's zero" in ln for ln in lib.diagnosis_lines(_reg)),
-      str(lib.diagnosis_lines(_reg)))
+check("legacy counts without exact query evidence cannot establish a regression",
+      not _regf, str(_regf))
 # a backend answering 0 everywhere while others find records: scope or silence
 _sil = lib.diagnose({"A": {"x": 0, "y": 50}, "B": {"x": 0, "y": 70}}, {}, ["x", "y"], ["A", "B"], {})
 check("diagnose: 0 on every block while another database finds records is flagged",

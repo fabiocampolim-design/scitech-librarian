@@ -1563,9 +1563,7 @@ def suggest(d: dict, s: dict, lang: str = "en") -> list[str]:
                      "`python project.py ingest FILE --method citation|database|...` and then "
                      "appear in the PRISMA flow's other-methods column."))
     for n, prev, now, when in _drift(d):
-        out.append(_("Block {n}: total hits changed from {prev} (run {when}) to {now}; count "
-                     "drift is expected as indexes grow, but a large jump usually means the "
-                     "query changed -- diff queries.json between the runs.",
+        out.append(_("Block {n}: the same queries returned {prev} total hits in {when} and {now} in this run.",
                      n=n, prev=_.num(prev), when=when, now=_.num(now)))
     if not out:
         out.append(_("Nothing flagged: counts are in a sensible range on every backend and "
@@ -1605,7 +1603,7 @@ def _findings(d: dict) -> list[dict]:
             except ValueError:
                 definitions = {}  # the optional credential hints are unavailable
             d["_findings"] = _lib.diagnose(d["counts"], d.get("errors") or {}, d["backends"],
-                                           d["block_names"], definitions, d["history"], d["stamp"])
+                                           d["block_names"], definitions, _comparison_history(d), d["stamp"])
     return d["_findings"]
 
 
@@ -1697,14 +1695,15 @@ def diagnostics(d: dict, lang: str = "en", *, s=None) -> list[str]:
             if f.get("hint"):
                 line += _(" Hint: {hint}.", hint=f["hint"])
             if not f["all_failed"]:
-                line += _(" Blocks with no {b} records: {blocks} (rerun: `--blocks {blocks} "
+                line += _(" Affected {b} blocks: {blocks} (rerun: `--blocks {blocks} "
                           "--backends {b}`).", b=f["backend"], blocks=" ".join(f["blocks"]))
             out.append(line)
+        elif f["kind"] == "call_stage":
+            out.append(_("{block} / {b}: {n} retrieved. {reason}", block=f["block"], b=f["backend"],
+                         n=_.num(f["retrieved"]), reason=f["message"] or f["cause"]))
         elif f["kind"] == "regression":
-            out.append(_("{b} returned {prev} hits on {when} and nothing today. Unless you "
-                         "changed the queries, that is an outage or an expired credential, not "
-                         "a result -- do not report today's zero.",
-                         b=f["backend"], prev=_.num(f["prev"]), when=f["when"]))
+            out.append(_("{block} / {b}: the same query returned {prev} hits in {when} and 0 in this run.",
+                         block=f["block"], b=f["backend"], prev=_.num(f["prev"]), when=f["when"]))
         elif f["kind"] == "silent_zero":
             out.append(_("{b} returned 0 hits on every block while other databases found up to "
                          "{max}. Either it does not index this subject at all, or it ignored the "
@@ -1740,6 +1739,9 @@ def diagnostics(d: dict, lang: str = "en", *, s=None) -> list[str]:
     for m in d.get("members", []) or [dict(id=d["stamp"], oa=d.get("oa", {}))]:
         oa = m.get("oa", {})
         unresolved = oa.get("unresolved", {})
+        if oa.get("not_found"):
+            out.append(_("{member}: Unpaywall returned HTTP 404 for {n} DOIs. Open-access status is unknown.",
+                         member=m["id"], n=_.num(len(oa["not_found"]))))
         if unresolved:
             reasons = Counter(" ".join(str(value) for value in (details.get("kind"), details.get("code"))
                                        if value) for details in unresolved.values())
@@ -1776,16 +1778,28 @@ def _complete_total(provider_counts):
     return total if seen else None
 
 
+def _comparison_history(d):
+    if "_comparison_history" not in d:
+        d["_comparison_history"] = (_lib.comparable_history(Path(d["run"]), d["history"], d.get("queries", {}),
+                                                           (d.get("meta") or {}).get("exploratory", False))
+                                    if _lib and d.get("run") and not d.get("project") else [])
+    return d["_comparison_history"]
+
+
 def _drift(d: dict) -> list[tuple]:
     out = []
-    hist = d["history"]
+    hist = _comparison_history(d)
     if not hist or d.get("project"):
         return out
     for n in d["block_names"]:
         rows = [r for r in hist if r["block"] == n and r["timestamp"] < d["stamp"].partition("-")[0]]
         if not rows:
             continue
-        last = max(r["run_id"] for r in rows)
+        candidates = {r["run_id"] for r in rows if r["comparable"]} - {
+            r["run_id"] for r in rows if not r["comparable"]}
+        if not candidates:
+            continue
+        last = max(candidates)
         prior = [(r["backend"], r["count"]) for r in rows if r["run_id"] == last]
         current = d["counts"].get(n, {})
         if {b for b, _ in prior} != set(current) or set(current) != set(d["backends"]):
