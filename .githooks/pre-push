@@ -1,0 +1,3 @@
+#!/bin/sh
+# install_hooks.py substitutes shell-quoted paths to the stable local runtime.
+exec %(python)s -I %(guard)s -- "$@"

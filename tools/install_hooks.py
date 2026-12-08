@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Fabio Campolim
+"""Install the opt-in publication guard for this repository's linked worktrees."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from pre_push_guard import GuardError, read_denylist
+
+SOURCE = Path(__file__).resolve().parents[1]
+
+
+def atomic_write(path, data, mode=0o600):
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        temp.chmod(mode)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def custom_hooks_path():
+    # Worktree-specific config and conditional includes can choose a different
+    # hook directory in a sibling checkout.
+    rows = subprocess.check_output(["git", "worktree", "list", "--porcelain", "-z"])
+    for row in rows.split(b"\0"):
+        if row.startswith(b"worktree "):
+            cwd = os.fsdecode(row[len(b"worktree "):])
+            result = subprocess.run(["git", "-C", cwd, "config", "--get", "core.hooksPath"],
+                                    capture_output=True)
+            if result.returncode == 0:
+                return True
+            if result.returncode != 1:
+                raise GuardError("could not verify the hooks path of every worktree")
+    return False
+
+
+def install(denylist, prepare_only):
+    directory = subprocess.check_output(["git", "rev-parse", "--git-common-dir"])
+    common = Path(os.fsdecode(directory.rstrip(b"\r\n"))).resolve()
+    runtime = common / "librarian-push-guard"
+    hook = common / "hooks" / "pre-push"
+    # A virtualenv inside a checkout can disappear when the checkout is removed.
+    interpreter = Path(sys._base_executable or sys.executable).resolve()
+    if interpreter.is_relative_to(SOURCE):
+        raise GuardError("run the installer with a Python installation outside this checkout")
+    guard = runtime / "pre_push_guard.py"
+    template = (SOURCE / ".githooks/pre-push").read_bytes().replace(b"\r\n", b"\n")
+    python_arg = os.fsencode(shlex.quote(interpreter.as_posix()))
+    guard_arg = os.fsencode(shlex.quote(guard.as_posix()))
+    launcher = template % {b"python": python_arg, b"guard": guard_arg}
+    if not prepare_only:
+        if custom_hooks_path() or (os.path.lexists(hook) and
+                                   (hook.is_symlink() or not hook.is_file() or hook.read_bytes() != launcher)):
+            raise GuardError("existing hook or custom core.hooksPath preserved. Run with --prepare-only, "
+                             "then call its launcher from your pre-push hook with Git's original "
+                             "arguments and stdin. Propagate any nonzero exit status.")
+
+    installed_policy = runtime / "denylist.json"
+    fresh = not runtime.exists()
+    if denylist is not None:
+        paths = read_denylist(denylist)
+    elif not fresh:
+        read_denylist(installed_policy)
+
+    runtime.mkdir(mode=0o700, exist_ok=True)
+    if denylist is not None:
+        content = json.dumps(sorted(path.decode("utf-8") for path in paths), indent=2) + "\n"
+        atomic_write(installed_policy, content.encode("utf-8"))
+    elif fresh:
+        # A concurrent explicit configuration takes precedence over the default.
+        try:
+            fd = os.open(installed_policy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            read_denylist(installed_policy)
+        else:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(b"[]\n")
+
+    atomic_write(guard, (SOURCE / "tools/pre_push_guard.py").read_bytes())
+    atomic_write(runtime / "publication.ignore", (SOURCE / ".gitignore").read_bytes())
+    manual = runtime / "pre-push"
+    atomic_write(manual, launcher, 0o700)
+    if prepare_only:
+        print("Prepared launcher:", manual)
+        return
+    hook.parent.mkdir(exist_ok=True)
+    # Exclusive creation also protects a hook created during installation.
+    try:
+        with hook.open("xb") as stream:
+            stream.write(launcher)
+    except FileExistsError:
+        if hook.is_symlink() or not hook.is_file() or hook.read_bytes() != launcher:
+            raise GuardError("a different hook is present; use --prepare-only for manual integration")
+    hook.chmod(0o700)
+    print("Installed pre-push guard:", hook)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--denylist", type=Path,
+                        help="private UTF-8 JSON array of literal repository-relative paths; "
+                             "omitting it preserves an existing list (initial default: [])")
+    parser.add_argument("--prepare-only", action="store_true",
+                        help="prepare the stable launcher for integration with an existing hook")
+    args = parser.parse_args()
+    try:
+        install(args.denylist, args.prepare_only)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print("guard installation failed:", exc, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

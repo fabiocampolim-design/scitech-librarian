@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
@@ -14,15 +17,15 @@ jobs:
         python: ["3.9", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python }}
       # `.` and not a hand-written list of modules: the list had silently
       # omitted i18n.py, the one module every report passes through (3.6.0).
       - name: Static check (pyflakes, every .py in the repo)
         run: |
-          python -m pip install --quiet pyflakes
+          python -m pip install --quiet pyflakes==3.4.0
           python -m pyflakes .
       - name: Run offline test suite (stdlib only, no network, no keys)
         run: python tests/test_librarian.py

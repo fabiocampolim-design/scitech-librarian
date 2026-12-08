@@ -1,26 +1,47 @@
-# Real credentials -- NEVER commit. Elsevier keys cannot be revoked;
-# a committed key is burned forever. Copy .env.example to .env and fill it.
-.env
-
-# Your real research queries (the repo ships queries.example.json only --
-# your query blocks can reveal unpublished research directions)
-queries*.json
-!queries.example.json
-
-# Default research directories and manual WoS output
-lit/
-lit*/
-manual_wos/
-# Exports and licensed downloads you may drop next to the scripts
-/*.ris
-/*.bib
+# Research exports and licensed downloads. Redistributable sample and test
+# data belong under these explicit directories.
+*.ris
+*.bib
+*.csv
+savedrecs*.txt
+all_records.json
+all_wos.json
+!/samples/**/all_records.json
+!/samples/**/all_wos.json
+!/samples/**/*.ris
+!/samples/**/*.bib
+!/samples/**/*.csv
+!/samples/**/savedrecs*.txt
+!/tests/fixtures/**/all_records.json
+!/tests/fixtures/**/all_wos.json
+!/tests/fixtures/**/*.ris
+!/tests/fixtures/**/*.bib
+!/tests/fixtures/**/*.csv
+!/tests/fixtures/**/savedrecs*.txt
+# Keep the licensed journal export patterns protected in every directory.
 JCR_*.csv
 scimagojr*.csv
+
+# Credentials, provider overlays and unpublished search definitions.
+.env
+.env.*
+!/.env.example
+backends.json
+*queries*.json
+!/queries.example.json
+queries/
+
+# Research archives, manual exports and private reviews.
+lit*/
+manual_wos/
+reviews/
+.superpowers/
 
 # Python
 __pycache__/
 *.pyc
 .pytest_cache/
 
-# Claude Code per-machine permissions
+# Local tool settings
+.githubify-rules
 .claude/settings.local.json
