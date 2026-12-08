@@ -30,24 +30,53 @@ def atomic_write(path, data, mode=0o600):
         temp.unlink(missing_ok=True)
 
 
-def custom_hooks_path():
-    # Worktree-specific config and conditional includes can choose a different
-    # hook directory in a sibling checkout.
-    rows = subprocess.check_output(["git", "worktree", "list", "--porcelain", "-z"])
-    sibling_env = os.environ.copy()
-    # GIT_CONFIG selects a file only for "git config". Other Git commands
-    # still use the normal configuration chain, including command-level settings.
-    for selector in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG"):
-        sibling_env.pop(selector, None)
+def configured_hooks_path(cwd, env):
+    result = subprocess.run(["git", "config", "--get", "core.hooksPath"],
+                            cwd=cwd, env=env, capture_output=True)
+    if result.returncode not in (0, 1):
+        raise GuardError("could not verify the hooks configuration")
+    return result.returncode == 0
+
+
+def git_path_line(data):
+    # A POSIX pathname may itself end in a newline.
+    line = data.removesuffix(b"\n")
+    if os.name == "nt":
+        line = line.removesuffix(b"\r")
+    if not line:
+        raise GuardError("could not verify the repository directory")
+    return Path(os.fsdecode(line))
+
+
+def verify_worktree(cwd, env, common):
+    # Git searches parent directories if the registered checkout loses its
+    # gitfile. A checkout root (including a bare root) has an empty prefix.
+    result = subprocess.run(["git", "rev-parse", "--show-prefix", "--git-common-dir"],
+                            cwd=cwd, env=env, capture_output=True)
+    prefix, _, directory = result.stdout.partition(b"\n")
+    if (result.returncode or prefix not in (b"", b"\r") or not directory
+            or (cwd / git_path_line(directory)).resolve() != common):
+        raise GuardError("could not verify a registered worktree in this repository; "
+                         "for manual integration use --prepare-only with an explicit --denylist")
+
+
+def custom_hooks_path(common):
+    # The invoking context can select shared metadata through GIT_COMMON_DIR.
+    # GIT_CONFIG alone selects a file only for "git config", not for a push.
+    env = os.environ.copy()
+    env.pop("GIT_CONFIG", None)
+    if configured_hooks_path(None, env):
+        return True
+
+    rows = subprocess.check_output(["git", "worktree", "list", "--porcelain", "-z"], env=env)
+    for selector in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+        env.pop(selector, None)
     for row in rows.split(b"\0"):
         if row.startswith(b"worktree "):
-            cwd = os.fsdecode(row[len(b"worktree "):])
-            result = subprocess.run(["git", "-C", cwd, "config", "--get", "core.hooksPath"],
-                                    env=sibling_env, capture_output=True)
-            if result.returncode == 0:
+            cwd = Path(os.fsdecode(row[len(b"worktree "):]))
+            verify_worktree(cwd, env, common)
+            if configured_hooks_path(cwd, env):
                 return True
-            if result.returncode != 1:
-                raise GuardError("could not verify the hooks path of every worktree")
     return False
 
 
@@ -59,7 +88,7 @@ def regular_hook_bytes(hook):
 
 def install(denylist, prepare_only):
     directory = subprocess.check_output(["git", "rev-parse", "--git-common-dir"])
-    common = Path(os.fsdecode(directory.rstrip(b"\r\n"))).resolve()
+    common = git_path_line(directory).resolve()
     runtime = common / "librarian-push-guard"
     hook = common / "hooks" / "pre-push"
     # A virtualenv inside a checkout can disappear when the checkout is removed.
@@ -72,7 +101,7 @@ def install(denylist, prepare_only):
     guard_arg = os.fsencode(shlex.quote(guard.as_posix()))
     launcher = template % {b"python": python_arg, b"guard": guard_arg}
     if not prepare_only:
-        if custom_hooks_path() or (os.path.lexists(hook) and regular_hook_bytes(hook) != launcher):
+        if custom_hooks_path(common) or (os.path.lexists(hook) and regular_hook_bytes(hook) != launcher):
             raise GuardError("existing hook or custom core.hooksPath preserved. Run with --prepare-only, "
                              "then call its launcher from your pre-push hook with Git's original "
                              "arguments and stdin. Propagate any nonzero exit status.")
@@ -81,7 +110,7 @@ def install(denylist, prepare_only):
     # A common hook or custom hooks directory can reconnect to a rebuilt
     # runtime. Require the caller's policy without inspecting manual wrappers.
     initialize_empty = (denylist is None and not runtime.exists() and not os.path.lexists(hook)
-                        and (not prepare_only or not custom_hooks_path()))
+                        and (not prepare_only or not custom_hooks_path(common)))
     if denylist is not None:
         paths = read_denylist(denylist)
     elif not initialize_empty:

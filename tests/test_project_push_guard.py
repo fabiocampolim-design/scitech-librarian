@@ -283,6 +283,90 @@ class PublicationTests(unittest.TestCase):
                 self.assertEqual(self.git("config", "core.hooksPath", cwd=linked).stdout.strip(),
                                  "local tools")
 
+    def separate_common_directory(self):
+        self.git("checkout", "--quiet", "--detach", self.base)
+        gitdir = self.repo / ".git"
+        common = self.tmp / "shared metadata"
+        gitdir.rename(common)
+        gitdir.mkdir()
+        (common / "HEAD").rename(gitdir / "HEAD")
+        self.env.update(GIT_DIR=str(gitdir), GIT_COMMON_DIR=str(common))
+        self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), self.base)
+        return common
+
+    def select_sentinel_hook(self):
+        hook = self.tmp / "chosen hooks/pre-push"
+        hook.parent.mkdir()
+        # Git for Windows also needs the shebang written with LF bytes.
+        hook.write_bytes(b"#!/bin/sh\nexit 86\n")
+        hook.chmod(0o700)
+        self.git("config", "core.hooksPath", hook.parent.as_posix())
+        self.assertEqual(Path(self.git("rev-parse", "--git-path", "hooks/pre-push").stdout.strip()),
+                         hook)
+        self.assertEqual(self.git("hook", "run", "pre-push", check=False).returncode, 86)
+        return hook
+
+    def test_selected_common_configuration_refuses_unused_default_hook(self):
+        common = self.separate_common_directory()
+        hook = self.select_sentinel_hook()
+        result = self.install(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--prepare-only", result.stderr)
+        self.assertFalse((common / "librarian-push-guard").exists())
+        self.assertFalse((common / "hooks/pre-push").exists())
+        self.assertEqual(hook.read_bytes(), b"#!/bin/sh\nexit 86\n")
+
+    def test_selected_common_configuration_requires_policy_for_restoration(self):
+        common = self.separate_common_directory()
+        hook = self.select_sentinel_hook()
+        self.install("--prepare-only", "--denylist", str(self.policy))
+        runtime = common / "librarian-push-guard"
+        runtime.rename(self.tmp / "archived runtime")
+        result = self.install("--prepare-only", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--denylist", result.stderr)
+        self.assertFalse(runtime.exists())
+        self.install("--prepare-only", "--denylist", str(self.policy))
+        self.assertCountEqual(json.loads((runtime / "denylist.json").read_text(encoding="utf-8")),
+                              [PRIVATE, "restricted directory"])
+        self.assertEqual(self.git("hook", "run", "pre-push", check=False).returncode, 86)
+        self.assertFalse((common / "hooks/pre-push").exists())
+        self.assertEqual(hook.read_bytes(), b"#!/bin/sh\nexit 86\n")
+
+    @unittest.skipIf(os.name == "nt", "a trailing newline in a directory name is POSIX-only")
+    def test_preparation_uses_exact_selected_common_directory(self):
+        common = self.separate_common_directory()
+        actual = self.tmp / "metadata with newline\n"
+        common.rename(actual)
+        self.env["GIT_COMMON_DIR"] = str(actual)
+        different = self.tmp / "metadata with newline"
+        different.mkdir()
+        self.install("--prepare-only", "--denylist", str(self.policy))
+        self.assertTrue((actual / "librarian-push-guard/denylist.json").is_file())
+        self.assertFalse((different / "librarian-push-guard").exists())
+
+    def test_unverifiable_listed_checkout_cannot_report_default_hooks(self):
+        common = self.separate_common_directory()
+        result = self.install(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("verify", result.stderr)
+        self.assertFalse((common / "hooks/pre-push").exists())
+        self.assertFalse((common / "librarian-push-guard").exists())
+
+    def test_missing_linked_gitfile_cannot_use_parent_checkouts_settings(self):
+        linked = self.repo / "nested checkout"
+        self.git("worktree", "add", "--quiet", "-b", "nested", str(linked))
+        self.git("config", "extensions.worktreeConfig", "true")
+        self.git("config", "--worktree", "core.hooksPath", "local hooks", cwd=linked)
+        (linked / ".git").rename(self.tmp / "saved gitfile")
+        self.assertEqual(Path(self.git("rev-parse", "--show-toplevel", cwd=linked).stdout.strip()),
+                         self.repo)
+        result = self.install(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("verify", result.stderr)
+        self.assertFalse((self.repo / ".git/hooks/pre-push").exists())
+        self.assertFalse((self.repo / ".git/librarian-push-guard").exists())
+
     def test_environment_hooks_configuration_applies_when_selecting_repository(self):
         self.env.update(GIT_DIR=str(self.repo / ".git"), GIT_CONFIG_COUNT="1",
                         GIT_CONFIG_KEY_0="core.hooksPath", GIT_CONFIG_VALUE_0="user hooks")
