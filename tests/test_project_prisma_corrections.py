@@ -178,6 +178,11 @@ class ReportPopulationTests(unittest.TestCase):
         self.assertIn("allocation", " ".join(report.diagnostics(d)).lower())
         scoped = report.apply_filters(report.load_project(self.root), blocks=["B"])
         self.assertIsNone(report.stats(scoped)["n_identified"])
+        items = {k: v for k, _, v in report._prisma_s_rows(scoped, report.stats(scoped))}
+        self.assertEqual([items[k] for k in ("1", "8", "13")], ["not recorded"] * 3)
+        nodes = report.build(scoped)[1]
+        context = next(i for i, node in enumerate(nodes) if node[0] == "p" and "different block" in node[1])
+        self.assertEqual(nodes[context + 1][2][0][1:], ["Archive X", "2099-01-01", "term AND filter"])
         count_block = report.apply_filters(report.load_project(self.root), blocks=["MANUAL"])
         self.assertIsNone(self.flow(count_block)["db_unacquired"])
 
@@ -323,3 +328,125 @@ class ReportPopulationTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
         flow = self.flow(report.load_project(self.root))
         self.assertEqual((flow["reports_included"], flow["studies_included"]), (1, 2))
+
+    def test_retry_family_surplus_is_checked_before_independent_searches(self):
+        import test_project_retries as fixtures
+        archive = fixtures.ProjectRetryTests()
+        archive.out = self.root
+        rows = [fixtures.article(n) for n in range(4)]
+        first = archive.attempt(fixtures.FIRST, {"A": (2, rows[:2])}, partial=True)
+        project.write_json(first / "errors.json", {})
+        archive.attempt(fixtures.SECOND, {"A": (2, rows[1:3])}, parent=fixtures.FIRST)
+        archive.attempt(fixtures.THIRD, {"B": (30, rows[3:])})
+        d = report.load_project(self.root)
+        flow = self.flow(d)
+        self.assertEqual((flow["identified"], flow["db_acquired"], flow["db_unacquired"]), (32, 4, None))
+        notes = " ".join(report.diagnostics(d))
+        self.assertIn(fixtures.FIRST + " / A / openalex", notes)
+        self.assertIn("2 reported hits, 3 acquired", notes)
+        only_b = report.apply_filters(d, blocks=["B"])
+        self.assertEqual(self.flow(only_b)["db_unacquired"], 29)
+        self.assertNotIn("2 reported hits, 3 acquired", " ".join(report.diagnostics(only_b)))
+
+    def test_aliased_retry_calls_keep_original_coverage_and_estimate_evidence(self):
+        import test_project_retries as fixtures
+        archive = fixtures.ProjectRetryTests()
+        archive.out = self.root
+        rows = [fixtures.article(n) for n in range(3)]
+        first = archive.attempt(fixtures.FIRST, {"A": (2, rows[:2]), "C": (8, [])}, partial=True)
+        project.write_json(first / "errors.json", {})
+        second = archive.attempt(fixtures.SECOND, {"A": (2, rows[1:]), "C": (8, [])}, parent=fixtures.FIRST)
+        project.save_project(self.root, dict(project.load_project(self.root), block_aliases={"A": "C"}),
+                             who="Reviewer", reason="Renamed query block")
+
+        def selected():
+            return report.apply_filters(report.load_project(self.root), blocks=["C"])
+        d = selected()
+        self.assertEqual((self.flow(d)["identified"], self.flow(d)["db_acquired"]), (10, 3))
+        self.assertIsNone(self.flow(d)["db_unacquired"])
+        self.assertIn(fixtures.FIRST + " / A / openalex: 2 reported hits, 3 acquired", " ".join(report.diagnostics(d)))
+        for run in (first, second):
+            meta = json.loads((run / "meta.json").read_text())
+            meta["acquisition"] = {"A": {"openalex": {"hit_count_kind": "estimate"}}}
+            project.write_json(run / "meta.json", meta)
+        d = selected()
+        self.assertIsNone(self.flow(d)["db_unacquired"])
+        self.assertIn("reported hits are an estimate", " ".join(report.diagnostics(d)))
+        self.assertNotIn("2 reported hits, 3 acquired", " ".join(report.diagnostics(d)))
+
+    def test_known_database_subtotal_excludes_other_route_with_identical_label(self):
+        for n, (method, hits, rows) in enumerate((("database", 1000, "a"), ("database", None, "b"),
+                                                  ("citation", None, "cde"))):
+            file = self.root / f"batch{n}.json"
+            file.write_text(json.dumps([{"doi": "10.1234/" + x, "title": x} for x in rows]))
+            project.ingest(self.root, [file], "shared", block="A", method=method,
+                           **({"reported_hits": hits} if hits is not None else {}))
+        data = report.load_project(self.root)
+        summary = next(n for n in report.build(data)[1] if n[0] == "table" and "Database hits" in n[1])
+        self.assertEqual(summary[2][0], ["A", "Incomplete (1,000 known)", "--", "3", "5", "5"])
+
+    def test_narrowing_recalculates_display_criteria_with_scoped_metadata(self):
+        run = self.archive("a", hits=1, junk=False)
+        for backend, year in (("ads", "2010"), ("crossref", "2025")):
+            project.write_json(run / f"records/A_{backend}.json", [dict(
+                doi="10.1234/a", title="Shared paper", backend=backend, block="A", year=year)])
+        project.write_json(run / "counts.json", {"A": {"ads": 1, "crossref": 1}})
+        for loader in (lambda: report.load_run(run), lambda: report.load_project(self.root)):
+            full = loader()
+            self.assertEqual(report.apply_filters(full, year_from=2020)["unique"], [])
+            chained = report.apply_filters(full, backends=["crossref"])
+            together = report.apply_filters(loader(), year_from=2020, backends=["crossref"])
+            self.assertEqual([r["year"] for r in together["unique"]], ["2025"])
+            self.assertEqual(chained["unique"], together["unique"])
+            self.assertEqual(report.stats(chained)["n_display_removed"], 0)
+
+    def test_counts_only_bound_follows_selected_calls_in_mixed_project(self):
+        first = self.archive("", meta={"counts_only": True}, hits=25, junk=False)
+        second = self.archive("", meta={"counts_only": False}, hits=0, junk=False, stamp="20260501T100000")
+        project.write_json(second / "counts.json", {"B": {"ads": 0}})
+        project.write_json(second / "queries.json", {"B": {"ads": "beta"}})
+        for hits, selected, expected in ((25, "A", None), (0, "A", 0), (25, "B", 0)):
+            project.write_json(first / "counts.json", {"A": {"ads": hits}})
+            d = report.apply_filters(report.load_project(self.root), blocks=[selected])
+            flow = self.flow(d)
+            self.assertEqual(flow["to_screen"], expected)
+            if expected is None:
+                self.assertEqual((flow["identified"], flow["db_acquired"], flow["db_unacquired"]), (25, 0, 25))
+                # Test the evidence bound independently of a differently scoped stored form.
+                d.update(prisma={"records_screened": 2}, screening_scoped=False)
+                self.assertEqual(self.flow(d)["screened"], 2)
+
+    def test_scoped_checklist_uses_only_contributing_searches_and_supported_form(self):
+        file = self.root / "batch.csv"
+        file.write_text("title,doi\nPaper,10.1234/a\n")
+        for block, date in (("X", "2020-01-01"), ("Y", "2021-02-02")):
+            project.ingest(self.root, [file], "index", block=block, method="database", reported_hits=6,
+                           platform=block + "-platform", search_query=block + "-strategy", search_date=date)
+        self.archive("z", hits=1, junk=False)
+        project.write_json(self.root / "screening.json", {"search_filters": "study-design-filter"})
+        d = report.load_project(self.root)
+        def checklist(d):
+            return {k: v for k, _, v in report._prisma_s_rows(d, report.stats(d))}
+        self.assertEqual(checklist(d)["10"], "study-design-filter")
+        d = report.apply_filters(d, blocks=["X"])
+        items = checklist(d)
+        self.assertIn("X-platform", items["1"])
+        self.assertNotIn("Y-platform", items["1"])
+        self.assertIn("X-strategy", items["8"])
+        self.assertNotIn("Y-strategy", items["8"])
+        self.assertIn("2020-01-01", items["13"])
+        self.assertNotIn("2021-02-02", items["13"])
+        self.assertNotIn("2026-04-01", items["13"])
+        self.assertNotIn("ads", items["1"])
+        self.assertEqual(items["10"], "not recorded")
+        nodes = report.build(d)[1]
+        context = next(i for i, node in enumerate(nodes) if node[0] == "p" and "Archived form context" in node[1])
+        self.assertEqual(nodes[context + 1][2], [["Search filters", "study-design-filter"]])
+
+    def test_expansion_advice_requires_approval_on_ads_and_an_independent_search(self):
+        run = self.archive("", hits=0, junk=False)
+        d = report.load_run(run)
+        advice = next(line for line in report.suggest(d, report.stats(d)) if "Block A:" in line)
+        self.assertIn("researcher approval", advice)
+        self.assertIn("independent search", advice)
+        self.assertNotIn("--retry-of", advice)

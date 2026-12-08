@@ -1678,10 +1678,14 @@ with tempfile.TemporaryDirectory() as td:
           _md.index("Diagnostics") < _md.index("Results summary"))
     check("the report says PROFILE's zero is vocabulary, not a gap",
           "Block PROFILE: exactly 0 hits" in _md, "")
-    check("the misleading 'novelty-check territory' advice is withheld for that block",
-          "Block PROFILE: only" not in _md, "")
-    check("a failed provider prevents interpreting the small known subtotal as a gap",
-          "Block TINY: only" not in _md and "novelty-check territory" not in _md, "")
+    _healthy = report.apply_filters(report.load_run(_rd), backends=[b for b in _SKY_BE if b != "core"])
+    _advice = report.suggest(_healthy, report.stats(_healthy))
+    _tiny = "Block TINY: 7 reported hits. Read each record before claiming novelty."
+    check("a vocabulary finding suppresses the small-total advice even with no failed provider",
+          "Block PROFILE: 2 reported hits. Read each record before claiming novelty." not in _advice
+          and _tiny in _advice, str(_advice))
+    check("a failed provider suppresses the small-total advice that a clean selection receives",
+          _tiny not in report.suggest(_d, report.stats(_d)) and _tiny in _advice, str(_advice))
     _pt = report.write_reports(_rd, "simple", ["md"], basename="report_pt", quiet=True,
                                lang="pt-BR")["md"].read_text(encoding="utf-8")
     check("Diagnostics is translated with the rest of the scaffolding",

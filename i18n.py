@@ -223,6 +223,29 @@ _C = {
         "Bloque {n}: {tot} resultados declarados. Lea los registros antes de afirmar que hay novedad.",
         "Block {n}: {tot} gemeldete Treffer. Vor Aussagen zur Neuheit jeden Datensatz lesen.",
         "Bloc {n} : {tot} résultats déclarés. Lire chaque référence avant de conclure à la nouveauté."),
+    "Run the revised search independently.": (
+        "Execute a busca revisada de forma independente.", "Realice la búsqueda revisada de forma independiente.",
+        "Die geänderte Suche eigenständig durchführen.", "Effectuer la recherche révisée indépendamment."),
+    "Obtain researcher approval for the revised scope and run it as an independent search.": (
+        "Obtenha a aprovação do pesquisador para o novo escopo e execute uma busca independente.",
+        "Obtenga la aprobación del investigador para el nuevo alcance y realice una búsqueda independiente.",
+        "Die Zustimmung der Forschenden zum geänderten Umfang einholen und eine eigenständige Suche durchführen.",
+        "Obtenir l’accord de l’équipe de recherche pour le nouveau périmètre et effectuer une recherche indépendante."),
+    "Archive inventory before block and provider selection. Record counts reflect the selected calls.": (
+        "Inventário dos arquivos antes da seleção por bloco e provedor. As contagens refletem as chamadas selecionadas.",
+        "Inventario de archivos antes de seleccionar bloques y proveedores. Los recuentos reflejan las consultas seleccionadas.",
+        "Archivübersicht vor der Block- und Anbieterauswahl. Die Datensatzzahlen beziehen sich auf die ausgewählten Abfragen.",
+        "Inventaire des archives avant la sélection des blocs et des fournisseurs. Les effectifs correspondent aux appels sélectionnés."),
+    "Archived form context. Applicability to the selected searches is unconfirmed.": (
+        "Contexto do formulário arquivado. Sua aplicação às buscas selecionadas não foi confirmada.",
+        "Contexto del formulario archivado. Su aplicación a las búsquedas seleccionadas no está confirmada.",
+        "Kontext aus dem archivierten Formular. Die Anwendbarkeit auf die ausgewählten Suchen ist unbestätigt.",
+        "Contexte du formulaire archivé. Son applicabilité aux recherches sélectionnées reste à confirmer."),
+    "These export searches cover a different block. Their applicability to the selected rows is unconfirmed.": (
+        "As buscas dessas exportações abrangem outro bloco. Sua aplicação aos registros selecionados não foi confirmada.",
+        "Las búsquedas de estas exportaciones abarcan otro bloque. Su aplicación a los registros seleccionados no está confirmada.",
+        "Die Suchen zu diesen Exporten betreffen einen anderen Block. Ihre Anwendbarkeit auf die ausgewählten Datensätze ist unbestätigt.",
+        "Les recherches de ces exports portent sur un autre bloc. Leur applicabilité aux références sélectionnées reste à confirmer."),
     "Obtain researcher approval before adding databases or expanding the search.": (
         "Obtenha a aprovação do pesquisador antes de adicionar bases ou ampliar a busca.",
         "Obtenga la aprobación del investigador antes de añadir bases o ampliar la búsqueda.",
