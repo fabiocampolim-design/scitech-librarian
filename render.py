@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import unicodedata
 from pathlib import Path
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -448,34 +449,92 @@ def render_html(title: str, nodes: list, lang: str = "en") -> str:
     return "\n".join(out)
 
 
+_URI_SCHEME = re.compile(r"(?<![A-Za-z0-9.+-])[A-Za-z][A-Za-z0-9.+-]*:")
+_QUOTE_END = {"'": "'", '"': '"', "‘": "’", "“": "”", "«": "»", "‹": "›",
+              "»": "«", "›": "‹", "‚": "‘", "„": "“", "「": "」", "『": "』"}
+_GROUP_END = {"(": ")", "[": "]", "{": "}", "<": ">"}
+
+
+def _quoted_uri_end(text, pos, quote):
+    # A potential closing quote can be followed by punctuation and then a
+    # space, the end of the prose, or another quoted reference. More word
+    # characters make the quote part of the URI (as in an author's surname).
+    closing = None
+    while pos < len(text) and not text[pos].isspace():
+        ch = text[pos]
+        if closing is not None:
+            if ch in _QUOTE_END and _URI_SCHEME.match(text, pos + 1):
+                break
+            if unicodedata.category(ch)[0] not in ("P", "S"):
+                closing = None
+        if ch == quote and closing is None:
+            closing = pos
+        pos += 1
+    return closing if closing is not None else pos
+
+
+def _bare_uri(text):
+    # Remove surrounding prose punctuation without dropping balanced path
+    # delimiters or IPv6 authority brackets.
+    excess = {close: text.count(close) - text.count(opening)
+              for opening, close in (("(", ")"), ("[", "]"), ("{", "}"))}
+    stop = len(text)
+    while stop:
+        last = text[stop - 1]
+        if excess.get(last, 0) > 0:
+            excess[last] -= 1
+        elif last not in ".,;:!?":
+            break
+        stop -= 1
+    return text[:stop]
+
+
+def _prose_uris(text):
+    """Yield the span and normalized target of each complete HTTP(S) reference."""
+    cursor = 0
+    while scheme := _URI_SCHEME.search(text, cursor):
+        start = scheme.start()
+        before = text[start - 1] if start else " "
+        quote = _QUOTE_END.get(before)
+        group = _GROUP_END.get(before)
+        end = scheme.end()
+        if quote:
+            end = _quoted_uri_end(text, end, quote)
+        else:
+            depth = 0
+            while end < len(text) and not text[end].isspace():
+                ch = text[end]
+                if ch == group:
+                    if not depth:
+                        break
+                    depth -= 1
+                elif group and ch == before:
+                    depth += 1
+                end += 1
+        # Advance past the outer token before deciding whether it can be
+        # linked. Even invalid references can contain an apparent inner URI.
+        cursor = end
+        raw = text[start:end]
+        if any(ch in raw for ch in '<>"'):
+            continue
+        if quote or group:
+            if text[end:end + 1] != (quote or group):
+                continue
+        elif before.isspace() or unicodedata.category(before) in {"Ps", "Pi", "Pf", "Pd"}:
+            raw = _bare_uri(raw)
+        else:
+            continue
+        target = _http_url(raw)
+        if target:
+            yield start, start + len(raw), target
+
+
 def _inline_links(text, escape, link):
     out = []
     end = 0
-    # Consume a whole scheme-prefixed reference at a prose boundary, including
-    # unsupported schemes. An embedded HTTP query value is part of that reference.
-    candidate = r"""(?<![^\s(\[{'<"])[A-Za-z][A-Za-z0-9.+-]*:[^\s<>"]+"""
-    for match in re.finditer(candidate, text):
-        raw = match[0]
-        single_quoted = match.start() > 0 and text[match.start() - 1] == "'"
-        # Remove excess enclosing delimiters without removing balanced path
-        # delimiters or IPv6 authority brackets. A citation may end in ")]".
-        excess = {close: raw.count(close) - raw.count(opening)
-                  for opening, close in (("(", ")"), ("[", "]"), ("{", "}"))}
-        stop = len(raw)
-        while stop:
-            last = raw[stop - 1]
-            if last == "'" and single_quoted:
-                single_quoted = False
-            elif excess.get(last, 0) > 0:
-                excess[last] -= 1
-            elif last not in ".,;:!?":
-                break
-            stop -= 1
-        raw = raw[:stop]
-        url = _http_url(raw)
-        if url:
-            out.extend((escape(text[end:match.start()]), link(escape(raw), url)))
-            end = match.start() + len(raw)
+    for start, stop, url in _prose_uris(text):
+        out.extend((escape(text[end:start]), link(escape(text[start:stop]), url)))
+        end = stop
     out.append(escape(text[end:]))
     return "".join(out)
 

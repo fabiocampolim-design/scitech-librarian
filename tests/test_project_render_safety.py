@@ -87,6 +87,45 @@ class LiteralRenderingTests(unittest.TestCase):
                                 check=True, capture_output=True, text=True)
         self.check_complete_uri_candidates(result.stdout)
 
+    def test_prose_reference_boundaries_in_html_and_gfm(self):
+        first = "https://example.org/one"
+        second = "https://example.org/two"
+        apostrophe = "https://example.org/alice's-paper"
+        nested = f"ftp://example.org/?next=({second})"
+        cases = [
+            (f"See {apostrophe}.", [apostrophe]),
+            (f"See '{apostrophe}'.", [apostrophe]),
+            (f"See “{nested}”.", []),
+            (f"See «{nested}».", []),
+            (f"Access—{first}.", [first]),
+            (f"Access–{first}.", [first]),
+            (f"See '{first}'/'{second}'.", [first, second]),
+            (f"See ‘{first}’/‘{second}’.", [first, second]),
+            (f"See “{apostrophe}”, then «{second}».", [apostrophe, second]),
+            (f"See “({first})”.", [first]),
+            (f"See [{first}]—see also {second}.", [first, second]),
+            (f"See »{first}«.", [first]),
+            ("See 'https://example.org/'tis'.", ["https://example.org/'tis"]),
+            ("See 'https://example.org/one'/uncertain.", []),
+            (f"See urn:example:({second}).", []),
+            (f'See ftp://example.org/?next="{second}".', []),
+            (f"See {first}?next={second}.", [f"{first}?next={second}"]),
+        ]
+        for prose, hrefs in cases:
+            nodes = [("p", prose, "literal")]
+            documents = {"html": render.render_html("", nodes)}
+            if shutil.which("pandoc"):
+                result = subprocess.run(["pandoc", "-f", "gfm", "-t", "html", "--wrap=none"],
+                                        input=render.render_md("", nodes), check=True,
+                                        capture_output=True, text=True)
+                documents["gfm"] = result.stdout
+            for kind, document in documents.items():
+                with self.subTest(prose=prose, consumer=kind):
+                    parser = Links()
+                    parser.feed(document)
+                    self.assertEqual(parser.urls, hrefs)
+                    self.assertIn(prose, "".join(parser.text))
+
     def test_doi_less_record_keeps_inert_identifier_in_text_and_builtin_companion(self):
         rows = report._rec_rows({}, [{"title": "Synthetic β", "url": "urn:example:item"}])
         text = render.render_txt("", [("table", report.REC_HDR, rows)])
