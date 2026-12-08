@@ -627,12 +627,17 @@ class ReportPopulationTests(unittest.TestCase):
         self.assertNotIn(damaged.name, items["9"] + items["12"])
         self.assertIn("1 run(s) combined", items["12"])
 
-    def damaged_ads_and_healthy_crossref(self):
+    def damaged_ads_and_healthy_crossref(self, *, legacy=False):
         import test_project_retries as fixtures
         archive = fixtures.ProjectRetryTests()
         archive.out = self.root
         healthy = archive.attempt(fixtures.FIRST, {"B": (7, [fixtures.article(1)])}, backend="crossref")
-        damaged = archive.attempt(fixtures.SECOND, {"B": (1, [fixtures.article(2)])}, backend="ads")
+        name = "20260102T120000-archive@lab" if legacy else fixtures.SECOND
+        damaged = archive.attempt(name, {"B": (1, [fixtures.article(2)])}, backend="ads")
+        if legacy:
+            (damaged / "state.json").unlink()
+            (damaged / "meta.json").unlink()
+            self.assertIn(name, [member["id"] for member in project.run_members(self.root)])
         (damaged / "meta.json").write_bytes(b"[")
         return healthy, damaged
 
@@ -659,25 +664,35 @@ class ReportPopulationTests(unittest.TestCase):
         self.assertEqual(scope, [["B", "ads"]] if certified else None)
         self.assertEqual((damaged / "meta.json").read_bytes(), b"[")
 
-    def test_damaged_scope_checks_secondary_providers_from_this_run(self):
-        healthy, damaged = self.damaged_ads_and_healthy_crossref()
+    def check_secondary_provider_scope(self, *, legacy):
+        healthy, damaged = self.damaged_ads_and_healthy_crossref(legacy=legacy)
         ads, = json.loads((damaged / "records/B_ads.json").read_text())
         ads["member"] = damaged.name
         combined = damaged / "all_records.json"
+        similar_member = "earlier-" + damaged.name
         for label, sources, certified in (
                 ("ADS only", [ads], True),
                 ("earlier project discovery", [ads, dict(ads, backend="crossref", member=healthy.name)], True),
+                ("other archive ending in this ID", [ads, dict(ads, backend="crossref", member=similar_member)], True),
                 ("unattributed legacy tag", [ads, dict(ads, found_by=["crossref"])], True),
-                ("same-run secondary source", [ads, dict(ads, backend="crossref")], False)):
+                ("same-run secondary source", [ads, dict(ads, backend="crossref")], False),
+                ("secondary provider containing @", [ads, dict(ads, backend="ads@mirror")], False)):
             with self.subTest(label=label):
                 row, = project.merge(sources)
                 self.assertEqual((row["backend"], row["blocks"]), ("ads", ["B"]))
                 if not certified:
-                    self.assertEqual(row["found_by"], ["ads@" + damaged.name, "crossref@" + damaged.name])
+                    self.assertEqual(row["found_by"],
+                                     ["ads@" + damaged.name, sources[1]["backend"] + "@" + damaged.name])
                 project.write_json(combined, [row])
                 original = combined.read_bytes()
                 self.assert_crossref_draft(healthy, damaged, certified=certified)
                 self.assertEqual(combined.read_bytes(), original)
+
+    def test_damaged_scope_checks_secondary_providers_from_this_run(self):
+        self.check_secondary_provider_scope(legacy=False)
+
+    def test_damaged_legacy_scope_matches_the_complete_member_id(self):
+        self.check_secondary_provider_scope(legacy=True)
 
     def test_undecodable_checkpoint_preserves_draft_and_scope_uncertainty(self):
         healthy, damaged = self.damaged_ads_and_healthy_crossref()

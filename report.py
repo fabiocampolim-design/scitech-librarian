@@ -814,15 +814,15 @@ def _stored_call_scope(run, stems, blocks, backends):
                 and ("block" not in row or isinstance(row["block"], str) and row["block"] in block_names)
                 and ("backend" not in row or isinstance(row["backend"], str) and row["backend"] in backend_names))
 
+    member_suffix = "@" + run.name
     for name in ("junk", "all_records"):
         for row in _json(run / (name + ".json"), []):
             if (not matches(row, blocks, backends)
                     or "blocks" in row and not _scope_names(row["blocks"], blocks, list, complete=False)):
                 return False
-            # Merged source tags identify a provider and member, without a block.
+            # Tags carry no block. Either identifier may contain "@", so match the known member in full.
             for tag in row.get("found_by") or ():
-                provider, separator, member = tag.rpartition("@")
-                if separator and member == run.name and provider not in backends:
+                if tag.endswith(member_suffix) and tag.removesuffix(member_suffix) not in backends:
                     return False
     exports = run / "ris"
     if exports.exists() and any(file.is_symlink() or file.stem not in stems
