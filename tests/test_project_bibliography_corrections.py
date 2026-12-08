@@ -356,6 +356,131 @@ class BibliographyCorrections(unittest.TestCase):
                 self.assertIn("no records", " ".join(diagnostics.output))
                 self.assertEqual((source.get("reported_hits"), source["n_records"]), (kwargs.get("reported_hits"), 0))
 
+    def test_selected_containers_and_issns_travel_together_through_writers(self):
+        first = project.norm_rec({"title": "Work", "doi": "10.1234/w", "journal": "arXiv",
+                                  "container_title": "arXiv", "issn": "0007-1447"})
+        for container in ("Journal", ""):
+            published = project.norm_rec({"title": "Work", "doi": "10.1234/w", "journal": "Journal",
+                                          "container_title": container, "issn": "0959-8138,1756-1833"})
+            for records in ([first, published], [published, first]):
+                merged, = project.merge(records)
+                with self.subTest(container=container, order=records[0]["journal"]):
+                    self.assertEqual(merged.get("container_title", ""), container)
+                    self.assertIn("arXiv", [obs["value"] for obs in merged["bibliography_evidence"]["container_title"]])
+                    for suffix, writer in (("ris", librarian.write_ris), ("bib", librarian.write_bibtex),
+                                           ("csv", librarian.write_csv), ("json", librarian.write_csl)):
+                        path = self.root / ("merged." + suffix)
+                        writer([merged], path)
+                        restored, = project.parse_records(path)
+                        self.assertEqual(restored["journal"], "Journal", suffix)
+                        self.assertEqual(restored.get("container_title", "") or restored["journal"], "Journal", suffix)
+                        self.assertEqual(restored["issns"], ["0959-8138", "1756-1833"], suffix)
+
+    def test_preamble_quoted_delimiter_never_imports_prose_as_a_record(self):
+        for open_, close in (("(", ")"), ("{", "}")):
+            text = f'@preamble{open_}"literal ) @article(fake,title={{Spurious}})"{close}'
+            path = self.root / "preamble.bib"
+            path.write_text(text + "\n@article(real,title={Real})")
+            rows = project.parse_records(path)
+            self.assertEqual([row["title"] for row in rows], ["Real"])
+
+    def test_multiline_ris_labels_and_prose_cannot_create_tags(self):
+        for newline in ("\n", "\r", "\r\n", "\u2028", "\x85"):
+            second = "unparsed" + newline + "TI  - Suffix"
+            row = project.norm_rec({"title": "Original", "issn": ["0959-8138", second],
+                                    "journal": "Venue" + newline + "DO  - counterfeit", "doi": "10.1234/real"})
+            path = self.root / "physical.ris"
+            librarian.write_ris([row], path)
+            with self.subTest(newline=repr(newline)):
+                restored, = project.parse_records(path)
+                self.assertEqual((restored["title"], restored["doi"]), ("Original", "10.1234/real"))
+                self.assertEqual(restored["issns"], ["0959-8138", second])
+                self.assertEqual(restored["journal"], "Venue DO  - counterfeit")
+                lines = path.read_bytes().decode().splitlines()
+                self.assertEqual([line for line in lines if line.startswith("TI  -")], ["TI  - Original"])
+                self.assertEqual([line for line in lines if line.startswith("DO  -")], ["DO  - 10.1234/real"])
+
+    def test_ris_fields_outside_a_record_cannot_supply_the_next_publication(self):
+        for line in ("DA  - 1990", "JF  - Orphan", "ED  - Other", "ER  -", "N1  - librarian:{}"):
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, "TY"):
+                project.parse_ris(line + "\nTY  - JOUR\nTI  - Real\nER  -")
+
+    def test_repeated_ris_dates_keep_every_invalid_observation_alongside_usable_year(self):
+        for usable in ("PY  - 2020", "DA  - 2020/05/01"):
+            path = self.root / "dates.ris"
+            path.write_text("TY  - JOUR\nPY  - 20x0\nY1  - 2021-02-30\n" + usable + "\nTI  - Paper\nER  -")
+            with self.subTest(usable=usable):
+                with self.assertLogs("project", "WARNING") as captured:
+                    source = project.ingest(self.root, [path])
+                row, = json.loads((self.root / "manual" / source["import_id"] / "records.json").read_bytes())
+                self.assertEqual(row["year"], "2020")
+                self.assertEqual(row["invalid_ris_dates"], [{"tag": "PY", "value": "20x0"},
+                                                           {"tag": "Y1", "value": "2021-02-30"}])
+                messages = "\n".join(captured.output)
+                self.assertIn("20x0", messages)
+                self.assertIn("2021-02-30", messages)
+                for suffix, writer in (("ris", librarian.write_ris), ("bib", librarian.write_bibtex),
+                                       ("csv", librarian.write_csv), ("json", librarian.write_csl)):
+                    exported = self.root / ("dates-copy." + suffix)
+                    writer([row], exported)
+                    result, = project.parse_records(exported)
+                    self.assertEqual((result["year"], result.get("invalid_ris_dates")),
+                                     ("2020", row["invalid_ris_dates"]), suffix)
+
+    def test_legacy_falsey_issn_uses_original_scalar_but_current_records_are_strict(self):
+        definition = {"request": {"url": "https://example.invalid/archive"},
+                      "parse": {"total": "count", "items": "works",
+                                "fields": {"title": "title", "issn": "issn"}}}
+        for invalid in (0, False):
+            item = {"title": "Sole paper", "issn": invalid}
+            page = {"page": 1, "reported_hits": 1, "response": {"count": 1, "works": [item]}}
+            old, problem = librarian._legacy_page_rows(page, definition, 1, {})
+            self.assertIsNone(problem)
+            self.assertEqual([(row["title"], row["issn"]) for row in old], [("Sole paper", "")])
+            current, problem = librarian._legacy_page_rows(page, definition, 1, {}, legacy_bibliography=False)
+            self.assertEqual(current, [])
+            self.assertIn("expected ISSN", problem["message"])
+
+    def test_builtin_scopus_uses_supplied_subtype_and_validates_complete_cover_date(self):
+        fields = librarian.DEFAULT_BACKENDS["scopus"]["parse"]["fields"]
+        for supplied, expected in (("2020-06-04", "2020"), ("03/15/2021", "2021"), ("2021-02-30", "")):
+            with self.subTest(supplied=supplied):
+                row = librarian._json_record({"dc:title": "Review", "subtypeDescription": "Review",
+                                              "prism:coverDate": supplied}, fields)
+                self.assertEqual((row.get("publication_type"), row.get("publication_type_raw")),
+                                 ("article-journal", "Review"))
+                self.assertEqual(row["year"], expected)
+                self.assertEqual(row.get("year_raw"), None if expected else supplied)
+        old = dict(fields, year={"path": "prism:coverDate", "first4": True})
+        old.pop("publication_date", None)
+        old.pop("publication_type", None)
+        replay = librarian._json_record({"dc:title": "Review", "subtypeDescription": "Review",
+                                        "prism:coverDate": "2021-02-30"}, old, legacy_bibliography=True)
+        self.assertEqual(replay["year"], "2021")
+        self.assertNotIn("year_raw", replay)
+        self.assertNotIn("publication_type", replay)
+
+    def test_scopus_acquisition_preserves_failed_date_and_supplied_type(self):
+        import os
+        from unittest.mock import patch
+        import test_project_acquisition_corrections as fixtures
+
+        harness = fixtures.Corrections()
+        harness.setUp()
+        self.addCleanup(harness.doCleanups)
+        item = {"dc:title": "Paper", "prism:doi": "10.1234/paper", "subtypeDescription": "Conference Paper",
+                "prism:coverDate": "2021-02-30"}
+        payload = {"search-results": {"opensearch:totalResults": "1", "entry": [item]}}
+        with patch.dict(os.environ, SCOPUS_API_KEY="test-synthetic"), patch.object(librarian, "_json", return_value=payload):
+            code, message = harness.search(harness.root, backend="scopus")
+        self.assertEqual(code, 0, message)
+        run, = (harness.root / "runs").iterdir()
+        row, = json.loads((run / "records/A_scopus.json").read_bytes())
+        self.assertEqual((row["publication_type"], row["publication_type_raw"], row["year"], row["year_raw"]),
+                         ("paper-conference", "Conference Paper", "", "2021-02-30"))
+        self.assertIn("A/scopus: unresolved publication year", (run / "run.log").read_text())
+        self.assertEqual(harness.recover(run)[0], 0)
+
     @unittest.skipUnless(shutil.which("pandoc"), "pandoc bibliography reader unavailable")
     def test_external_biblatex_reader_keeps_doi_url_and_anonymous_key(self):
         row = project.norm_rec({"title": "Study", "doi": "10.1234/a_b",

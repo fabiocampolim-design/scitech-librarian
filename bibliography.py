@@ -22,3 +22,5 @@ issn_values = _source._issn_values
 issn_fields = _source._issn_fields
 issn_problem = _source._issn_problem
 byline = _source._byline
+publication_year = _source._publication_year
+validate_ris_dates = _source._validate_ris_dates

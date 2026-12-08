@@ -16,6 +16,7 @@ does not add empty fields to older records.
 | `publication_type` | Text: `article-journal`, `article`, `book`, `chapter`, `paper-conference`, `proceedings`, `report`, `thesis`, or `document`. Recognized source aliases are normalized; an unfamiliar source label is retained verbatim. |
 | `publication_type_raw` | Original display label for a normalized alias, such as Scopus `Review` or RIS `EJOUR`. |
 | `year_raw` | Unresolved publication date. Manual imports keep the supplied text, or serialized CSL date parts, and log the input file and row. |
+| `invalid_ris_dates` | Ordered observations of nonempty unusable RIS date values. Each item contains the original tag (`PY`, `Y1` or `DA`) and its text `value`. These observations can coexist with a usable publication year. |
 | `issns` | Ordered distinct ISSN labels supplied together by one source, including the first label stored in `issn`. Present when multiple labels were supplied. |
 | `container_title` | Text: a containing book, proceedings volume or other source container. Older `journal` values remain available for compatibility. |
 | `volume`, `issue`, `pages` | Text, preserving labels, supplements, electronic locators, Roman numerals and supplied page-range punctuation. Integer labels are converted to text during normalization. |
@@ -56,7 +57,9 @@ for missing authors to manufacture a match.
   for ordinary entries and the report/thesis number for those types. Nested
   braced text and braced organizational names are supported. Entries can use
   braces or parentheses. Percent-line comments between fields and entries,
-  delimited `@comment` blocks and preambles are skipped. Supported values are
+  delimited `@comment` blocks and single-literal preambles are skipped. A
+  preamble must enclose its entire quoted or braced literal before its closing
+  delimiter. Other preamble expressions produce an import error. Supported values are
   braced or quoted literals and bare nonnegative integers. Expand string macros
   and concatenations to literals before import. Invalid delimiters, repeated
   fields, string declarations and unsupported expressions produce an import error.
@@ -73,14 +76,20 @@ for missing authors to manufacture a match.
   the ordinary tags could lose the distinction. This does not validate ISBN/ISSN
   check digits for matching or establish an edition match. Repeated ISSN tags
   retain source order. Separated paragraphs in `AB`/`N2` survive import and
-  export. Single physical continuation lines are joined with spaces. Full
+  export. Every emitted tag indents its physical continuation lines. Single
+  continuation lines are joined with spaces on import. Multiline ISSN/ISBN
+  labels also carry their exact text in the restricted namespaced note. Full
   journal tags (`JF`, `JO`) take precedence over abbreviated tags (`JA`, `J9`).
-  Nonempty usable year fields are selected in `PY`, `Y1`, `DA` order.
+  The first usable year is selected in `PY`, `Y1`, `DA` priority order,
+  including repeated values of each tag. Each invalid date observation is
+  retained and diagnosed. A tag outside a `TY` through `ER` record produces
+  an import error.
 - CSV reads the optional field names, common aliases such as `booktitle`,
   `document type` and `school`, ordered `editors_json`, and structured-name
   `author_names_json`/`editor_names_json`. Rich CSV exports add
   those columns. Exports append an `abstract` or `issn` column when any row
-  supplies the field. The basic header stays compatible for rows without
+  supplies the field. Rows with unusable RIS date observations also get an
+  ordered JSON column named `invalid_ris_dates_json`. The basic header stays compatible for rows without
   additional metadata. Structured bylines preserve punctuation and “and”.
   Semicolons in plain author/editor cells delimit whole names. Without
   semicolons the legacy “and” separator applies. Spreadsheet applications can
@@ -91,7 +100,8 @@ Manual imports recognize a four-digit year, year-first calendar dates with
 hyphens or slashes, slash-separated day/month dates ending in a four-digit year,
 RIS dates with empty trailing components, and English month names followed by
 a year. CSL date ranges must have valid endpoints in the same year to supply
-one publication year. Unrecognized or invalid dates leave the year empty.
+one publication year. When no usable publication date is available the year
+remains empty.
 An empty recognized export produces a warning and retains its observed row
 count. A database hit count requires a separate observation. A DOI alone can
 identify a usable record.
@@ -100,8 +110,13 @@ A source-supplied ISSN list, comma/semicolon-delimited field, repeated RIS
 tag, or separate CSV ISSN and eISSN columns can supply related labels. The
 first stays in the scalar `issn` for existing readers. Manual import warns
 about malformed labels and check-digit mismatches and preserves the labels.
-Automated runs summarize these diagnostics by block and provider in `run.log`.
+Automated runs summarize these diagnostics and unresolved publication years\nby block and provider in `run.log`.
 Multiple ISBN editions still require the original export.
+
+The built-in Scopus mapping reads `subtypeDescription` and the whole
+`prism:coverDate`. A valid supported date supplies its year and an unusable
+date retains its original text in `year_raw`. Saved provider definitions
+continue to specify the interpretation of their own responses.
 
 Crossref's built-in mapping retains its supplied type, container, volume, issue,
 page, publisher, first ISBN and ordered author/editor name evidence. Crossref
@@ -163,7 +178,9 @@ an import/provider diagnostic rather than an inferred citation field.
 
 ## Merging and old archives
 
-Merging keeps the identifiers associated with the chosen venue. A source's
+Merging keeps the identifiers and export container associated with the chosen
+venue. Selecting a published venue in place of an arXiv label also selects
+the published record's container or falls back to that venue. A source's
 multi-identifier observation remains available in bibliography evidence even
 when a different venue is selected. Conflicting sets stay separate. Venue
 names alone cannot establish that identifiers from different records belong to

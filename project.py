@@ -184,42 +184,9 @@ FIELDS = ("title", "year", "doi", "journal", "authors", "url", "abstract", "cite
 _OA_FIELDS = ("is_oa", "oa_pdf", "oa_url", "oa_version")
 
 
-_MONTHS = "January February March April May June July August September October November December".split()
-_MONTH_NAMES = {label.casefold(): i for i, name in enumerate(_MONTHS, 1) for label in (name, name[:3])}
-
-
-def _publication_year(value):
-    if value is None or value == "":
-        return ""
-    value = str(value).strip()
-    # RIS permits missing month/day components in YYYY/MM/DD/ form.
-    if re.fullmatch(r"[0-9]{4}(?:/[0-9]{1,2}){0,2}/{1,3}", value) and value.count("/") <= 3:
-        value = value.rstrip("/")
-    if re.fullmatch(r"[0-9]{4}", value):
-        return value if int(value) else ""
-    first = re.fullmatch(r"([0-9]{4})([-/])([0-9]{1,2})(?:\2([0-9]{1,2}))?", value)
-    last = re.fullmatch(r"([0-9]{1,2})/([0-9]{1,2})/([0-9]{4})", value)
-    month_name = re.fullmatch(r"([A-Za-z]+)\.?\s+([0-9]{4})", value)
-    if first:
-        year, month, day = first[1], int(first[3]), int(first[4] or 1)
-    elif last:
-        year, month, day = last[3], int(last[1]), int(last[2])
-        if month > 12:
-            month, day = day, month
-    elif month_name and month_name[1].casefold() in _MONTH_NAMES:
-        year, month, day = month_name[2], _MONTH_NAMES[month_name[1].casefold()], 1
-    else:
-        return ""
-    try:
-        date(int(year), month, day)
-    except ValueError:
-        return ""
-    return year
-
-
 def norm_rec(r: dict) -> dict:
     """Coerce anything record-like into the common schema."""
-    from bibliography import byline, issn_fields, metadata
+    from bibliography import byline, issn_fields, metadata, publication_year
     au = r.get("authors") or []
     if isinstance(au, str):
         au = byline(au)
@@ -234,7 +201,7 @@ def norm_rec(r: dict) -> dict:
     if cited is not None and not _nonnegative(cited):
         raise ValueError(f"invalid citation count {cited!r}")
     raw_year = r.get("year")
-    year = _publication_year(raw_year)
+    year = publication_year(raw_year)
     if "issns" in r and not _strings(r["issns"]):
         raise ValueError("expected issns as an array of text labels")
     result = {"title": (r.get("title") or "").strip(), "year": year,
@@ -280,14 +247,16 @@ def _ris_fields(text: str):
 def parse_ris(text: str) -> list[dict]:
     """RIS -> common schema (Zotero, Mendeley, EndNote, Web of Science)."""
     recs, cur, authors, editors = [], {}, [], []
-    from bibliography import issn_values
+    from bibliography import issn_values, publication_year
     in_record = False
     venue_tags = ("JF", "JO", "T2", "BT", "JA", "J9")
     year_tags = ("PY", "Y1", "DA")
-    preferred, extension_fields = {}, {}
+    dates, venues, extension_fields = [], {}, {}
     for tag, val in _ris_fields(text):
+        if not in_record and tag != "TY":
+            raise ValueError(f"RIS tag {tag} outside a record; expected TY")
         if tag == "TY":
-            if in_record or cur or authors:
+            if in_record:
                 raise ValueError("RIS record is missing its ER terminator")
             in_record = True
             cur["publication_type"] = {"JOUR": "article-journal", "JFULL": "article-journal", "EJOUR": "article-journal",
@@ -302,9 +271,11 @@ def parse_ris(text: str) -> list[dict]:
             editors.append(val)
         elif tag in ("TI", "T1"):
             cur["title"] = val
-        elif tag in year_tags or tag in venue_tags:
-            if val and not preferred.get(tag):
-                preferred[tag] = val
+        elif tag in year_tags and val:
+            dates.append((tag, val, publication_year(val)))
+        elif tag in venue_tags:
+            if val:
+                venues.setdefault(tag, val)
             if val and tag in ("T2", "BT"):
                 cur.setdefault("container_title", val)
         elif tag == "DO":
@@ -342,18 +313,26 @@ def parse_ris(text: str) -> list[dict]:
         elif tag == "KW" and val.startswith("block:") and val[6:].strip():
             cur.setdefault("block", val[6:].strip())
         elif tag == "ER":
-            cur["journal"] = next((preferred[tag] for tag in venue_tags if tag in preferred), "")
-            years = [preferred[tag] for tag in year_tags if tag in preferred]
-            cur["year"] = next((value for value in years if _publication_year(value)), next(iter(years), ""))
+            cur["journal"] = next((venues[tag] for tag in venue_tags if tag in venues), "")
+            cur["year"] = next((year for priority in year_tags for tag, _, year in dates
+                                if tag == priority and year), "")
+            invalid = [{"tag": tag, "value": value} for tag, value, year in dates if not year]
+            if invalid and not cur["year"]:
+                cur["year_raw"] = invalid[0]["value"]
             cur.update(extension_fields)
-            preferred, extension_fields = {}, {}
+            if invalid:
+                prior = cur.get("invalid_ris_dates", [])
+                if not isinstance(prior, list):
+                    raise ValueError("invalid RIS date evidence")
+                cur["invalid_ris_dates"] = invalid + prior
+            dates, venues, extension_fields = [], {}, {}
             cur["authors"] = authors
             if editors:
                 cur["editors"] = editors
             recs.append(norm_rec(cur))
             cur, authors, editors = {}, [], []
             in_record = False
-    if in_record or cur or authors or preferred or extension_fields:
+    if in_record:
         raise ValueError("RIS record is missing its ER terminator")
     if text.strip() and not recs:
         raise ValueError("no recognizable RIS records")
@@ -420,7 +399,17 @@ def _bib_entries(text):
         kind, opening = entry.groups()
         kind = kind.lower()
         close = "}" if opening == "{" else ")"
-        if kind in ("comment", "preamble"):
+        if kind == "preamble":
+            i = _BIB_SPACE.match(text, entry.end()).end()
+            if i >= len(text) or text[i] not in ('"', "{"):
+                raise ValueError("unsupported BibTeX preamble; expected a quoted or braced literal")
+            _, i = _bib_delimited(text, i)
+            i = _BIB_SPACE.match(text, i).end()
+            if i >= len(text) or text[i] != close:
+                raise ValueError("expected closing delimiter after BibTeX preamble literal")
+            i += 1
+            continue
+        if kind == "comment":
             _, i = _bib_delimited(text, entry.end() - 1)
             continue
         if kind == "string":
@@ -530,7 +519,7 @@ def parse_bibtex(text: str) -> list[dict]:
                 row[field] = f["librarian_" + field]
         if raw.get("editor"):
             row["editors"] = _bib_people(raw["editor"])
-        for field in ("author_names", "editor_names"):
+        for field in ("author_names", "editor_names", "invalid_ris_dates"):
             if f.get("librarian_" + field):
                 row[field] = json.loads(f["librarian_" + field])
         if kind in ("phdthesis", "mastersthesis") and not row.get("genre"):
@@ -546,6 +535,7 @@ _CSV_ALIASES = {"title": ("title", "article title", "document title", "ti"),
                 "authors": ("authors", "author", "au", "author full names"),
                 "authors_json": ("authors_json",),
                 "editors": ("editors", "editor"), "editors_json": ("editors_json",),
+                "invalid_ris_dates_json": ("invalid_ris_dates_json",),
                 "author_names_json": ("author_names_json",), "editor_names_json": ("editor_names_json",),
                 "publication_type": ("publication_type", "document type", "type"),
                 "publication_type_raw": ("publication_type_raw",), "year_raw": ("year_raw",),
@@ -585,7 +575,7 @@ def _csv_record(row, pick, line):
             if not _strings(names):
                 raise ValueError(f"expected an array of names in {column} on CSV line {line}")
             fields[field] = names
-    for field in ("author_names", "editor_names"):
+    for field in ("author_names", "editor_names", "invalid_ris_dates"):
         column = field + "_json"
         if column in fields:
             value = fields.pop(column)
@@ -680,12 +670,13 @@ def _csl_record(r):
     issued = r.get("issued") or {}
     parts = issued.get("date-parts") or []
     if parts:
+        from bibliography import publication_year
         years = []
         if isinstance(parts, list) and len(parts) <= 2:
             for endpoint in parts:
                 if not isinstance(endpoint, list) or not 1 <= len(endpoint) <= 3:
                     break
-                years.append(_publication_year("-".join(map(str, endpoint))))
+                years.append(publication_year("-".join(map(str, endpoint))))
         if years and len(years) == len(parts) and years[0] and all(year == years[0] for year in years):
             out["year"] = years[0]
         else:
@@ -978,7 +969,11 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
             if not parsed:
                 log.warning("%s contains no records. See the source manifest for any observed database count.", f.name)
             for number, row in enumerate(parsed, 1):
-                if row.get("year_raw"):
+                if row.get("invalid_ris_dates"):
+                    for item in row["invalid_ris_dates"]:
+                        log.warning("%s row %d: unusable RIS publication year in %s: %r.",
+                                    f.name, number, item["tag"], item["value"])
+                elif row.get("year_raw"):
                     log.warning("%s row %d: unresolved publication year retained in year_raw.", f.name, number)
                 for label in row.get("issns") or ([row["issn"]] if row.get("issn") else []):
                     problem = issn_problem(label)
@@ -1152,7 +1147,7 @@ def read_json(path: Path, default, *, required=False, provider_records=False):
 
 
 def _validate_records(records, path, *, provider_records=False):
-    from bibliography import TEXT_FIELDS, NAME_FIELDS, validate_conflicts, validate_names
+    from bibliography import TEXT_FIELDS, NAME_FIELDS, validate_conflicts, validate_names, validate_ris_dates
     for row, r in enumerate(records, 1):
         if not isinstance(r, dict):
             raise ValueError(f"{path}: expected a record object at row {row}")
@@ -1165,6 +1160,8 @@ def _validate_records(records, path, *, provider_records=False):
                 raise ValueError(f"{path}: invalid {field} at row {row}")
         if r.get("issns") and r["issns"][0] != r.get("issn"):
             raise ValueError(f"{path}: primary issn disagrees with issns at row {row}")
+        if "invalid_ris_dates" in r:
+            validate_ris_dates(r["invalid_ris_dates"])
         for field, names in zip(NAME_FIELDS, ("authors", "editors")):
             if field in r:
                 try:
@@ -1828,7 +1825,17 @@ def _merge_venue(chosen, other, legacy):
         chosen["journal"] = candidate
         chosen["issn"] = other.get("issn", "")
         chosen.pop("issns", None)
+        chosen.pop("container_title", None)
     elif venue != candidate:
+        return
+    container, incoming = chosen.get("container_title"), other.get("container_title")
+    if container and incoming and container != incoming:
+        return
+    if not container and incoming:
+        if chosen.get("issn") and other.get("issn") != chosen["issn"]:
+            return
+        chosen["container_title"] = incoming
+    if container and not incoming and (other.get("journal") or "") != container:
         return
     if not chosen.get("issn") and other.get("issn"):
         chosen["issn"] = other["issn"]
@@ -1899,7 +1906,7 @@ def merge(records: list[dict], *, record_key=rec_key, legacy_bibliography=False)
             _merge_venue(c, r, legacy_bibliography)
             for f in ("doi", "url", "year", "title", "authors", *bibliography_fields):
                 if not c.get(f) and r.get(f):
-                    if f == "issns":  # _merge_venue requires direct venue evidence.
+                    if f == "issns" or (f == "container_title" and not legacy_bibliography):
                         continue
                     if f == "publication_type_raw" and r.get("publication_type") != c.get("publication_type"):
                         continue
