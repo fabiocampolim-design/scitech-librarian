@@ -4,6 +4,8 @@ All notable changes to scitech-librarian. Dates are release dates.
 
 ## Unreleased
 
+- BibTeX imports normalize Windows and legacy Mac line endings while preserving paragraph breaks, literal backslashes and archived original bytes.
+
 - Semantic Scholar requests share a local-user queue across endpoints, threads and processes, waiting 1.1 seconds after completion. HTTP retries use capped exponential delays and honor `Retry-After`; interrupted or invalid timing state blocks further calls until reviewed.
 - Journal-metrics lookups try other source-supported ISSNs after an empty response or HTTP 404, retaining failures and stopping on other errors.
 - Linked retries that enrich a paper’s metadata preserve its earlier screening, study and duplicate decisions. Conflicting matches stay separate.

@@ -361,6 +361,8 @@ def _bib_people(value):
 def parse_bibtex(text: str) -> list[dict]:
     """BibTeX -> common schema. Handles braces/quotes, nested braces one deep,
     'and'-separated authors, doi/url/abstract/journal/booktitle/year."""
+    # Decode physical text lines consistently; the import keeps its original bytes.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     recs = []
     for kind, body in _bib_entries(text):
         if kind in ("comment", "string", "preamble"):

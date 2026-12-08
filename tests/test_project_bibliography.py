@@ -285,6 +285,32 @@ class BibliographyTests(unittest.TestCase):
         restored, = project.parse_records(path)
         self.assertEqual(restored["abstract"], "First {line}.\n\nSecond \\textbackslash{} & ^ line.")
 
+    def test_bibtex_physical_newlines_normalize_without_changing_archived_input(self):
+        path = self.directory / "physical-newlines.bib"
+        record = project.norm_rec({"title": "A {chapter}", "publication_type": "chapter",
+                                   "authors": ["Jones, A"], "editors": ["Lee, Mei"], "year": "2024",
+                                   "journal": "Collection", "container_title": "Collection", "volume": "II",
+                                   "issue": "Supplement A", "pages": "e12--e19", "publisher": "A & B Press",
+                                   "isbn": "978-1", "issn": "1234-5678", "institution": "Institute",
+                                   "genre": "Memo", "number": "R-4", "doi": "10.1234/newlines",
+                                   "url": "https://example.org/paper",
+                                   "abstract": "First {line}.\n\nSecond \\textbackslash{} & ^ line."})
+        librarian.write_bibtex([record], path)
+        text = path.read_text(encoding="utf-8")
+        for ending in ("\r\n", "\r"):
+            with self.subTest(ending=repr(ending)):
+                data = text.replace("\n", ending).encode("utf-8")
+                path.write_bytes(data)
+                restored, = project.parse_records(path)
+                for field, expected in record.items():
+                    self.assertEqual(restored.get(field), expected, field)
+                out = self.directory / ("crlf" if ending == "\r\n" else "cr")
+                source = project.ingest(out, [path], who="Reviewer", reason="Import physical newlines")
+                archive = out / "manual" / source["import_id"]
+                self.assertEqual((archive / source["inputs"][0]["path"]).read_bytes(), data)
+                archived, = project.member_records(project.members(out)[0])
+                self.assertEqual(archived["abstract"], "First {line}.\n\nSecond \\textbackslash{} & ^ line.")
+
     def test_bibtex_external_escaped_brace_does_not_swallow_the_next_entry(self):
         records = project.parse_bibtex(r'''@book{one,title={Left \{ brace},publisher={Press}}
             @book{two,title={Right \} brace},publisher={Second Press}}''')

@@ -32,7 +32,7 @@ class ImportIntegrityTests(unittest.TestCase):
         source.write_text("TY  - JOUR\nTI  - Fixture\nDO  - 10.1234/original\nER  -\n")
         imported = project.ingest(self.out, [source], method="database", reported_hits=17)
         member, = project.members(self.out)
-        parsed = member["path"] / "records.json"
+        parsed = (member["path"] / "records.json").resolve()
         rows = project.read_json(parsed, [])
         rows[0]["doi"] = "10.1234/altered"
         project.write_json(parsed, rows)

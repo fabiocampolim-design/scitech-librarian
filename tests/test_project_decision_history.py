@@ -142,12 +142,13 @@ class DecisionHistoryTests(unittest.TestCase):
         atomic = audit._atomic
 
         def interrupted(path, data):
-            if path == target:
+            if path == target.resolve():
                 raise OSError("interrupted before publication")
             atomic(path, data)
 
-        with patch.object(audit, "_atomic", side_effect=interrupted), self.assertRaises(OSError):
-            audit.versioned_write(self.study, target, {"old": 1}, "metrics", "Ben", "Refresh")
+        with patch.object(audit, "_atomic", side_effect=interrupted):
+            with self.assertRaisesRegex(OSError, "interrupted before publication"):
+                audit.versioned_write(self.study, target, {"old": 1}, "metrics", "Ben", "Refresh")
         pending, = [e for e in self.history() if e["who"] == "Ben"]
         self.assertEqual(pending["status"], "unchanged; publication unknown")
         audit.versioned_write(self.study, target, {"old": 2}, "metrics", "Ana", "Updated values")
