@@ -304,6 +304,18 @@ class ProjectRetryTests(unittest.TestCase):
         save(self.out / "project.json", {"exclude": [parent_id]})
         self.assertEqual(self.numbers(report.load_project(self.out, until="2026-02-01")), (5, 2, 2, 0))
 
+    def test_clean_zero_retry_with_legacy_parent_beyond_calendar_cutoff(self):
+        parent = self.attempt(SECOND, {"Q": (0, [])}, partial=True)
+        child = self.attempt(FIRST, {"Q": (0, [])}, parent=SECOND, root=SECOND)
+        save(parent / "errors.json", {"Q": {"openalex": {"kind": "count_mismatch"}}})
+        for run in (parent, child):
+            meta = json.loads((run / "meta.json").read_bytes())
+            save(run / "meta.json", dict(meta, counts_only=True, acquisition={}))
+        self.assertEqual(report.stats(report.load_project(self.out))["db_to_screen"], 0)
+        data = report.load_project(self.out, until="2026-01-01")
+        self.assertEqual([(m["id"], m["retry_root"]) for m in data["members"]], [(FIRST, SECOND)])
+        self.assertEqual(report.stats(data)["db_to_screen"], 0)
+
     def test_out_of_day_retry_comparison_requires_a_verified_formal_link(self):
         parent_id = FIRST.replace("20260101T120000", "20260202T003000")
         child_id = SECOND.replace("20260102T120000", "20260201T235900")

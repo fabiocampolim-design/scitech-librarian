@@ -239,6 +239,42 @@ class PdfDownloadTests(unittest.TestCase):
             self.assertNotIn("transfer-private", published)
             self.assertNotIn("transfer-fragment", published)
 
+    def test_pdf_attribution_keeps_internal_apostrophe_runs_in_one_url(self):
+        closed = self.add(dict(record(), is_oa=False, oa_pdf=""))
+        source_file = self.out / "manual" / closed["import_id"] / "records.json"
+        source_bytes = source_file.read_bytes()
+        path = "https://paper.invalid/d''Angelo/reader'''s-copy"
+        url = path + "?edition=private-edition#private-section"
+        who = "O'Brien at " + url
+        reason = "Use '" + url + "' for review"
+        expected = ("O'Brien at " + path + "?[redacted]", "Use '" + path + "?[redacted]' for review")
+
+        result = subprocess.run([sys.executable, "-I", str(ROOT / "project.py"), "download-pdfs",
+                                 "--outdir", str(self.out), "--who", who, "--reason", reason],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest, = self.out.glob("pdfs/downloads/*/state.json")
+        cli = json.loads(manifest.read_bytes())
+        self.assertEqual(cli["summary"]["selected"], 0)
+        with self.subTest(surface="zero-transfer CLI"):
+            self.assertEqual((cli["who"], cli["reason"]), expected)
+            logs = [p.read_text(encoding="utf-8") for p in self.out.glob("logs/project*.log")]
+            self.assertTrue(any(expected[1] in log for log in logs))
+            for content in [*logs, result.stdout, result.stderr]:
+                self.assertNotIn("private-edition", content)
+                self.assertNotIn("private-section", content)
+
+        self.add(record("10.5555/transfer"))
+        with patch.object(pdf_downloads, "_open", return_value=Response()):
+            state = pdf_downloads.download(self.out, who=who, reason=reason)
+        self.assertEqual(state["summary"]["downloaded"], 1)
+        history = project.history_entries(self.out, project.load_project(self.out), {})
+        events = [e for e in history if e["action"].startswith("pdf_")]
+        self.assertEqual({e["action"] for e in events}, {"pdf_transfer", "pdf_download", "pdf_download_checkpoint"})
+        for item in [state, *events]:
+            self.assertEqual((item["who"], item["reason"]), expected)
+        self.assertEqual(source_file.read_bytes(), source_bytes)
+
     def test_merged_retry_preserves_first_parents_prior_title_privacy(self):
         capability = "fixture-previous-link-value"
         first = dict(record("10.5555/a"), title="Study " + capability)

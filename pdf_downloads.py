@@ -50,7 +50,8 @@ def _sanitized(value, known_urls=()):
     secrets = set()
     title_secrets = set()
     raw_title_values = set()
-    pattern = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://(?:[^\s<>\"']|'(?=[^\s<>\"']))+")
+    # Apostrophes are legal inside a URI. Leave trailing prose quotes outside it.
+    pattern = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"]*[^\s<>\"']")
     def inspect(item, field=""):
         if isinstance(item, dict):
             for key, child in item.items():

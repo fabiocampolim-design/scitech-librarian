@@ -340,6 +340,36 @@ class AcquisitionTests(unittest.TestCase):
             self.assertEqual(report.stats(data)["db_to_screen"], expected)
             self.assertIn(run.name, " ".join(report.diagnostics(data)))
 
+    def test_damaged_retry_error_map_cannot_certify_an_empty_probe(self):
+        args = self.args + ["--counts-only"]
+        sample = {"response": {"numFound": 0, "docs": [{"title": ["Sample"]}]}}
+        status, console = self.search([sample], args)
+        self.assertEqual(status, 1, console)
+        parent, = (self.out / "runs").iterdir()
+        status, console = self.search([sample], args + ["--retry-of", parent.name])
+        self.assertEqual(status, 1, console)
+        child, = set((self.out / "runs").iterdir()) - {parent}
+        self.assertEqual(read(child / "pages/A_ads/000001.json")["response"], sample)
+        self.assertEqual(read(child / "meta.json")["acquisition"]["A"]["ads"]["stop_reason"], "incomplete")
+        direct = report.load_run(child)
+        direct.pop("nonempty_or_unknown_probes")
+        direct["errors"] = {}
+        with self.subTest(view="direct model with surviving call outcome"):
+            self.assertIsNone(report.stats(direct)["db_to_screen"])
+
+        (child / "errors.json").write_bytes(b"{")
+        empty = {"response": {"numFound": 0, "docs": []}}
+        for retry_of, expected in ((None, None), (parent.name, None), (child.name, 0)):
+            if retry_of:
+                status, console = self.search([empty], args + ["--retry-of", retry_of])
+                self.assertEqual(status, 0, console)
+            with self.subTest(retry_of=retry_of):
+                data = report.load_project(self.out)
+                flow = report.prisma_numbers(data, report.stats(data))
+                self.assertEqual((flow["identified"], flow["db_acquired"], flow["db_unique"]), (0, 0, 0))
+                self.assertEqual(flow["to_screen"], expected)
+                self.assertIn("errors.json", " ".join(report.diagnostics(data)))
+
     def test_empty_scopus_result_marker_is_not_a_returned_record(self):
         args = [("scopus" if arg == "ads" else arg) for arg in self.args]
         empty = {"search-results": {"opensearch:totalResults": "0",

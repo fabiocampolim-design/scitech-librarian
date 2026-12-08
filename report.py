@@ -442,11 +442,25 @@ def _count_mismatch(error):
     return error.get("kind") == "count_mismatch" or bool(error.get("coverage_mismatch"))
 
 
-def _run_probes(meta, counts, errors):
+def _completed_zero_probe(meta, block, backend, error, state):
+    """Check a reported zero against the outcome of that counts-only call."""
+    if error is not None:
+        return False
+    call = meta.get("acquisition", {}).get(block, {}).get(backend)
+    if call is None:
+        # Older archives can lack per-call outcomes and even a final state.
+        status = state or meta.get("status")
+        return status in (None, "complete") and not meta.get("interrupted")
+    return (call.get("stop_reason") == "counts_only"
+            and all(type(call.get(k)) is int and call[k] == 0 for k in ("reported_hits", "retrieved", "retained")))
+
+
+def _run_probes(meta, counts, errors, state=None):
     if not meta.get("counts_only"):
         return set()
     return {(block, backend) for block, calls in counts.items() for backend, value in calls.items()
-            if _int(value) != 0 or _count_mismatch(errors.get(block, {}).get(backend, {}))}
+            if _int(value) != 0 or not _completed_zero_probe(
+                meta, block, backend, errors.get(block, {}).get(backend), state)}
 
 
 def load_run(run: Path, *, with_context=True) -> dict:
@@ -517,7 +531,7 @@ def load_run(run: Path, *, with_context=True) -> dict:
     for r in uniq:
         r.setdefault("found_by", [r.get("backend", "?")])
     return {"run": run, "stamp": meta.get("run_id") or meta.get("stamp") or run.name, "meta": meta,
-            "nonempty_or_unknown_probes": _run_probes(meta, counts, errors),
+            "nonempty_or_unknown_probes": _run_probes(meta, counts, errors, state.get("status")),
             "counts": counts, "errors": errors, "state": state.get("status"), "oa": _run_oa(run, meta), "queries": queries, "blocks": blocks,
             "block_names": block_names, "backends": backends,
             "unique": uniq, "raw": raw, "junk": junk, "prisma": prisma,
@@ -1226,7 +1240,7 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
                 comparison_paths.add(m["path"])
     retry_conflicts, retry_surpluses = {}, {}
     counts_only_searches, nonempty_or_unknown_probes = set(), set()
-    contradicted_probes, resolved_probes = defaultdict(set), defaultdict(set)
+    uncertain_probes, resolved_probes = defaultdict(set), defaultdict(set)
     retry_acquired, credited_slots, estimated_calls = Counter(), set(), set()
     order = {m["path"]: index for index, m in enumerate(archive)}
     backends, cfg = [], {}
@@ -1338,18 +1352,17 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
                 call = (search, original, b)
                 observations[call][m["id"]] = _int(v)
                 if meta.get("counts_only") and _int(v) == 0:
-                    if _count_mismatch(e or {}):
-                        contradicted_probes[call].add(m["id"])
-                    elif e is None:
-                        # Only a successful zero in the verified retry chain resolves
-                        # an ancestor's contradictory sample. Siblings remain independent.
+                    if "errors" in m.get("damage", {}) or not _completed_zero_probe(meta, original, b, e, m["state"]):
+                        uncertain_probes[call].add(m["id"])
+                    else:
+                        # A completed zero settles uncertainty only along its verified ancestry.
                         attempt = m
                         while attempt.get("retry_root"):
                             parent = attempt["meta"]["retry_of"]
-                            if parent in resolved_probes[call]:
+                            attempt = earlier_attempts.get(parent)
+                            if attempt is None or parent in resolved_probes[call]:
                                 break
                             resolved_probes[call].add(parent)
-                            attempt = earlier_attempts[parent]
                 if meta.get("acquisition", {}).get(original, {}).get(b, {}).get("hit_count_kind") == "estimate":
                     estimated_calls.add(call)
                 totals = m["counts"].setdefault(n, {})
@@ -1377,7 +1390,7 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
         else:
             value = next((v for v in values.values() if v is not None), None)
         call = (search, original, b)
-        if search in counts_only_searches and (value != 0 or contradicted_probes[call] - resolved_probes[call]):
+        if search in counts_only_searches and (value != 0 or uncertain_probes[call] - resolved_probes[call]):
             nonempty_or_unknown_probes.add((n, b))
         if value is not None:
             known_counts[n][b] += value
@@ -2066,7 +2079,7 @@ def stats(d: dict) -> dict:
                                         or d.get("manual_surpluses") or any(_selected_retry_surpluses(d))) else None)
     probes = d.get("nonempty_or_unknown_probes")
     if probes is None:
-        probes = _run_probes(d["meta"], counts, d.get("errors", {}))
+        probes = _run_probes(d["meta"], counts, d.get("errors", {}), d.get("state"))
     unresolved_probe = any(block in selected_blocks and backend in backends for block, backend in probes)
     result["db_to_screen"] = None if unresolved_probe else result["db_unique"]
     result["n_displayed"] = len(d["unique"])
