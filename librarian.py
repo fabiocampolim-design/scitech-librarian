@@ -1196,7 +1196,9 @@ _PATH_SEG = re.compile(r"([^.\[\]|]+)|\[(\d*)\]")
 
 def _extract(obj, path: str, *, keep_empty_list=False):
     """Dotted-path extractor: dots descend, [0] indexes, [] maps, a|b tries
-    alternatives left to right and returns the first non-empty result."""
+    alternatives left to right and returns the first non-empty result.
+    Item paths can retain an actual empty list if every alternative is empty."""
+    empty = None
     for alt in path.split("|"):
         cur, mapped = obj, False
         for m in _PATH_SEG.finditer(alt.strip()):
@@ -1213,14 +1215,16 @@ def _extract(obj, path: str, *, keep_empty_list=False):
                 except IndexError:
                     return None
             if mapped:
-                cur = [step(o) for o in (cur or [])]
+                cur = [step(o) for o in cur] if cur is not None else None
             elif key is None and idx == "":
                 cur, mapped = step(cur), True
             else:
                 cur = step(cur)
-        if cur not in (None, "", [], {}) or (keep_empty_list and isinstance(cur, list)):
+        if cur not in (None, "", [], {}):
             return cur
-    return None
+        if keep_empty_list and isinstance(cur, list):
+            empty = cur
+    return empty
 
 
 TRANSFORMS = {
@@ -2519,8 +2523,29 @@ def _comparison_requests(run):
     return requests
 
 
+def _comparison_purpose(run):
+    purposes = []
+    for name in ("state.json", "meta.json"):
+        try:
+            data = json.loads((run / name).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        if "exploratory" in data:
+            if type(data["exploratory"]) is not bool:
+                return None
+            purposes.append(data["exploratory"])
+    return purposes[0] if purposes and len(set(purposes)) == 1 else None
+
+
 def comparable_history(run, history, queries, exploratory):
     """Compare only queries with the same evidenced request and formal/pilot scope."""
+    purpose = _comparison_purpose(run)
+    if purpose is None or exploratory is not None and exploratory is not purpose:
+        return []
     current = _comparison_requests(run)
     archives = {}
     result = []
@@ -2532,9 +2557,7 @@ def comparable_history(run, history, queries, exploratory):
         if ident not in archives:
             try:
                 saved = json.loads((previous / "queries.json").read_text(encoding="utf-8"))
-                meta_path = previous / "meta.json"
-                meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
-                compatible = isinstance(meta, dict) and meta.get("exploratory", False) is exploratory
+                compatible = _comparison_purpose(previous) is purpose
                 archives[ident] = (saved, _comparison_requests(previous)) if compatible and isinstance(saved, dict) else ({}, {})
             except (OSError, ValueError):
                 archives[ident] = {}, {}
@@ -2849,7 +2872,43 @@ def _recover_run(outdir, args, project):
         return _publish_or_report(run)
 
 
-def _recovery_oa(run, state, previous, rows, terminal):
+def _prior_oa_observations(run, targets, files, saved_rows):
+    """The first protocol-1 writer committed whole record files before its OA summary."""
+    observations = {}
+    cache = None
+    last_changed = None
+    for stem, group in files.items():
+        persisted = saved_rows[stem]
+        for original, saved in zip(group, persisted):
+            if _page_digest(original) == _page_digest(saved):
+                continue
+            if original["block"] not in targets or len(group) != len(persisted):
+                raise ValueError(f"{stem}: unexpected record change before OA summary")
+            if cache is None:
+                cache = read_oa_cache(run.parent.parent / "unpaywall_cache.json")
+            doi = doi_key(original.get("doi"))
+            observation = {k: v for k, v in cache.get(doi, {}).items() if k in _OA_FIELDS}
+            if (not doi or not observation or any(not isinstance(v, str) for k, v in observation.items() if k != "is_oa")
+                    or _page_digest(dict(original, **observation)) != _page_digest(saved)):
+                raise ValueError(f"{stem}: retained record disagrees with its DOI cache")
+            observations[doi] = observation
+            last_changed = stem
+    if last_changed:
+        # The old writer replaced full files in acquisition order. Later files
+        # may still be unchanged, even if they repeat an already observed DOI.
+        for stem, group in files.items():
+            for index, original in enumerate(group):
+                observation = observations.get(doi_key(original.get("doi")))
+                if original["block"] in targets and observation:
+                    expected = dict(original, **observation)
+                    if index >= len(saved_rows[stem]) or _page_digest(saved_rows[stem][index]) != _page_digest(expected):
+                        raise ValueError(f"{stem}: inconsistent prior OA file write")
+            if stem == last_changed:
+                break
+    return observations
+
+
+def _recovery_oa(run, state, previous, files, saved_rows, terminal):
     path = run / "oa.json"
     if not state["pdfs"]:
         if path.exists():
@@ -2860,11 +2919,15 @@ def _recovery_oa(run, state, previous, rows, terminal):
     if (not isinstance(targets, list) or not targets or set(targets) - set(state["blocks"])
             or len(set(targets)) != len(targets)):
         raise ValueError("missing or invalid OA target scope")
-    pool = {doi_key(r["doi"]) for r in rows if r.get("doi") and r["block"] in targets}
+    pool = {doi_key(r["doi"]) for group in files.values() for r in group if r.get("doi") and r["block"] in targets}
     if saved is None:
-        summary = {"blocks": targets, "dois": len(pool), "open": 0, "resolved": 0, "observations": {},
-                   "unresolved": {doi: {"kind": "interrupted", "code": None} for doi in sorted(pool)}}
-        return summary, set(targets), {}, False
+        observations = {}
+        if state.get("writer_protocol") == 1 and "last_started" not in state and not previous:
+            observations = _prior_oa_observations(run, targets, files, saved_rows)
+        summary = {"blocks": targets, "dois": len(pool), "open": sum(v["is_oa"] for v in observations.values()),
+                   "resolved": len(observations), "observations": observations,
+                   "unresolved": {doi: {"kind": "interrupted", "code": None} for doi in sorted(pool - observations.keys())}}
+        return summary, set(targets), observations, False
 
     unresolved, missing = saved.get("unresolved"), saved.get("not_found", {})
     if (saved.get("blocks") != targets or not isinstance(unresolved, dict) or not isinstance(missing, dict)
@@ -2893,21 +2956,29 @@ def _recovery_oa(run, state, previous, rows, terminal):
     return saved, set(targets), observations, legacy
 
 
-def _verify_posthoc_oa(run, differences):
-    """Trace each terminal projection to its acquisition contents through verified OA-only writes."""
-    try:
-        import librarian_audit as audit
-    except ImportError as exc:
-        raise ValueError("Independent OA enrichment requires its audit evidence") from exc
+def _verify_posthoc_oa(run, projections):
+    """Verify every current OA projection against acquisition and all completed writes to that target."""
     root = run.parent.parent
-    cache = read_oa_cache(root / "unpaywall_cache.json")
-    receipts = defaultdict(list)
-    for event in audit.stored_events(root, groups=("events",)):
-        evidence = event.get("evidence")
-        if (event["action"] == "oa_enrichment" and event.get("status") in (None, "applied")
-                and isinstance(evidence, dict) and evidence.get("member") == run.name
-                and evidence.get("provider") == "Unpaywall"):
-            receipts[event["target"], event["after"]].append(event)
+    receipts = defaultdict(dict)
+    if (root / "audit" / "events").is_dir():
+        try:
+            import librarian_audit as audit
+        except ImportError as exc:
+            raise ValueError("Independent OA enrichment requires its audit evidence") from exc
+        for event in audit.stored_events(root, groups=("events",)):
+            target = event["target"]
+            if (event["action"] != "oa_enrichment" or target not in projections
+                    or event.get("status") not in (None, "applied")):
+                continue
+            evidence = event.get("evidence")
+            after = event["after"]
+            if (not isinstance(evidence, dict) or evidence.get("member") != run.name
+                    or evidence.get("provider") != "Unpaywall" or not isinstance(after, str)
+                    or after in receipts[target]):
+                raise ValueError(f"{target}: unsupported or ambiguous OA enrichment")
+            receipts[target][after] = event["before"]
+    cache = read_oa_cache(root / "unpaywall_cache.json") if receipts else {}
+    observations = {}
 
     def blob(key):
         if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
@@ -2923,16 +2994,17 @@ def _verify_posthoc_oa(run, differences):
             raise ValueError(f"{path}: invalid OA evidence")
         return rows
 
-    for path, expected in differences:
-        target = path.relative_to(root).as_posix()
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        seen = set()
-        while digest not in seen:
-            seen.add(digest)
-            edges = receipts[target, digest]
-            if len(edges) != 1:
-                raise ValueError(f"{target}: unsupported or ambiguous OA enrichment")
-            prior = edges[0]["before"]
+    for target, (expected, current) in projections.items():
+        chain = receipts.get(target)
+        if not chain:
+            if _page_digest(expected) != _page_digest(current):
+                raise ValueError(f"{target}: changes lack completed OA enrichment evidence")
+            continue
+        digest = hashlib.sha256((root / target).read_bytes()).hexdigest()
+        while chain:
+            if digest not in chain:
+                raise ValueError(f"{target}: current version disagrees with completed OA receipts")
+            prior = chain.pop(digest)
             before, after = blob(prior), blob(digest)
             if len(before) != len(after):
                 raise ValueError(f"{target}: OA receipt changed the number of records")
@@ -2947,11 +3019,20 @@ def _verify_posthoc_oa(run, differences):
                 if (any(not isinstance(v, str) for k, v in fields.items() if k != "is_oa")
                         or _page_digest(dict(old, **fields)) != _page_digest(new)):
                     raise ValueError(f"{target}: OA receipt disagrees with its DOI or cache")
-            if _page_digest(before) == _page_digest(expected):
-                break
+                observations[key] = fields
             digest = prior
-        else:
-            raise ValueError(f"{target}: cyclic OA receipts")
+        if _page_digest(before) != _page_digest(expected):
+            raise ValueError(f"{target}: OA receipt chain disagrees with acquisition")
+
+    # oa_pass enriches every eligible occurrence and the combined bibliography.
+    # A crash between versioned writes can leave one target on an older snapshot.
+    if observations:
+        for target, (expected, current) in projections.items():
+            for original, saved in zip(expected, current):
+                observation = observations.get(doi_key(original.get("doi")))
+                if (observation and "is_oa" not in original
+                        and _page_digest(dict(original, **observation)) != _page_digest(saved)):
+                    raise ValueError(f"{target}: incomplete post-hoc OA enrichment")
 
 
 def _validate_recovery_meta(run, state, meta, terminal):
@@ -3096,8 +3177,8 @@ def _finalize_recovery(run, state, project, who, reason, confirmed):
     if confirmed and not any((run / "pages").glob("*/*.json")) and not had_errors:
         raise ValueError("no legacy page or failed-call evidence to validate")
     rows = [r for group in files.values() for r in group]
-    oa, targets, observations, old_oa_order = _recovery_oa(run, state, previous, rows, terminal)
-    differences = []
+    oa, targets, observations, old_oa_order = _recovery_oa(run, state, previous, files, saved_rows, terminal)
+    projections = {}
     for stem, group in files.items():
         for index, observed in enumerate(group):
             key = doi_key(observed.get("doi"))
@@ -3110,17 +3191,17 @@ def _finalize_recovery(run, state, project, who, reason, confirmed):
             if old is None and old_oa_order and enrichment:
                 raise ValueError(f"{stem}: missing record for legacy OA summary")
             observed.update(enrichment or {})
-        if terminal and _page_digest(saved_rows[stem]) != _page_digest(group):
-            differences.append((run / "records" / (stem + ".json"), group))
+        if terminal:
+            projections[f"runs/{run.name}/records/{stem}.json"] = group, saved_rows[stem]
     unique = _unique_records(rows, run, started, project)
     if terminal or (run / "all_records.json").exists():
         combined = run / "all_records.json"
-        if _page_digest(_recovery_json(combined, list)) != _page_digest(unique):
-            if not terminal:
-                raise ValueError("combined records disagree with archived occurrences")
-            differences.append((combined, unique))
-    if differences:
-        _verify_posthoc_oa(run, differences)
+        saved_combined = _recovery_json(combined, list)
+        if terminal:
+            projections[f"runs/{run.name}/all_records.json"] = unique, saved_combined
+            _verify_posthoc_oa(run, projections)
+        elif _page_digest(saved_combined) != _page_digest(unique):
+            raise ValueError("combined records disagree with archived occurrences")
     manifest = {stem + ".json": len(group) for stem, group in files.items()}
     if previous.get("status") == "complete" and (any(errors.values()) or oa and oa.get("unresolved")):
         raise ValueError("completed metadata disagrees with failed call evidence")

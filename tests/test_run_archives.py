@@ -185,6 +185,10 @@ class ArchiveReaderTests(Fixture):
         for archive in (data["run"], self.out / "runs" / self.legacy):
             dump(archive / "queries.json", {"A": {"x": "same query"}})
             dump(archive / "backends.json", {"x": {"request": {"url": "https://fixture.invalid/search", "params": {"q": "{q}"}}}})
+        self.assertEqual(report._drift(report.load_run(data["run"])), [])  # Purpose is still unknown.
+        dump(self.out / "runs" / self.legacy / "meta.json", {"exploratory": False})
+        current_meta = data["run"] / "meta.json"
+        dump(current_meta, dict(read(current_meta), exploratory=False))
         self.assertEqual(report._drift(report.load_run(data["run"])), [("A", 1, 99, self.legacy)])
         report.write_reports(data["run"], "full", ["md"])
         md = (data["run"] / "report.md").read_text(encoding="utf-8")

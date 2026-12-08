@@ -47,7 +47,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -1769,7 +1769,15 @@ def oa_pass(outdir: Path, member_ids=None, log: logging.Logger | None = None, *,
             audit.versioned_write(outdir, path, value, "oa_enrichment", who, reason, indent=indent,
                                   evidence={"provider": "Unpaywall", "member": m["id"]})
 
-        with file_lock(manifest if manual else m["path"] / "all_records.json"):
+        with ExitStack() as locks:
+            if not manual:
+                # Serialize with recovery before taking the projection or cache lock.
+                writer_lock = m["path"] / "writer.lock"
+                if writer_lock.is_symlink():
+                    raise ValueError(f"{writer_lock}: linked writer lock")
+                if writer_lock.is_file():
+                    locks.enter_context(file_lock(writer_lock))
+            locks.enter_context(file_lock(manifest if manual else m["path"] / "all_records.json"))
             if manual:
                 recs, _ = _read_manual_records(m)
                 if "pending_oa_records_sha256" in m["source"]:

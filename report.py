@@ -1781,7 +1781,7 @@ def _complete_total(provider_counts):
 def _comparison_history(d):
     if "_comparison_history" not in d:
         d["_comparison_history"] = (_lib.comparable_history(Path(d["run"]), d["history"], d.get("queries", {}),
-                                                           (d.get("meta") or {}).get("exploratory", False))
+                                                           (d.get("meta") or {}).get("exploratory"))
                                     if _lib and d.get("run") and not d.get("project") else [])
     return d["_comparison_history"]
 
