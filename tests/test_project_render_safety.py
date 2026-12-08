@@ -63,6 +63,30 @@ class LiteralRenderingTests(unittest.TestCase):
                      "https://example.org/label (www.example.org)", "Authors: editor@example.org."):
             self.assertIn(text, "".join(parser.text))
 
+    def check_complete_uri_candidates(self, document):
+        parser = Links()
+        parser.feed(document)
+        self.assertEqual(parser.urls, ["https://example.org/alice's-paper", "https://example.org/index"])
+        visible = "".join(parser.text)
+        self.assertIn("See 'https://example.org/alice's-paper'.", visible)
+        self.assertIn("See ftp://example.org/?next=https://example.org/paper.", visible)
+        self.assertIn("See urn:example:https://example.org/nested.", visible)
+
+    candidate_prose = [("p", "See 'https://example.org/alice's-paper'.", "literal"),
+                       ("p", "See ftp://example.org/?next=https://example.org/paper.", "literal"),
+                       ("p", "See urn:example:https://example.org/nested.", "literal"),
+                       ("p", "See <https://example.org/index>.", "literal")]
+
+    def test_html_links_only_complete_uri_candidates(self):
+        self.check_complete_uri_candidates(render.render_html("", self.candidate_prose))
+
+    @unittest.skipUnless(shutil.which("pandoc"), "optional Markdown consumer")
+    def test_gfm_links_only_complete_uri_candidates(self):
+        result = subprocess.run(["pandoc", "-f", "gfm", "-t", "html"],
+                                input=render.render_md("", self.candidate_prose),
+                                check=True, capture_output=True, text=True)
+        self.check_complete_uri_candidates(result.stdout)
+
     def test_doi_less_record_keeps_inert_identifier_in_text_and_builtin_companion(self):
         rows = report._rec_rows({}, [{"title": "Synthetic β", "url": "urn:example:item"}])
         text = render.render_txt("", [("table", report.REC_HDR, rows)])

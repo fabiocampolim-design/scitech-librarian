@@ -278,7 +278,7 @@ def _http_url(value):
                 or re.search(r"[\s\\{}<>]", parts.netloc)):
             return None
         # Keep IPv6 brackets in the authority, but encode delimiters in paths.
-        safe = "/:?&=;,+@!%~-"
+        safe = "/:?&=;,+@!'%~-"
         return urlunsplit((parts.scheme, quote(parts.netloc, safe="[]:.@-%"),
                            quote(parts.path, safe=safe), quote(parts.query, safe=safe),
                            quote(parts.fragment, safe=safe)))
@@ -451,8 +451,12 @@ def render_html(title: str, nodes: list, lang: str = "en") -> str:
 def _inline_links(text, escape, link):
     out = []
     end = 0
-    for match in re.finditer(r"""https?://[^\s<>"']+""", text, re.IGNORECASE):
+    # Consume a whole scheme-prefixed reference at a prose boundary, including
+    # unsupported schemes. An embedded HTTP query value is part of that reference.
+    candidate = r"""(?<![^\s(\[{'<"])[A-Za-z][A-Za-z0-9.+-]*:[^\s<>"]+"""
+    for match in re.finditer(candidate, text):
         raw = match[0]
+        single_quoted = match.start() > 0 and text[match.start() - 1] == "'"
         # Remove excess enclosing delimiters without removing balanced path
         # delimiters or IPv6 authority brackets. A citation may end in ")]".
         excess = {close: raw.count(close) - raw.count(opening)
@@ -460,7 +464,9 @@ def _inline_links(text, escape, link):
         stop = len(raw)
         while stop:
             last = raw[stop - 1]
-            if excess.get(last, 0) > 0:
+            if last == "'" and single_quoted:
+                single_quoted = False
+            elif excess.get(last, 0) > 0:
                 excess[last] -= 1
             elif last not in ".,;:!?":
                 break
