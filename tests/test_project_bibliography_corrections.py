@@ -376,6 +376,39 @@ class BibliographyCorrections(unittest.TestCase):
                         self.assertEqual(restored.get("container_title", "") or restored["journal"], "Journal", suffix)
                         self.assertEqual(restored["issns"], ["0959-8138", "1756-1833"], suffix)
 
+    def test_csl_container_requires_the_complete_selected_issn_observation(self):
+        primary = "0959-8138"
+        first = [primary, "1756-1833"]
+        second = [primary, "0007-1447"]
+        cases = [
+            (first, second, "Periodical", "0959-8138, 1756-1833"),
+            (first, [primary], "Periodical", "0959-8138, 1756-1833"),
+            (first, [], "Periodical", "0959-8138, 1756-1833"),
+            ([], second, "Series B", "0959-8138, 0007-1447"),
+            ([primary], second, "Series B", "0959-8138, 0007-1447"),
+            (first, first, "Series B", "0959-8138, 1756-1833"),
+        ]
+        for a_ids, b_ids, venue, issn in cases:
+            with self.subTest(a_ids=a_ids, b_ids=b_ids):
+                rows = [project.norm_rec({"title": "Work", "doi": "10.1234/w", "journal": "Periodical",
+                                          "issn": labels, "container_title": container, "backend": source})
+                        for labels, container, source in ((a_ids, "", "A"), (b_ids, "Series B", "B"))]
+                merged, = project.merge(rows)
+                path = self.root / "citation.json"
+                librarian.write_csl([merged], path)
+                citation, = json.loads(path.read_bytes())
+                self.assertEqual((citation["container-title"], citation["ISSN"]), (venue, issn))
+                if a_ids == first and b_ids == second:
+                    self.assertEqual(merged["bibliography_conflicts"]["issns"],
+                                     [{"source": "A@?", "value": first}, {"source": "B@?", "value": second}])
+                    self.assertEqual(merged["bibliography_evidence"]["container_title"],
+                                     [{"source": "B@?", "value": "Series B"}])
+                reverse, = project.merge(reversed(rows))
+                librarian.write_csl([reverse], path)
+                citation, = json.loads(path.read_bytes())
+                self.assertEqual(citation["container-title"], "Series B")
+                self.assertEqual(citation.get("ISSN", ""), ", ".join(b_ids))
+
     def test_preamble_quoted_delimiter_never_imports_prose_as_a_record(self):
         for open_, close in (("(", ")"), ("{", "}")):
             text = f'@preamble{open_}"literal ) @article(fake,title={{Spurious}})"{close}'

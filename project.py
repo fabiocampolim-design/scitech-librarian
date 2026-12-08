@@ -1834,6 +1834,10 @@ def _merge_venue(chosen, other, legacy):
     if not container and incoming:
         if chosen.get("issn") and other.get("issn") != chosen["issn"]:
             return
+        # Changing the effective export container must retain direct support for
+        # every selected identifier, including the secondary identifiers.
+        if incoming != venue and chosen.get("issns") and chosen["issns"] != other.get("issns"):
+            return
         chosen["container_title"] = incoming
     if container and not incoming and (other.get("journal") or "") != container:
         return
