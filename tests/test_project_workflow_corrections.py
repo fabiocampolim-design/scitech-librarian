@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Offline regression cases for acquisition credentials and post-search workflows."""
 import copy
+import hashlib
 import io
 import json
 import os
@@ -12,10 +13,12 @@ import threading
 import time
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request
+from urllib.response import addinfourl
 
 import test_project_pdfs as fixtures
 import doi_verification
@@ -133,6 +136,227 @@ class WorkflowTests(unittest.TestCase):
         self.assertIs(opened.call_args.kwargs["allow_local_network"], True)
         self.assertEqual((retried["allow_local_network"], retried["summary"]["downloaded"]), (True, 1))
 
+    def test_independent_downloads_survive_a_damaged_transfer_receipt(self):
+        for damage in ("syntax", "checksum", "identity", "file evidence"):
+            with self.subTest(damage=damage):
+                self.out = self.root / damage
+                self.add(fixtures.record(), fixtures.record("10.5555/two"), fixtures.record("10.5555/three"))
+                save = pdfs._save
+                def interrupt(outdir, folder, state, known_urls):
+                    if any(r["status"] == "prepared" for r in state["records"]):
+                        raise KeyboardInterrupt
+                    save(outdir, folder, state, known_urls)
+                with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", side_effect=lambda *a, **k: fixtures.Response()):
+                    valid = pdfs.download(self.out, keys=["10.5555/three"])
+                    with patch.object(pdfs, "_save", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+                        pdfs.download(self.out, keys=["10.5555/one"])
+                receipt, = [p for p in (self.out / "pdfs/downloads").glob("*/.parts/*.part.json")
+                            if p.parent.parent.name != valid["id"]]
+                relative = receipt.relative_to(self.out).as_posix()
+                staged = receipt.with_suffix("")
+                value = json.loads(receipt.read_bytes())
+                if damage == "syntax":
+                    receipt.write_bytes(b"{")
+                elif damage == "checksum":
+                    receipt.write_bytes(receipt.read_bytes() + b" ")
+                else:
+                    if damage == "identity":
+                        value["key"] = "10.5555/else"
+                    else:
+                        del value["file"]["sha256"]
+                    pdfs.audit.versioned_write(self.out, receipt, value, "pdf_transfer", "Tester", "Fixture")
+                before = receipt.read_bytes(), staged.read_bytes()
+                with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", side_effect=lambda *a, **k: fixtures.Response()) as get:
+                    state = pdfs.download(self.out)
+                persisted = json.loads((self.out / "pdfs/downloads" / state["id"] / "state.json").read_bytes())
+                self.assertEqual((get.call_count, persisted["summary"]["downloaded"], persisted["summary"]["cached"]), (2, 2, 1))
+                self.assertEqual(persisted["status"], "complete")
+                self.assertTrue(any(relative in note and "receipt" in note for note in persisted["diagnostics"]))
+                self.assertEqual((receipt.read_bytes(), staged.read_bytes()), before)
+
+    def test_capability_in_title_is_masked_in_download_evidence(self):
+        token = "synthetic-download-capability-8901"
+        title = "Part 1 of a pdf study " + token
+        url = "https://example.invalid/paper?type=pdf&download=1&resource=" + token
+        member = self.add(dict(fixtures.record(), title=title, oa_pdf=url))
+        with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", return_value=fixtures.Response()):
+            state = pdfs.download(self.out)
+        persisted = json.loads((self.out / "pdfs/downloads" / state["id"] / "state.json").read_bytes())
+        self.assertEqual(persisted["records"][0]["title"], "Part 1 of a pdf study [redacted]")
+        self.assertNotIn(token, json.dumps(state))
+        receipts = [e for e in pdfs.audit.stored_events(self.out) if e["action"] in {"pdf_download_checkpoint", "pdf_transfer"}]
+        self.assertTrue(receipts)
+        for event in receipts:
+            self.assertNotIn(token, json.dumps(event))
+            self.assertNotIn(token.encode(), (self.out / "audit/blobs" / event["after"]).read_bytes())
+        canonical, = json.loads((self.out / "manual" / member / "records.json").read_bytes())
+        self.assertEqual((canonical["title"], canonical["oa_pdf"]), (title, url))
+
+    def test_title_based_record_identity_is_safe_and_resolvable_for_pdf_retries(self):
+        token = "sEnSiTiVe-MixedCase-fixture"
+        row = dict(fixtures.record(), doi="", title="Ancient pottery " + token,
+                   oa_pdf="https://example.invalid/paper?resource=" + token)
+        member = self.add(row)
+        canonical = project.rec_key(row)
+        opaque = "pdf-record:" + hashlib.sha256(canonical.encode()).hexdigest()
+        with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", side_effect=OSError("offline")):
+            first = pdfs.download(self.out, keys=[canonical])
+        self.assertEqual(first["records"][0]["key"], opaque)
+        with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", return_value=fixtures.Response()):
+            second = pdfs.retry(self.out, first["id"])
+        with patch.object(pdfs, "_open", side_effect=AssertionError("verified file fetched again")):
+            third = pdfs.download(self.out, keys=[opaque])
+        self.assertEqual((second["summary"]["downloaded"], third["summary"]["cached"]), (1, 1))
+        self.assertEqual(third["records"][0]["key"], opaque)
+        for p in (self.out / "pdfs/downloads").rglob("*.json"):
+            self.assertNotIn(token.casefold().encode(), p.read_bytes().lower())
+        for event in pdfs.audit.stored_events(self.out):
+            if event["action"] in {"pdf_download_checkpoint", "pdf_transfer"}:
+                self.assertNotIn(token.encode(), (self.out / "audit/blobs" / event["after"]).read_bytes())
+        saved, = json.loads((self.out / "manual" / member / "records.json").read_bytes())
+        self.assertEqual(project.rec_key(saved), canonical)
+
+    def test_old_cache_proof_resolves_to_new_ref_without_rewriting_legacy_evidence(self):
+        token = "CaseSensitive-fixture-value"
+        row = dict(fixtures.record(), doi="", title="Brief " + token, oa_pdf="https://example.invalid/paper?t=" + token)
+        self.add(row)
+        canonical = project.rec_key(row)
+        opaque = project.pdf_reference(canonical)
+        with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", return_value=fixtures.Response()):
+            current = pdfs.download(self.out)
+        path = self.out / "pdfs/downloads" / current["id"] / "state.json"
+        legacy = json.loads(path.read_bytes())
+        legacy.pop("pdf_reference_version")
+        archived = legacy["records"][0]
+        archived.pop("key_encoding")
+        archived.update(key=canonical, aliases=[canonical], title=row["title"])
+        pdfs.audit.versioned_write(self.out, path, legacy, "pdf_download_checkpoint", "Tester", "Legacy fixture")
+        original = path.read_bytes()
+        with patch.object(pdfs, "_open", side_effect=AssertionError("legacy cache proof must suffice")):
+            recovered = pdfs.download(self.out, keys=[opaque])
+        self.assertEqual(recovered["summary"]["cached"], 1)
+        self.assertEqual(recovered["records"][0]["file"]["path"], archived["file"]["path"])
+        self.assertEqual(recovered["records"][0]["key"], opaque)
+        self.assertNotIn(token.casefold(), json.dumps(recovered).casefold())
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_retry_with_unavailable_legacy_source_does_not_recopy_sensitive_title_identity(self):
+        token = "Known-LegacyCapability"
+        row = dict(fixtures.record(), doi="", title="Paper " + token, oa_pdf="https://example.invalid/?access=" + token)
+        member = self.add(row)
+        canonical = project.rec_key(row)
+        with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", side_effect=OSError("offline")):
+            current = pdfs.download(self.out)
+        path = self.out / "pdfs/downloads" / current["id"] / "state.json"
+        legacy = json.loads(path.read_bytes())
+        legacy.pop("pdf_reference_version")
+        archived = legacy["records"][0]
+        archived.pop("key_encoding")
+        archived.update(key=canonical, aliases=[canonical], title=row["title"])
+        pdfs.audit.versioned_write(self.out, path, legacy, "pdf_download_checkpoint", "Tester", "Legacy fixture")
+        settings = project.load_project(self.out)
+        settings["exclude"] = ["manual/" + member]
+        project.write_json(self.out / "project.json", settings)
+        with patch.object(pdfs, "_open", side_effect=AssertionError("source excluded")):
+            retried = pdfs.retry(self.out, current["id"])
+        self.assertEqual((retried["status"], retried["records"][0]["key"]), ("partial", project.pdf_reference(canonical)))
+        self.assertNotIn(token.casefold(), json.dumps(retried).casefold())
+
+    def test_retry_keeps_prior_privacy_when_a_saved_oa_link_changes(self):
+        token = "previous-fixture-capability"
+        row = dict(fixtures.record(), doi="", title="Case " + token, oa_pdf="https://example.invalid/p?k=" + token)
+        first_member = self.add(row)
+        other_member = self.add(dict(row, oa_pdf="https://example.invalid/new"))
+        with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", side_effect=OSError("offline")):
+            failed = pdfs.download(self.out, member_ids=[first_member, other_member])
+        settings = project.load_project(self.out)
+        settings["exclude"] = ["manual/" + first_member]
+        project.write_json(self.out / "project.json", settings)
+        with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", return_value=fixtures.Response()):
+            fixed = pdfs.retry(self.out, failed["id"])
+        self.assertEqual(fixed["summary"]["downloaded"], 1)
+        self.assertEqual(fixed["records"][0]["key"], project.pdf_reference(project.rec_key(row)))
+        for p in (self.out / "pdfs/downloads" / fixed["id"]).rglob("*.json"):
+            self.assertNotIn(token.encode(), p.read_bytes())
+        with patch.object(pdfs, "_open", side_effect=AssertionError("verified reused stage fetched twice")):
+            repeated = pdfs.retry(self.out, fixed["id"])
+        self.assertEqual((repeated["status"], repeated["retry_targets"]), ("complete", 0))
+
+    def test_sensitive_alias_and_skipped_key_do_not_disclose_title_values(self):
+        token = "sYnTheTiC-CatalogueLink"
+        hidden = dict(fixtures.record(), title="Paper " + token, doi="",
+                      oa_pdf="https://example.invalid/?resource=" + token)
+        bare_key = project.rec_key(hidden)
+        self.add(fixtures.record(), hidden)
+        argv = ["project.py", "confirm-duplicate", "10.5555/one", bare_key, "--who", "Tester",
+                "--reason", "Same paper", "--outdir", str(self.out)]
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()):
+            self.assertEqual(project.main(), 0)
+        with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", return_value=fixtures.Response()):
+            state = pdfs.download(self.out)
+        entry, = state["records"]
+        self.assertEqual(entry["key"], "10.5555/one")
+        self.assertNotIn(token.casefold(), json.dumps(entry).casefold())
+        self.assertIn("pdf-record:" + hashlib.sha256(bare_key.encode()).hexdigest(), entry["aliases"])
+
+        self.out = self.root / "unknown"
+        del hidden["is_oa"]
+        self.add(hidden)
+        no_oa = pdfs.download(self.out)
+        self.assertEqual(no_oa["skipped"][0]["reason"], "unknown_oa")
+        self.assertNotIn(token.casefold(), json.dumps(no_oa).casefold())
+
+    def test_pdf_log_uses_resolvable_refs_for_supplied_keys(self):
+        token = "fixture-case-sensitive-capability"
+        row = dict(fixtures.record(), doi="", title="Paper " + token, oa_pdf="https://example.invalid/?key=" + token)
+        self.add(row)
+        canonical = project.rec_key(row)
+        argv = ["project.py", "download-pdfs", "--keys=" + canonical, "--outdir", str(self.out)]
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), patch.object(pdfs.time, "sleep"), \
+                patch.object(pdfs, "_open", return_value=fixtures.Response()):
+            self.assertEqual(project.main(), 0)
+        reference = project.pdf_reference(canonical)
+        invalid = "pdf-record:" + "ab12" * 16
+        for key, code in ((reference, 0), (invalid, 2)):
+            argv = ["project.py", "download-pdfs", "--k", key, "--outdir", str(self.out)]
+            with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), \
+                    patch.object(pdfs, "_open", side_effect=AssertionError("unexpected fetch")):
+                self.assertEqual(project.main(), code)
+        logs = "".join(path.read_text() for path in (self.out / "logs").glob("project_*.log"))
+        self.assertIn("--keys=[PDF selector]", logs)
+        self.assertIn("unknown record keys", logs)
+        self.assertNotIn(token, logs)
+        self.assertNotIn(invalid, logs)
+        self.assertNotIn(project.pdf_reference(reference), logs)
+        self.assertIn(reference, logs)
+
+    def test_opaque_selection_rejects_ambiguous_and_missing_operands(self):
+        row = fixtures.record()
+        reference = "pdf-record:" + hashlib.sha256(row["doi"].encode()).hexdigest()
+        self.add(row, dict(fixtures.record(), doi=reference, title="Independent record"))
+        for operand, expected in ((reference, "ambiguous"), ("pdf-record:" + "0" * 64, "unknown")):
+            with self.subTest(operand=operand), self.assertRaisesRegex(ValueError, expected):
+                pdfs.download(self.out, keys=[operand])
+        self.assertFalse((self.out / "pdfs/downloads").exists())
+
+    def test_literal_archived_key_with_pdf_prefix_is_not_a_trusted_projection(self):
+        token = "abcdef0123456789"
+        original = "pdf-record:" + token * 4
+        self.add(dict(fixtures.record(), doi=original, oa_pdf="https://example.invalid/p?token=" + token))
+        with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", return_value=fixtures.Response()):
+            state = pdfs.download(self.out)
+        entry, = state["records"]
+        self.assertEqual(entry["key"], project.pdf_reference(original))
+        self.assertEqual(entry["aliases"], [project.pdf_reference(original)])
+
+    def test_only_known_public_selector_values_are_exempt_from_title_masking(self):
+        token = "example-private-view-value-1592"
+        url = "https://example.invalid/paper?type=" + token + "&download=1&grant=q7"
+        self.add(dict(fixtures.record(), title="Part 1 pdf " + token + " reference-q7tail", oa_pdf=url))
+        with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", return_value=fixtures.Response()):
+            state = pdfs.download(self.out)
+        self.assertEqual(state["records"][0]["title"], "Part 1 pdf [redacted] reference-[redacted]tail")
+
     def test_oa_validates_all_operands_before_lookup_and_accepts_portable_pilot(self):
         member = self.add(fixtures.record(), exploratory=True)
         with patch.object(lib, "unpaywall_cached", return_value={}) as get:
@@ -221,6 +445,41 @@ class TransportTests(unittest.TestCase):
             with self.assertRaisesRegex(lib.BackendError, "credential-host"):
                 lib.compile_backends({"fixture": definition})["fixture"][0]("word", 1)
             get.assert_not_called()
+
+    def test_contact_only_configured_api_follows_clean_cross_origin_redirect(self):
+        seen = []
+        def transport(handler, request):
+            seen.append((request.full_url, dict(request.header_items())))
+            response_headers = Message()
+            if len(seen) == 1:
+                status, body = 302, b""
+                response_headers["Location"] = "https://mirror.invalid/papers"
+            else:
+                status, body = 200, b'{"message":{"total-results":0,"items":[]}}'
+            reply = addinfourl(io.BytesIO(body), response_headers, request.full_url, status)
+            reply.msg = "fixture"
+            return reply
+        contact = "fixture@example.invalid"
+        definition = self.provider("https://api.crossref.org/works")
+        with patch.dict(os.environ, CROSSREF_CONTACT_EMAIL=contact), patch.object(lib.urllib.request.HTTPSHandler, "https_open", transport):
+            total, rows = lib.compile_backends({"fixture": definition})["fixture"][0]("word", 1)
+        self.assertEqual((total, rows), (0, []))
+        first, redirected = seen
+        self.assertEqual(parse_qs(urlsplit(first[0]).query)["mailto"], [contact])
+        self.assertIn(contact, first[1]["User-agent"])
+        self.assertEqual(redirected[0], "https://mirror.invalid/papers")
+        self.assertNotIn(contact, json.dumps(redirected))
+
+    def test_contact_only_redirect_with_source_address_in_target_stays_private(self):
+        # A provider-proposed Location can explicitly repeat the initial contact.
+        # Exercise the request handler in memory; no destination is opened.
+        def response(request, **kwargs):
+            candidate = "https://mirror.invalid/papers?source=fixture%40example.invalid"
+            lib._ProviderRedirectHandler().redirect_request(request, io.BytesIO(), 302, "Found", {}, candidate)
+            return io.BytesIO(b"{}")
+        with patch.object(lib, "_open_http", side_effect=response):
+            with self.assertRaisesRegex(lib.BackendError, "contact"):
+                lib._get("https://api.crossref.org/works?mailto=fixture%40example.invalid", tries=1)
 
     def test_env_bound_extra_header_is_not_redirectable(self):
         definition = self.provider("https://api.elsevier.com/fixture")

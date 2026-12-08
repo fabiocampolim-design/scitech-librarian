@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 import hashlib
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 import ipaddress
+import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -17,7 +19,7 @@ import socket
 import threading
 import time
 from urllib.error import HTTPError
-from urllib.parse import unquote, urlsplit, urlunsplit, urljoin, parse_qsl
+from urllib.parse import quote, quote_plus, unquote, urlsplit, urlunsplit, urljoin, parse_qsl
 from urllib.request import Request, HTTPHandler, HTTPSHandler, HTTPRedirectHandler, ProxyHandler, build_opener
 import uuid
 
@@ -34,9 +36,19 @@ _HEADERS = {"User-Agent": f"scitech-librarian/{lib.VERSION}",
             "Accept": "application/pdf", "Accept-Encoding": "identity"}
 
 
-def _sanitized(value):
+def _public_pdf_selector(name, value):
+    # Preserve common presentation flags in a copied title only when both the
+    # parameter name and its public value are recognized. A different parameter
+    # carrying the same value can still identify it as sensitive.
+    name, value = name.casefold(), value.casefold()
+    return (name in {"type", "format"} and value in {"pdf", "application/pdf"}
+            or name == "download" and value in {"0", "1", "true", "false"})
+
+
+def _sanitized(value, known_urls=()):
     """URL hashes preserve exact identity; logs keep no capabilities or userinfo."""
     secrets = set()
+    title_secrets = set()
     pattern = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"']+")
     def inspect(item, field=""):
         if isinstance(item, dict):
@@ -49,11 +61,33 @@ def _sanitized(value):
             for url in ([item] if field in _URL_FIELDS else pattern.findall(item)):
                 try:
                     p = urlsplit(url)
-                    secrets.update(v for _, v in parse_qsl(p.query) if v)
-                    secrets.update(v for v in (p.username, p.password, p.fragment) if v)
+                    for name, part in parse_qsl(p.query):
+                        if not part:
+                            continue
+                        secrets.add(part)
+                        if not _public_pdf_selector(name, part):
+                            title_secrets.add(part)
+                    identity = {v for v in (p.username, p.password, p.fragment) if v}
+                    secrets.update(identity)
+                    title_secrets.update(identity)
                 except ValueError:
                     pass
     inspect(value)
+    for url in known_urls:
+        inspect(url, "url")
+    # Match longest first in one pass, even for short capabilities embedded
+    # in words. The published record key still resolves the original title.
+    title_values = {variant for v in title_secrets for variant in (v, quote(v, safe=""), quote_plus(v))}
+    # Project bibliography keys case-fold and collapse whitespace in bylines
+    # and titles. Use precisely that normalization for matching identity copies.
+    normalized = {" ".join(v.casefold().split()) for v in title_values}
+    key_values = {v for v in title_values | normalized if v}
+    key_values.update(json.dumps(v, ensure_ascii=False)[1:-1] for v in normalized if v)
+    key_pattern = None
+    if key_values:
+        key_pattern = re.compile("|".join(re.escape(v) for v in sorted(key_values, key=len, reverse=True)))
+    title_values.add("[redacted]")
+    title_pattern = re.compile("|".join(re.escape(v) for v in sorted(title_values, key=len, reverse=True)))
     def safe_url(url):
         try:
             p = urlsplit(url)
@@ -70,16 +104,30 @@ def _sanitized(value):
             return "[invalid-link]"
     def scrub(item, field=""):
         if isinstance(item, dict):
-            return {k: scrub(v, k) for k, v in item.items()}
+            safe = {k: scrub(v, k) for k, v in item.items() if k != "_prior_private_aliases"}
+            if item.get("_prior_private_aliases"):
+                for index, alias in enumerate(item["aliases"]):
+                    ref = project.pdf_reference(alias)
+                    if ref in item["_prior_private_aliases"]:
+                        safe["aliases"][index] = ref
+            if item.get("key_encoding") == "sha256":
+                safe["key"] = item["key"]
+            elif "key" in item and safe["key"] != item["key"]:
+                safe["key_encoding"] = "sha256"
+            return safe
         if isinstance(item, list):
             return [scrub(child, field) for child in item]
         if isinstance(item, str):
-            if field in {"key", "aliases", "members", "id", "retry_of", "sha256", "url_sha256",
+            if field in {"key", "aliases"}:
+                return project.pdf_reference(item) if key_pattern and key_pattern.search(item) else item
+            if field in {"members", "id", "retry_of", "sha256", "url_sha256",
                          "path", "temporary", "receipt", "download_id", "manifest"}:
                 return item
             if field in _URL_FIELDS:
                 return safe_url(item)
             text = pattern.sub(lambda m: safe_url(m[0]), item)
+            if field == "title":
+                return title_pattern.sub("[redacted]", text)
             if field in {"error", "publication_error", "diagnostics", "reason", "who", "content_type"}:
                 return lib._redact(text, secrets, prose=True)
             return text
@@ -93,6 +141,38 @@ def _now():
 
 def _sha(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _record_digest(entry):
+    """The filename identity is always SHA-256 of the original project key."""
+    key = entry.get("key")
+    if not isinstance(key, str):
+        raise ValueError("missing PDF record key")
+    if "key_encoding" not in entry:
+        return _sha(key)
+    prefix, _, digest = key.partition(":")
+    if entry["key_encoding"] == "sha256" and prefix == "pdf-record" and _SHA.fullmatch(digest):
+        return digest
+    raise ValueError("invalid PDF record reference")
+
+
+def _resolve_keys(rows, operands):
+    """Match exact or digest references to real canonical/alias keys in this selection."""
+    index = {}
+    for key, row in rows.items():
+        for alias in row["aliases"]:
+            for reference in (alias, project.pdf_reference(alias)):
+                index.setdefault(reference, set()).add(key)
+    selected = []
+    for operand in operands:
+        matches = index.get(operand, set())
+        if len(matches) != 1:
+            issue = "ambiguous" if matches else "unknown"
+            raise ValueError(f"{issue} record keys in selected members")
+        selected.append(next(iter(matches)))
+    logging.getLogger("project").debug("Verified PDF key selectors in supplied order: %s",
+                                       " ".join(project.pdf_reference(key) for key in selected))
+    return set(selected)
 
 
 def _path(outdir, relative):
@@ -370,7 +450,7 @@ def _file_path(outdir, entry):
             or not _SHA.fullmatch(file["sha256"]) or type(file.get("size")) is not int or file["size"] < 1
             or not isinstance(file.get("url_sha256"), str) or not _SHA.fullmatch(file["url_sha256"])):
         raise ValueError("invalid PDF file evidence")
-    expected = f"pdfs/files/{_sha(entry['key'])}-{file['sha256']}.pdf"
+    expected = f"pdfs/files/{_record_digest(entry)}-{file['sha256']}.pdf"
     if file.get("path") != expected:
         raise ValueError("PDF file path disagrees with its record identity and checksum")
     return _path(outdir, expected)
@@ -454,10 +534,16 @@ def _read_state(outdir, folder):
     seen = set()
     for entry in state["records"]:
         if (not isinstance(entry, dict) or not isinstance(entry.get("key"), str) or not entry["key"]
-                or entry["key"] in seen or entry.get("status") not in _STATUSES
+                or entry.get("status") not in _STATUSES
                 or not isinstance(entry.get("urls"), list) or not isinstance(entry.get("attempts"), list)):
             raise ValueError("invalid PDF record evidence")
-        seen.add(entry["key"])
+        if "aliases" in entry and (not isinstance(entry["aliases"], list)
+                                   or not all(isinstance(a, str) for a in entry["aliases"])):
+            raise ValueError("invalid PDF record aliases")
+        identity = _record_digest(entry)
+        if identity in seen:
+            raise ValueError("duplicate PDF record identity")
+        seen.add(identity)
         if any(not isinstance(a, dict) or not isinstance(a.get("temporary", ""), str) for a in entry["attempts"]):
             raise ValueError("invalid PDF attempt evidence")
         for url in entry["urls"]:
@@ -492,9 +578,28 @@ def _original_selection(outdir, state, diagnostics):
         "not_selected": state["not_selected"]}
 
 
+def _pending_transfer(outdir, entry, attempt, temporary):
+    receipt = temporary + ".json"
+    if not _path(outdir, receipt).exists():
+        partial = _path(outdir, temporary)
+        if partial.exists():
+            quarantine = _path(outdir, "pdfs/corrupt/partial-" + str(uuid.uuid4()) + ".part")
+            quarantine.parent.mkdir(parents=True, exist_ok=True)
+            partial.replace(quarantine)
+        return None
+    completed = _checked_json(outdir, receipt)
+    file = completed.get("file")
+    if (_record_digest(completed) != _record_digest(entry) or not isinstance(file, dict)
+            or file.get("temporary") != temporary or file.get("url_sha256") != attempt["url_sha256"]):
+        raise ValueError("transfer receipt disagrees with pending download")
+    prepared = dict(entry, file=file, status="prepared")
+    _file_path(outdir, prepared)
+    return prepared
+
+
 def _cache(outdir, selection, diagnostics):
     cache = {}
-    allowed = {r["key"]: {_sha(url) for url in r["raw_urls"]} for r in selection if not r["skip"]}
+    allowed = {_record_digest(r): {_sha(url) for url in r["raw_urls"]} for r in selection if not r["skip"]}
     for folder in sorted(_path(outdir, "pdfs/downloads").glob("pdf-*")):
         try:
             folder = _folder(outdir, folder.name)
@@ -505,7 +610,8 @@ def _cache(outdir, selection, diagnostics):
             diagnostics.append(f"PDF download {folder.name}: damaged manifest; skipped ({error})")
             continue
         for entry in state["records"]:
-            if entry["key"] not in allowed:
+            identity = _record_digest(entry)
+            if identity not in allowed:
                 continue
             if entry["status"] in ("pending", "failed"):
                 for attempt in entry["attempts"]:
@@ -514,25 +620,19 @@ def _cache(outdir, selection, diagnostics):
                     prefix = f"pdfs/downloads/{folder.name}/.parts/"
                     if (not temporary.startswith(prefix)
                             or not re.fullmatch(r"[0-9a-f-]+\.part", temporary[len(prefix):])
-                            or attempt.get("url_sha256") not in allowed[entry["key"]]):
+                            or attempt.get("url_sha256") not in allowed[identity]):
                         continue
-                    if not _path(outdir, receipt).exists():
-                        partial = _path(outdir, temporary)
-                        if partial.exists():
-                            quarantine = _path(outdir, "pdfs/corrupt/partial-" + str(uuid.uuid4()) + ".part")
-                            quarantine.parent.mkdir(parents=True, exist_ok=True)
-                            partial.replace(quarantine)
+                    try:
+                        prepared = _pending_transfer(outdir, entry, attempt, temporary)
+                    except (ValueError, OSError) as error:
+                        diagnostics.append(f"Skipped transfer receipt {receipt} for pdf-record:{identity} ({error})")
                         continue
-                    completed = _checked_json(outdir, receipt)
-                    if (completed.get("key") != entry["key"] or not isinstance(completed.get("file"), dict)
-                            or completed["file"].get("temporary") != temporary
-                            or completed["file"].get("url_sha256") != attempt["url_sha256"]):
-                        raise ValueError("transfer receipt disagrees with pending download")
-                    entry = dict(entry, file=completed["file"], status="prepared")
-                    break
+                    if prepared is not None:
+                        entry = prepared
+                        break
             if entry["status"] not in ("downloaded", "cached", "prepared"):
                 continue
-            if entry["file"]["url_sha256"] not in allowed[entry["key"]]:
+            if entry["file"]["url_sha256"] not in allowed[identity]:
                 continue
             if entry["status"] == "prepared" and not _verified(outdir, entry):
                 try:
@@ -540,7 +640,7 @@ def _cache(outdir, selection, diagnostics):
                 except (ValueError, OSError):
                     continue
             if _verified(outdir, entry):
-                cache[entry["key"], entry["file"]["url_sha256"]] = dict(entry, download_id=state["id"])
+                cache[identity, entry["file"]["url_sha256"]] = dict(entry, download_id=state["id"])
     return cache
 
 
@@ -584,12 +684,15 @@ def _collect(outdir, member_ids=None, keys=None):
     mapping, ambiguous = context["review_mapping"], context["ambiguous_retry_keys"]
     rows = [dict(row, _download_member=project.member_ref(member)) for member in members
             for row in project.member_records(member, p["block_aliases"])]
-    sources, aliases = {}, {}
+    sources, aliases, oa_links = {}, {}, {}
     for row in rows:
         original = project.rec_key(row)
         base = context["retry_record_keys"].get(row["occurrence_id"], original)
         key = row["_download_key"] = mapping.get(base, base)
         sources.setdefault(key, set()).add(row["_download_member"])
+        links = oa_links.setdefault(key, set())
+        for evidence in [row, *row.get("oa_evidence", [])]:
+            links.update(evidence[k] for k in ("oa_pdf", "oa_url") if evidence.get(k))
         aliases.setdefault(key, set()).update((base, key))
         if original not in ambiguous:
             aliases[key].add(original)
@@ -597,20 +700,19 @@ def _collect(outdir, member_ids=None, keys=None):
         if canonical in aliases:
             aliases[canonical].add(alias)
     merged = {r["_download_key"]: r for r in project.merge(rows, record_key=lambda r: r["_download_key"])}
-    known = {alias for values in aliases.values() for alias in values}
-    if keys is not None and set(keys) - known:
-        raise ValueError("unknown record keys in selected members: " + ", ".join(sorted(set(keys) - known)))
     entries = {}
     for key, row in sorted(merged.items()):
-        if keys is not None and not set(keys) & aliases[key]:
-            continue
         urls = list(dict.fromkeys(e.get("oa_pdf", "") for e in row.get("oa_evidence", []) if e.get("is_oa") is True))
         urls = [u for u in urls if u]
         reason = ("conflicting_oa" if row.get("oa_conflict") else "unknown_oa" if row.get("is_oa") is None
                   else "not_open" if row.get("is_oa") is False
                   else "no_pdf_link" if not urls else "")
         entries[key] = {"key": key, "title": row.get("title", ""), "members": sorted(sources[key]),
-                        "aliases": sorted(aliases[key]), "raw_urls": urls if not reason else [], "skip": reason}
+                        "aliases": sorted(aliases[key]), "raw_urls": urls if not reason else [], "skip": reason,
+                        "oa_links": sorted(oa_links[key])}
+    if keys is not None:
+        wanted = _resolve_keys(entries, keys)
+        entries = {key: row for key, row in entries.items() if key in wanted}
     return entries, [project.member_ref(m) for m in members]
 
 
@@ -623,9 +725,9 @@ def _counts(state):
     return counts
 
 
-def _save(outdir, folder, state):
+def _save(outdir, folder, state, known_urls=()):
     state["summary"] = _counts(state)
-    audit.versioned_write(outdir, folder / "state.json", _sanitized(state),
+    audit.versioned_write(outdir, folder / "state.json", _sanitized(state, known_urls),
                           "pdf_download_checkpoint", state["who"], state["reason"])
 
 
@@ -635,47 +737,58 @@ def _run(outdir, selection, members, *, limit, timeout, max_bytes, allow_local_n
     folder = _folder(outdir, ident)
     eligible = [r for r in selection.values() if not r["skip"]]
     selected = eligible[:limit]
+    skipped = [r for r in selection.values() if r["skip"]]
+    known_urls = {link for row in selected + skipped for link in row["oa_links"]}
     diagnostics = list(diagnostics or [])
     cache = _cache(outdir, selected, diagnostics)
     folder.mkdir(parents=True)
-    state = {"id": ident, "started": _now(), "status": "running", "members": members,
+    state = {"id": ident, "started": _now(), "status": "running", "members": members, "pdf_reference_version": 1,
              "who": who or os.environ.get("LIBRARIAN_ACTOR"), "reason": reason or os.environ.get("LIBRARIAN_REASON"),
              "limit": limit, "timeout": timeout, "max_bytes": max_bytes, "retry_of": retry_of,
              "allow_local_network": allow_local_network, "diagnostics": diagnostics,
-             "skipped": [{"key": r["key"], "reason": r["skip"]} for r in selection.values() if r["skip"]],
+             "skipped": [{"key": r["key"], "reason": r["skip"]} for r in skipped],
              "not_selected": len(eligible) - len(selected), "records": [], "source": lib._source_identity()}
     if original_selection is not None:
         state.update(original_selection=original_selection, retry_targets=len(selected))
     for row in selected:
-        state["records"].append({"key": row["key"], "title": row["title"], "members": row["members"],
+        identity = {"key": row["key"]}
+        if "key_encoding" in row:
+            identity["key_encoding"] = row["key_encoding"]
+        if row.get("_prior_private_aliases"):
+            identity["_prior_private_aliases"] = row["_prior_private_aliases"]
+        state["records"].append({**identity, "title": row["title"], "members": row["members"],
                                   "aliases": row.get("aliases", [row["key"]]),
                                   "urls": [{"url": u, "sha256": _sha(u)} for u in row["raw_urls"]],
                                   "status": "pending", "attempts": []})
-    _save(outdir, folder, state)
+    _save(outdir, folder, state, known_urls)
     for entry, selected_row in zip(state["records"], selected):
         if selected_row.get("unavailable"):
             entry.update(status="failed", attempts=[{"status": "failed", "error": selected_row["unavailable"], "at": _now()}])
-            _save(outdir, folder, state)
+            _save(outdir, folder, state, known_urls)
             continue
-        cached = next((cache[entry["key"], _sha(url)] for url in selected_row["raw_urls"]
-                       if (entry["key"], _sha(url)) in cache), None)
+        identity = _record_digest(entry)
+        cached = next((cache[identity, _sha(url)] for url in selected_row["raw_urls"]
+                       if (identity, _sha(url)) in cache), None)
         if cached:
             entry.update(status="cached", file={k: v for k, v in cached["file"].items() if k != "temporary"},
                          reused_from=cached["download_id"])
-            _save(outdir, folder, state)
+            _save(outdir, folder, state, known_urls)
             continue
         for url in selected_row["raw_urls"]:
             temporary = _path(outdir, f"pdfs/downloads/{ident}/.parts/{uuid.uuid4()}.part")
             relative = temporary.relative_to(Path(outdir).resolve()).as_posix()
             attempt = {"url": url, "url_sha256": _sha(url), "at": _now(), "status": "pending", "temporary": relative}
             entry["attempts"].append(attempt)
-            _save(outdir, folder, state)
+            _save(outdir, folder, state, known_urls)
             def complete(observation):
                 sha = observation["sha256"]
-                file = {"path": f"pdfs/files/{_sha(entry['key'])}-{sha}.pdf", "sha256": sha,
+                file = {"path": f"pdfs/files/{_record_digest(entry)}-{sha}.pdf", "sha256": sha,
                         "size": observation["received"], "url_sha256": _sha(url), "temporary": relative}
                 receipt = {"key": entry["key"], "file": file, "observation": observation}
-                audit.versioned_write(outdir, _path(outdir, relative + ".json"), _sanitized(receipt),
+                if "key_encoding" in entry:
+                    receipt["key_encoding"] = entry["key_encoding"]
+                audit.versioned_write(outdir, _path(outdir, relative + ".json"),
+                                      _sanitized(receipt, known_urls),
                                       "pdf_transfer", state["who"], state["reason"])
                 attempt.update(observation)
                 entry.update(status="prepared", file=file)
@@ -684,29 +797,29 @@ def _run(outdir, selection, members, *, limit, timeout, max_bytes, allow_local_n
                        allow_local_network=allow_local_network)
             except DownloadError as error:
                 attempt.update(error.observation)
-                _save(outdir, folder, state)
+                _save(outdir, folder, state, known_urls)
                 continue
-            _save(outdir, folder, state)
+            _save(outdir, folder, state, known_urls)
             try:
                 _publish(outdir, folder, entry)
             except (ValueError, OSError) as error:
                 # The transfer receipt and stage can still be recovered on retry.
                 attempt["publication_error"] = str(error)
-                _save(outdir, folder, state)
+                _save(outdir, folder, state, known_urls)
                 break
             entry["status"] = "downloaded"
-            _save(outdir, folder, state)
+            _save(outdir, folder, state, known_urls)
             break
         if entry["status"] == "pending":
             entry["status"] = "failed"
-            _save(outdir, folder, state)
+            _save(outdir, folder, state, known_urls)
     finished = all(r["status"] in ("cached", "downloaded") for r in state["records"])
     state.update(status="complete" if finished else "partial", finished=_now())
-    _save(outdir, folder, state)
+    _save(outdir, folder, state, known_urls)
     audit.operation(outdir, "pdf_download", f"pdfs/downloads/{ident}", None,
                     {"status": state["status"], **state["summary"]}, state["who"], state["reason"],
                     evidence={"manifest": f"pdfs/downloads/{ident}/state.json", "retry_of": retry_of})
-    return _sanitized(state)
+    return _sanitized(state, known_urls)
 
 
 def _validate_options(limit, timeout, max_bytes):
@@ -736,6 +849,29 @@ def download(outdir, member_ids=None, keys=None, limit=25, *, timeout=45, max_by
                     allow_local_network=allow_local_network, who=who, reason=reason)
 
 
+def _retry_projection(row, previous, checked):
+    """Preserve known private references if a previously observed URL disappears."""
+    current_urls = {_sha(url) for url in row["oa_links"]}
+    missing_private_url = any(u["sha256"] not in current_urls and _sha(u["url"]) != u["sha256"]
+                              for u in previous["urls"])
+    prior = {previous["key"], *previous.get("aliases", [])}
+    def reference(key):
+        opaque = project.pdf_reference(key)
+        if opaque in prior or (missing_private_url and not (checked and key in prior)):
+            return opaque
+        return key
+    result = dict(row, key=reference(row["key"]))
+    result["_prior_private_aliases"] = {project.pdf_reference(a) for a in row["aliases"] if reference(a) != a}
+    if result["key"] != row["key"]:
+        result["key_encoding"] = "sha256"
+    prior_title = previous.get("title") or ""
+    if missing_private_url or "[redacted]" in prior_title or prior_title == "[see archived record]":
+        display = _sanitized({"title": row["title"]}, row["oa_links"])["title"]
+        if not checked or display != prior_title:
+            result["title"] = "[see archived record]"
+    return result
+
+
 def retry(outdir, run_id, *, who=None, reason=None):
     folder = _folder(outdir, run_id)
     if not folder.is_dir():
@@ -754,13 +890,31 @@ def retry(outdir, run_id, *, who=None, reason=None):
         member_ids = [project.resolve_member(index, ref) for ref in previous["members"] if ref in index]
         member_ids = [ref for ref in member_ids if ref in included]
         current, _ = _collect(outdir, member_ids)
+        scope = {}
+        for row in current.values():
+            for alias in row["aliases"]:
+                scope.setdefault(_sha(alias), set()).add(row["key"])
         selection = {}
         for entry in targets:
-            row = current.get(entry["key"]) or next((r for r in current.values() if entry["key"] in r["aliases"]), None)
-            if not row or row["skip"]:
+            matches = scope.get(_record_digest(entry), set())
+            if len(matches) > 1:
+                raise ValueError("ambiguous record reference in original PDF retry scope")
+            row = current[next(iter(matches))] if matches else None
+            unavailable = "original record or positive OA evidence is no longer available in the selected members"
+            if row is None:
+                # An unavailable source cannot establish which title/key text
+                # an older, already-scrubbed URL may contain. Do not copy it.
+                masked = "key_encoding" in entry or any(_sha(u["url"]) != u["sha256"] for u in entry["urls"])
                 row = {"key": entry["key"], "title": entry.get("title", ""), "members": entry.get("members", []),
-                       "raw_urls": [], "skip": "", "unavailable": "original record or positive OA evidence is no longer available in the selected members"}
-            selection[row["key"]] = row
+                       "raw_urls": [], "skip": "", "unavailable": unavailable, "oa_links": []}
+                if masked:
+                    row.update(key="pdf-record:" + _record_digest(entry), key_encoding="sha256",
+                               title="[source unavailable]", aliases=[])
+            else:
+                row = _retry_projection(row, entry, previous.get("pdf_reference_version") == 1)
+                if row["skip"]:
+                    row.update(skip="", raw_urls=[], unavailable=unavailable)
+            selection[_record_digest(row)] = row
         diagnostics = []
         original = _original_selection(outdir, previous, diagnostics)
         limit = original["limit"] if original["limit"] is not None else previous["limit"]

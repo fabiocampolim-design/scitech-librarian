@@ -107,6 +107,27 @@ def has_project_evidence(outdir: Path, *, allow_unpublished=False) -> bool:
         for path in outdir.glob(pattern))
 
 
+def pdf_reference(key):
+    """Portable PDF-only selector derived from the exact UTF-8 project record key."""
+    return "pdf-record:" + hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def _pdf_log_command(argv):
+    # Preserve the options and their order, including repeated/abbreviated
+    # --keys options, without copying a title-based key into the invocation log.
+    result, keys = [], False
+    # The download worker records equivalent references after resolving every
+    # operand in the selected members. Unverified spellings can contain titles.
+    for argument in argv:
+        if argument.startswith("-"):
+            option, equals, _ = argument.partition("=")
+            keys = option in ("--k", "--ke", "--key", "--keys")
+            result.append(option + equals + "[PDF selector]" if keys and equals else argument)
+        else:
+            result.append("[PDF selector]" if keys else argument)
+    return result
+
+
 def setup_logging(script: str, args, outdir: Path | None = None) -> logging.Logger:
     """Console at INFO (WARNING with --quiet, DEBUG with --verbose) and a full
     DEBUG audit file <log-dir>/<script>_<stamp>.log that records the exact
@@ -133,7 +154,8 @@ def setup_logging(script: str, args, outdir: Path | None = None) -> logging.Logg
         fh.setLevel(logging.DEBUG)
         fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         log.addHandler(fh)
-        log.debug("invocation: %s", " ".join(sys.argv))
+        argv = _pdf_log_command(sys.argv) if getattr(args, "cmd", None) == "download-pdfs" else sys.argv
+        log.debug("invocation: %s", " ".join(argv))
         log.debug("script %s v%s, python %s", script, VERSION, sys.version.split()[0])
         log.debug("outdir %s", outdir)
     except OSError as e:  # noqa: BLE001

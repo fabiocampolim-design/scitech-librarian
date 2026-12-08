@@ -516,12 +516,20 @@ class _ProviderRedirectHandler(urllib.request.HTTPRedirectHandler):
             scope = getattr(request, "credential_origin", None)
             if scope is not None and origin != scope:
                 raise BackendError("Cross-origin redirect for a credentialed API request refused", kind="auth", code=code)
+            contacts = getattr(request, "disclosed_contacts", ())
+            if contacts and origin != _api_origin(request.full_url):
+                target = urllib.parse.urlsplit(newurl)
+                parts = [urllib.parse.unquote(p) for p in target.path.split("/")]
+                parts.extend(item for pair in urllib.parse.parse_qsl(target.query, keep_blank_values=True) for item in pair)
+                if any(v == part or ("@" in v and v in part) for v in contacts for part in parts):
+                    raise BackendError("Cross-origin API redirect repeats the source contact", kind="query", code=code)
         except BackendError:
             fp.close()
             raise
         redirected = super().redirect_request(request, fp, code, message, headers, newurl)
         if redirected is not None:
             redirected.credential_origin = scope
+            redirected.disclosed_contacts = contacts
         return redirected
 
 
@@ -539,16 +547,23 @@ def _get(url: str, headers: dict | None = None, tries: int = 3,
     contact = contact_for(provider) if provider else ""
     agent = f"scitech-librarian/{VERSION}" + (f" (mailto:{contact})" if contact else "")
     hdr = {"User-Agent": agent, **(headers or {})}
-    secrets = [v.removeprefix("Bearer ") for k, v in hdr.items()
-               if re.search("authorization|token|key", k, re.I) and v]
-    secrets.extend(v for k, v in urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query)
-                   if _private_param(k) and v)
-    if scope is None and secrets:
+    credentials = [v.removeprefix("Bearer ") for k, v in hdr.items()
+                   if re.search("authorization|token|key", k, re.I) and v]
+    contacts = set()
+    for name, value in urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query):
+        kind = _private_param_kind(name)
+        if kind == "credential":
+            credentials.append(value)
+        elif kind == "contact":
+            contacts.add(value)
+    if scope is None and credentials:
         scope = origin
     if scope is not None and any(key.casefold() in ("host", "proxy-authorization") for key in hdr):
         raise BackendError("Credentialed API requests must leave Host and proxy authentication to the HTTP client",
                            kind="config")
-    secrets.extend(getattr(headers, "credential_values", ()))
+    if contact and contact in hdr.get("User-Agent", ""):
+        contacts.add(contact)
+    secrets = [*credentials, *contacts, *getattr(headers, "credential_values", ())]
     secrets.extend(v for v in (CONTACT, contact) if v)
     tmo = timeout or TIMEOUT
     last, last_kind, last_code = None, "network", None
@@ -558,6 +573,7 @@ def _get(url: str, headers: dict | None = None, tries: int = 3,
         try:
             request = urllib.request.Request(url)
             request.credential_origin = scope
+            request.disclosed_contacts = contacts
             for key, value in hdr.items():
                 if (key.casefold() in ("accept", "accept-language", "accept-encoding", "content-type")
                         and key.casefold() not in getattr(headers, "bound_headers", ())):
@@ -1724,12 +1740,19 @@ def atomic_json(path: Path, value, indent=2):
         write_json(path, value, indent=indent)
 
 
-def _private_param(name):
+def _private_param_kind(name):
     name = re.sub(r"[^a-z0-9]", "", name.casefold())
-    return (name in {"key", "auth", "sig", "contact", "email", "mailto", "pwd", "session"}
+    if name in {"contact", "email", "mailto"} or name.endswith("contactemail"):
+        return "contact"
+    if (name in {"key", "auth", "sig", "pwd", "session"}
             or name.endswith(("apikey", "accesskey", "subscriptionkey", "secret", "token", "password",
-                               "passwd", "signature", "credential", "sessionid", "authorization",
-                               "contactemail", "cookie")))
+                              "passwd", "signature", "credential", "sessionid", "authorization", "cookie"))):
+        return "credential"
+    return None
+
+
+def _private_param(name):
+    return _private_param_kind(name) is not None
 
 
 def _redact(text, secrets=(), *, templates=False, prose=False):
