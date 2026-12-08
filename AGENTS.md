@@ -82,7 +82,7 @@ Screening rules and samples belong in the research workspace. Keep the saved rul
 
 For a pilot export, use `project.py ingest --exploratory`. Linked batches and corrections inherit the search designation. For an older unmarked pilot, review its ID in `status` and use `project.py exclude ID` to omit it from formal reports.
 
-For a manual Web of Science export, run `python wos_manual.py prep --queries FILE`. Use `walk` for guided entry, adding `--exploratory` for a pilot. Use `status` to find the saved search ID. For each RIS batch, run `ingest --search-id ID` before saving the next batch at the same path. Each ingest rebuilds `manual_wos/all_wos.json` and `all_wos.csv` from included formal batches. Start a distinct search with `walk --new-search` when repeating a query.
+For a manual Web of Science export, run `python wos_manual.py prep --queries FILE`. Use `walk` for guided entry, adding `--exploratory` for a pilot. Pass `--editions EDITION ...` to record the editions selected for a walk or to print them in a new prep checklist. An existing checklist keeps its edits. Use `status` to find the saved search ID and distinguish a RIS file on disk from an ingested export. For each RIS batch, run `ingest --search-id ID` before saving the next batch at the same path. Each ingest rebuilds `manual_wos/all_wos.json` and `all_wos.csv` from included formal batches. Use `ingest --map-ris FILE BLOCK` for an unrecognized filename. FILE is relative to `manual_wos/ris/` and can include the saved session directory. Start a distinct search with `walk --new-search` when repeating a query. Project reports list pending formal WoS counts in Diagnostics until a matching search ID is archived. Acquisition totals cover published archives. Date filters use the recording day for pending counts, with unknown dates marked.
 
 If imports linked to one search disagree on its hit count, the project report lists each observed count and import ID under Diagnostics. The affected identified totals stay unknown. Retrieved rows and unique references remain available.
 
@@ -118,7 +118,7 @@ Check Diagnostics when a manual PRISMA figure shows `--`. The report compares re
 | `fetch [--providers openalex scopus] [--refresh]` | Fetch available metrics for journals found in the project. |
 | `import-scimago FILE --year Y [--all]` | Import a year's SCImago data. By default, import journals seen in the project. |
 | `import-jcr FILE ... [--year Y]` | Import licensed JCR exports. [Import guide](docs/JCR_IMPORT.md) |
-| `import-csv FILE` | Supply `--provider`, `--year`, `--name-col` and `--value-col`. Optional fields are `--issn-col` and `--delimiter`. |
+| `import-csv FILE` | Supply `--provider`, `--year`, `--name-col` and `--value-col`. Use `--issn-col`, `--delimiter` and `--quartile-col` for those source columns. An omitted quartile column retains the prior observation. An explicitly selected blank cell clears it. For ambiguous numbers such as `1,234`, pass `--number-format decimal-point` for 1234 or `--number-format decimal-comma` for 1.234. |
 | `list [--missing METRIC]`, `show [--metric NAME] [--limit N]` | Find missing values or inspect saved metrics by year. |
 
 ## Files researchers use

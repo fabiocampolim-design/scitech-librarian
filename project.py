@@ -878,13 +878,23 @@ def _import_links(manual: Path, who: str, same_search_as: str, supersedes: str, 
     return links, defaults
 
 
+def manual_source_name(name):
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "manual"
+
+
+def validate_editions(editions):
+    if not isinstance(editions, list) or not all(isinstance(e, str) and e.strip() for e in editions):
+        raise ValueError("editions must be a list of nonempty edition names")
+    return list(editions)
+
+
 def ingest(outdir: Path, files: list, name: str | None = None, block: str | None = None, kind: str = "auto",
            who: str = "", origin: str | None = None, method: str | None = None, note: str = "",
            log: logging.Logger | None = None, *, same_search_as: str = "", supersedes: str = "",
            inbox_claim: str = "", reported_hits=_UNSET, search_date: str | None = None,
            acquisition_id: str | None = None, search_query: str | None = None, platform: str | None = None,
            exploratory: bool | None = None, reason: str | None = None,
-           citation_search: dict | None = None) -> dict:
+           citation_search: dict | None = None, editions: list | None = None) -> dict:
     """Publish one manual import action and return its portable source manifest."""
     log = log or logging.getLogger("project")
     who = who or os.environ.get("LIBRARIAN_ACTOR", "")
@@ -936,6 +946,10 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
         acquisition_id = previous.get("acquisition_id", "")
     if search_query is None:
         search_query = previous.get("search_query", "")
+    if editions is None:
+        editions = previous.get("editions")
+    if editions is not None:
+        editions = validate_editions(editions)
     if platform is None:
         platform = previous.get("platform", "")
     if not isinstance(platform, str) or not isinstance(search_query, str):
@@ -953,7 +967,7 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
     if citation_search is not None and (method != "citation" or len(files) != 1):
         raise ValueError("citation search evidence requires one citation-method JSON export")
     display_name = name
-    name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "manual"
+    name = manual_source_name(name)
     started = datetime.now()
     manual.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".preparing-", dir=manual) as staging:
@@ -1020,6 +1034,8 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
             src["search_date"] = search_date
         if acquisition_id:
             src["acquisition_id"] = acquisition_id
+        if editions is not None:
+            src["editions"] = editions
         if platform:
             src["platform"] = platform
         if search_query:
@@ -1485,6 +1501,8 @@ def _source(path):
     src = read_json(file, {}, required=True)
     if "exploratory" in src and not isinstance(src["exploratory"], bool):
         raise ValueError(f"{file}: invalid exploratory designation")
+    if "editions" in src:
+        validate_editions(src["editions"])
     if "citation_search" in src and (not _citation_summary_valid(src["citation_search"])
             or src.get("method") != "citation"
             or src["citation_search"]["acquisition_id"] != src.get("acquisition_id")

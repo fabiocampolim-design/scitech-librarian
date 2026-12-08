@@ -182,7 +182,7 @@ class JournalMetricTests(unittest.TestCase):
         journals.import_jcr("Journal name,2023 JIF,2024 JIF,JIF Quartile\nAlpha,1,2,Q3", s, "2023")
         self.assertEqual(journals.quartile_values(next(iter(s.values())), "jcr_if", "2023"), ("", ""))
 
-    def test_sources_keep_separate_sjr_for_the_same_year_and_updates_clear_quartiles(self):
+    def test_sources_keep_separate_sjr_for_the_same_year_and_omitted_quartiles(self):
         csv = "Title;Issn;SJR;SJR Best Quartile\nAlpha;11111111;1.7;Q1"
         scopus = {"SJRList": {"SJR": [{"@year": "2024", "$": "0.9"}]}}
         for scopus_first in (True, False):
@@ -198,7 +198,7 @@ class JournalMetricTests(unittest.TestCase):
                 self.assertEqual(journals.metric_value(e, name), (val, "2024"))
                 self.assertEqual(journals.quartile_values(e, name, "2024"), (q, ""))
             journals.import_scimago("Title;Issn;SJR\nAlpha;11111111;2", "2024", store)
-            self.assertEqual(journals.quartile_values(e, "sjr", "2024"), ("", ""))
+            self.assertEqual(journals.quartile_values(e, "sjr", "2024"), ("Q1", ""))
 
     def test_preexisting_mixed_sjr_does_not_present_a_confirmed_quartile(self):
         original = {"name": "Alpha", "issn": [], "metrics": {"sjr": {"2024": 0.9}},

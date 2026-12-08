@@ -71,7 +71,7 @@ import tempfile
 import time
 from collections import Counter, defaultdict
 from contextlib import ExitStack
-from datetime import date
+from datetime import date, datetime, timedelta
 from itertools import chain
 from pathlib import Path
 
@@ -1000,6 +1000,46 @@ def _date_bounds(since, until):
         raise ValueError("--since must be on or before --until")
 
 
+def _pending_wos(outdir, archive, aliases, since, until):
+    if not (outdir / "manual_wos/counts.json").is_file():
+        return []
+    try:
+        from wos_manual import _evidence, _from_wos_helper
+    except ImportError as ex:
+        raise ValueError("wos_manual.py is required to read manual_wos/counts.json") from ex
+    archived = {(m["source"].get("block"), m["source"].get("acquisition_id")) for m in archive
+                if m["kind"] == "manual" and _from_wos_helper(m.get("source", {}))}
+    pending = []
+    for block, sessions in _evidence(outdir / "manual_wos").items():
+        for session in sessions:
+            token = session["acquisition_id"]
+            recorded = session.get("recorded_at") or ""
+            day, zone = "", ""
+            try:
+                stamp = datetime.fromisoformat(recorded.replace("Z", "+00:00"))
+                day = stamp.date().isoformat()
+                zone = "UTC" if stamp.utcoffset() == timedelta(0) else stamp.strftime("%z") or "timezone unknown"
+            except (TypeError, ValueError, AttributeError):
+                pass  # An undated observation cannot be placed inside or outside a date filter.
+            if session.get("exploratory") or (token and (block, token) in archived):
+                continue
+            if day and (day < since or (until and day > until)):
+                continue
+            # Manual imports use this portable source name after publication.
+            name = _project.manual_source_name("wos-" + block)
+            pending.append({"block": aliases.get(block, block), "backend": "manual:" + name,
+                            "search_id": token, "reported_hits": session["reported_hits"],
+                            "search_date": session["search_date"], "recorded_day": day, "recording_zone": zone,
+                            "uncertain_date_scope": bool((since or until) and not day)})
+    return pending
+
+
+def _selected_pending_wos(d):
+    blocks, backends = d.get("record_selection", (None, None))
+    return [p for p in d.get("pending_wos", ()) if (blocks is None or p["block"] in blocks)
+            and (backends is None or p["backend"] in backends)]
+
+
 def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = False,
                  sources: str = "all", extra_records: list | None = None, *, member_refs=None) -> dict:
     """Merge every member of a research directory into the same shape
@@ -1015,6 +1055,12 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
     index = _project.member_index(_project.member_ref(m) for m in archive)
     excluded, _, project_notes = _project.member_settings(p, index)
     aliases = _project.resolved_aliases(p["block_aliases"], project_notes)
+    pending_wos = []
+    if sources != "auto" and not latest and member_refs is None:
+        try:
+            pending_wos = _pending_wos(outdir, archive, aliases, since, until)
+        except (ValueError, OSError) as ex:
+            project_notes.append(f"Pending Web of Science observations unavailable: {ex}")
     if until:
         archive = [m for m in archive if m["date"][:10] <= until]
     retry_roots = _retry_families(archive)
@@ -1265,6 +1311,7 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
                 invalid_retry_links={m["id"]: m["retry_error"] for m in archive if m.get("retry_error")},
                 resolved_block_aliases=aliases, project_notes=project_notes,
                 correction_ancestors=correction_ancestors, historical_sources=dict(historical_sources))
+    data["pending_wos"] = pending_wos
     data["damaged_members"] = damaged
     # A display filter cannot reconcile a discrepancy about the same search.
     data["search_count_issues"] = _import_count_issues(included)
@@ -1299,9 +1346,8 @@ def _report_defaults(d: dict) -> dict:
 
 def _report_metric(d: dict, metric: str | None) -> str:
     metric = metric or d["filters"].get("metric") or _report_defaults(d).get("metric") or "openalex_2yr"
-    if _journals and metric not in _journals.METRICS and not any(
-            metric in entry.get("metrics", {}) for entry in (d.get("journals") or {}).values()):
-        raise ValueError(f"unknown journal metric: {metric}")
+    if _journals:
+        _journals.check_metric(d.get("journals") or {}, metric)
     return metric
 
 
@@ -1325,9 +1371,11 @@ def _venue_groups(d):
     idx = _journal_index(d) if _journals else None
     for record in d.get("acquired_unique", d["unique"]):
         name = (record.get("journal") or "").strip()
-        issn = (record.get("issn") or "").strip()
         if _journals:
-            issn = _journals.norm_issn(issn)
+            ids = _journals._record_ids(record)
+            issn = ids[0] if ids else ""
+        else:
+            issn = (record.get("issn") or "").strip()
         if not (name or issn):
             continue
         entry = _journals.lookup(store, record, idx) if _journals else None
@@ -1985,6 +2033,24 @@ def diagnostics(d: dict, lang: str = "en", *, s=None) -> list[str]:
     findings = _findings(d)
     approval = _("Obtain researcher approval for the revised scope and run it as an independent search.")
     out = list(d.get("project_notes", ()))
+    if _journals:
+        out.extend(_journals.year_warnings(d.get("journals", {})))
+    for pending in _selected_pending_wos(d):
+        hits = pending["reported_hits"]
+        token = pending["search_id"]
+        day = pending["search_date"] or "unknown"
+        recorded = (f"recorded {pending['recorded_day']} {pending['recording_zone']}"
+                    if pending["recorded_day"] else "recording date unknown")
+        if pending["uncertain_date_scope"]:
+            recorded += ", applicability to the selected dates unknown"
+        label = f"Web of Science {pending['block']} (search date {day}, {recorded})"
+        if token:
+            out.append(f"{label}, {token}: {hits} reported hits, RIS pending; "
+                       "0 retrieved records, 0 unique records archived for this session.")
+        else:
+            out.append(f"{label}: {hits} reported hits in a legacy observation without a search ID; "
+                       "its relationship to archived exports is unknown.")
+
     if d.get("project"):
         out.extend(_project.correction_notes(d["members"]))
         form = d["prisma"]
@@ -2478,6 +2544,10 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                 + [_.num(s["n_retrieved"]), _.num(s["n_unique"])])
     if update:
         rows[-1].append("--" if history_damaged or d.get("incomplete_records") or uncertain else str(len(d["unique"])))
+    if _selected_pending_wos(d):
+        rows[-1][0] = _("Archived total")
+        N.append(("p", _("The acquisition and PRISMA totals below cover published archives. "
+                         "Additional Web of Science observations are listed in Diagnostics.")))
     N.append(("table", hdr, rows))
     N.append(("p", _("Identified counts depend on database coverage and query syntax{proj}. Retrieved counts "
                      "downloaded or ingested records before the venue filter. Unique counts the retained "
@@ -2784,9 +2854,9 @@ def _metrics_section(d, s, metric, lang: str = "en") -> list:
         if v is not None:
             rows.append((v, [name, str(count), f"{v:g}", y, *_journals.quartile_values(e, metric, y)]))
         series = e.get("metrics", {}).get(metric) or {}
-        if len(series) >= 2:
-            evo.append([name] + [f"{series[yy]:g}" for yy in sorted(series)] +
-                       [", ".join(sorted(series))])
+        years = _journals.metric_years(series)
+        if len(years) >= 2:
+            evo.append([name] + [f"{series[yy]:g}" for yy in years] + [", ".join(years)])
     rows.sort(key=lambda x: -x[0])
     if rows:
         N.append(("h", 3, _("Venues in this set by {label}", label=label)))
@@ -3017,6 +3087,8 @@ def write_reports(run: Path | None = None, level: str = "simple", formats=("md",
                                              "db_duplicates", "other_duplicates", "cross_route",
                                              "n_displayed", "n_display_removed", "display_missing", "n_identified", "n_retrieved", "n_unique", "n_dupes", "n_junk",
                                              "identified", "retrieved", "retrieved_block", "other_by", "errors")}
+            if _selected_pending_wos(d):
+                population["pending_wos"] = _selected_pending_wos(d)
             receipt = _archive.publish(d, {"title": title, "nodes": nodes}, population, flow, options,
                                        staged, who, reason, arguments)
         else:

@@ -82,7 +82,7 @@ class ManualImportTests(unittest.TestCase):
             "\r\nTY  - JOUR\r\nTI  - Second paper\r\n"
             "N2  - Another abstract\r\n      in two lines.\r\nER  -"
         ).encode("utf-8-sig"))
-        result = subprocess.run([sys.executable, str(ROOT / "wos_manual.py"), "ingest",
+        result = subprocess.run([sys.executable, str(ROOT / "wos_manual.py"), "ingest", "--map-ris", "A.ris", "A",
                                  "--outdir", str(self.out)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         member, = project.members(self.out)

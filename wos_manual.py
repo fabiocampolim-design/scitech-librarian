@@ -21,7 +21,7 @@ Typical session
 1. `python wos_manual.py prep`
 2. Open Web of Science -> Advanced search. Set database to
    **Web of Science Core Collection** (NOT "All Databases" -- NEAR/n is
-   unsupported there). Editions: SCI-EXPANDED + ESCI on, CPCI-S off.
+   unsupported there). Select the editions specified in your review protocol.
 3. `python wos_manual.py walk` -- for each block it puts the query on your
    clipboard. Ctrl-V into WoS, run it, type the hit count back into the script,
    then Export -> RIS -> save into lit/manual_wos/ris/<BLOCK>.ris
@@ -55,8 +55,9 @@ except ImportError:                       # drop-in installs may keep the old na
     import litscan as librarian           # type: ignore
 OUTDIR, load_blocks, q_wos, q_wos_bare, write_csv = (
     librarian.OUTDIR, librarian.load_blocks, librarian.q_wos, librarian.q_wos_bare, librarian.write_csv)
-from project import (add_common_args, close_logging, file_lock, ingest as project_ingest, load_project, manual_inputs, member_records,
-                     members, merge, read_json, resolve_outdir, setup_logging, write_json, _is_date)
+from project import (add_common_args, close_logging, file_lock, has_project_evidence, ingest as project_ingest,
+                     load_project, manual_inputs, member_records, members, merge, read_json, resolve_outdir,
+                     setup_logging, validate_editions, write_json, _is_date)
 from project import parse_ris as _parse_ris
 
 parse_ris = _parse_ris  # historical public parser
@@ -125,9 +126,10 @@ def to_clipboard(text: str) -> bool:
     return False
 
 
-def prep() -> None:
+def prep(editions=()) -> None:
     librarian._portable_names(BLOCKS.keys())
     for name, blk in BLOCKS.items():
+        _check_block(name, QDIR)
         try:
             q_wos(blk["groups"], blk)
             q_wos_bare(blk["groups"], blk)
@@ -141,7 +143,7 @@ def prep() -> None:
         "Settings that MUST be right, or the queries silently misbehave:", "",
         "- Database: **Web of Science Core Collection** (not *All Databases* — `NEAR/n` is unsupported there)",
         "- Search mode: **Advanced** (not Basic — `TS=` tags only work there)",
-        "- Editions: SCI-EXPANDED ✅, ESCI ✅, CPCI-S ❌, BKCI ❌, SSCI ❌, A&HCI ❌",
+        "- Editions: " + (", ".join(editions) if editions else "record the editions selected for this search"),
         "", "Then for each block: paste the query, record the count, Export → RIS →",
         "save as `lit/manual_wos/ris/<BLOCK>.ris`.", "",
         "| Block | Hits | RIS saved | Title |", "|---|---:|:---:|---|",
@@ -165,7 +167,11 @@ def prep() -> None:
                   q_wos(blk["groups"], blk), "```", "",
                   "Bare (field chosen from dropdown):", "```",
                   q_wos_bare(blk["groups"], blk), "```", ""]
-    (BASE / "CHECKLIST.md").write_text("\n".join(lines), encoding="utf-8")
+    try:
+        with (BASE / "CHECKLIST.md").open("x", encoding="utf-8") as checklist:
+            checklist.write("\n".join(lines))
+    except FileExistsError:
+        print("Kept the existing checklist, including any researcher edits.")
     print(f"Wrote {len(BLOCKS)} query files -> {QDIR}")
     print(f"Checklist -> {BASE / 'CHECKLIST.md'}")
     print("\nNOTE: the generated queries drop proximity operators (NEAR/n). If you "
@@ -175,14 +181,18 @@ def prep() -> None:
 def _count(value):
     if type(value) is int and value >= 0:
         return value
-    if isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
-        return int(value.strip())
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+", value.strip()):
+        return int(value.strip().replace(",", ""))
     raise ValueError(f"invalid reported hit count {value!r}")
 
 
 def _check_block(block, path):
-    if not block or Path(block).name != block or "\\" in block or block in (".", ".."):
-        raise ValueError(f"{path}: invalid block ID {block!r}")
+    try:
+        librarian._portable_names([block, block + "_wos"])
+        if block.casefold() == "all":
+            raise ValueError("reserved combined export name")
+    except ValueError as ex:
+        raise ValueError(f"{path}: invalid block ID {block!r}: {ex}") from ex
 
 
 def _search_evidence(block, value, path):
@@ -202,18 +212,24 @@ def _search_evidence(block, value, path):
         raise ValueError(f"{path}: {block}: {e}") from e
     info = dict(reported_hits=hits, search_date=day, acquisition_id=token, search_query=query,
                 exploratory=value.get("exploratory"))
+    if "recorded_at" in value:
+        info["recorded_at"] = value["recorded_at"]
+    if "editions" in value:
+        info["editions"] = validate_editions(value["editions"])
     if value.get("separate_export_dir"):
         if not re.fullmatch(r"[a-zA-Z0-9-]+", token):
             raise ValueError(f"{path}: invalid export directory for {block}")
-        info["ris_path"] = RDIR / token / (block + ".ris")
+        info["ris_path"] = path.parent / "ris" / token / (block + ".ris")
     return info
 
 
-def _evidence():
+def _evidence(base=None):
     """Return dated sessions in recording order, including historical scalar counts."""
-    path = BASE / "counts.json"
+    path = (base or BASE) / "counts.json"
     result = {}
-    for block, value in read_json(path, {}).items():
+    saved = read_json(path, {})
+    librarian._portable_names(saved)
+    for block, value in saved.items():
         _check_block(block, path)
         earlier = value.get("previous_searches", []) if isinstance(value, dict) else []
         if not isinstance(earlier, list):
@@ -222,13 +238,13 @@ def _evidence():
     return result
 
 
-def walk(new_search=False, exploratory=False, *, who=None, reason=None) -> None:
+def walk(new_search=False, exploratory=False, *, who=None, reason=None, editions=()) -> None:
     who, reason = audit.identity(argparse.Namespace(who=who, reason=reason))
-    prep()
+    prep(editions)
     cfile = BASE / "counts.json"
     counts = read_json(cfile, {})
     evidence = _evidence()
-    print(f"\nOpen {UI_URL}\n(Core Collection + Advanced search + SCI-EXPANDED/ESCI)\n")
+    print(f"\nOpen {UI_URL}\nCore Collection, Advanced search. Editions: {', '.join(editions) or 'unspecified'}.\n")
     print("Enter = copy next query.  s = skip.  q = quit (progress is saved).\n")
     for name, blk in BLOCKS.items():
         if name in counts and not new_search:
@@ -251,16 +267,27 @@ def walk(new_search=False, exploratory=False, *, who=None, reason=None) -> None:
         else:
             print("    (clipboard unavailable, query below)\n")
             print(f"    {q}")
-        n = input("    hits (Enter to skip): ").strip()
+        while True:
+            n = input("    hits (Enter to skip): ").strip()
+            if not n:
+                break
+            try:
+                hits = _count(n)
+                break
+            except ValueError:
+                print("Enter a nonnegative integer, for example 1234 or 1,234.")
         if n:
-            hits = _count(n)
-            day = input("    actual search date YYYY-MM-DD (Enter if unknown): ").strip()
-            if day and not _is_date(day):
-                raise ValueError(f"invalid search date {day!r}")
+            while True:
+                day = input("    actual search date YYYY-MM-DD (Enter if unknown): ").strip()
+                if not day or _is_date(day):
+                    break
+                print(f"Invalid search date {day!r}. Enter a calendar date in YYYY-MM-DD format.")
             token = str(uuid.uuid4())
             record = {"reported_hits": hits, "search_date": day, "search_id": token, "query": q,
                       "exploratory": exploratory, "who": who, "reason": reason,
                       "recorded_at": datetime.now(timezone.utc).isoformat()}
+            if editions:
+                record["editions"] = list(editions)
             destination = RDIR / (name + ".ris")
             if new_search:
                 # A previous export can remain in place without becoming evidence
@@ -324,7 +351,8 @@ def _archive(block, file, info, previous, who, reason):
                 if (same_bytes and "reported_hits" in src
                         and src["reported_hits"] == info["reported_hits"]
                         and src.get("search_date", "") == info["search_date"]
-                        and src.get("search_query", "") == info["search_query"]):
+                        and src.get("search_query", "") == info["search_query"]
+                        and src.get("editions") == info.get("editions")):
                     audit.operation(OUTDIR, "wos_import_reused", prior, prior, prior, who, reason,
                                     evidence={"block": block, "acquisition_id": token or None,
                                               "input_sha256": digest or None})
@@ -337,16 +365,19 @@ def _archive(block, file, info, previous, who, reason):
                 "path": OUTDIR / "manual" / src["import_id"]}
 
 
-def _export_files(directory, known_blocks):
+def _export_files(directory, known_blocks, mappings=None, *, strict=True):
     files = {}
     for file in sorted(directory.glob("*")):
         if file.suffix.casefold() != ".ris" or not file.is_file():
             continue
-        block = file.stem
+        block = (mappings or {}).get(file, file.stem)
+        _check_block(block, file)
         if block not in known_blocks:
             matches = [name for name in known_blocks if name.casefold() == block.casefold()]
             if len(matches) > 1:
                 raise ValueError(f"{file}: ambiguous block, use the exact case of the block ID")
+            if not matches and strict and file not in (mappings or {}):
+                raise ValueError(f"{file}: unrecognized RIS block; supply --map-ris FILE BLOCK")
             block = matches[0] if matches else block
         if block in files:
             raise ValueError(f"{file}: multiple exports named for block {block}")
@@ -395,10 +426,10 @@ def _write_exports(archived, excluded):
     print(f"{len(allrecs)} retrieved records, {len(unique)} unique -> {BASE / 'all_wos.json'}")
 
 
-def ingest(search_id="", *, who=None, reason=None) -> None:
+def ingest(search_id="", *, who=None, reason=None, map_ris=()) -> None:
     who, reason = audit.identity(argparse.Namespace(who=who, reason=reason))
     evidence = _evidence()
-    if not RDIR.exists() and not evidence and not (OUTDIR / "manual").is_dir():
+    if not map_ris and not RDIR.exists() and not evidence and not (OUTDIR / "manual").is_dir():
         if search_id:
             raise ValueError(f"unknown search ID: {search_id}")
         print(f"No {RDIR} — run `prep` first, then export RIS files there.")
@@ -406,20 +437,44 @@ def ingest(search_id="", *, who=None, reason=None) -> None:
     known_blocks = set(evidence) | {f.stem for f in QDIR.glob("*.txt")}
     if getattr(BLOCKS, "_loaded", False):
         known_blocks.update(BLOCKS)
-    files = _export_files(RDIR, known_blocks)
+    mappings = {}
+    for filename, block in map_ris:
+        relative = Path(filename)
+        if relative.is_absolute() or len(relative.parts) not in (1, 2):
+            raise ValueError(f"--map-ris requires a file relative to {RDIR}")
+        for part in relative.parts:
+            librarian._portable_names([part])
+        file = RDIR / relative
+        _check_block(block, file)
+        if file.suffix.casefold() != ".ris" or not file.is_file() or file in mappings:
+            raise ValueError(f"missing, repeated or invalid RIS mapping: {file}")
+        if known_blocks and block not in known_blocks:
+            raise ValueError(f"{file}: unknown target block {block!r}")
+        mappings[file] = block
+    known_blocks.update(mappings.values())
+    librarian._portable_names(known_blocks)
+    files = _export_files(RDIR, known_blocks, mappings)
     for block in files.keys() - evidence.keys():
         evidence[block] = [dict(reported_hits=None, search_date="", acquisition_id="", search_query="")]
-    sessions = [(block, info) for block, history in evidence.items() for info in history
-                if not search_id or info["acquisition_id"] == search_id]
+    sessions = []
+    for block, history in evidence.items():
+        for session in history:
+            if search_id and session["acquisition_id"] != search_id:
+                continue
+            info = dict(session)
+            info.pop("recorded_at", None)  # The import records its own timestamp.
+            expected = info.pop("ris_path", None)
+            file = _export_files(expected.parent, {block}, mappings).get(block) if expected else files.get(block)
+            sessions.append((block, info, file))
     if search_id and not sessions:
         raise ValueError(f"unknown search ID: {search_id}")
+    unused = mappings.keys() - {file for _, _, file in sessions}
+    if unused:
+        raise ValueError(f"RIS mapping outside selected search: {next(iter(unused))}")
     with file_lock(BASE / "ingest.json"):
         archived = {m["id"]: m for m in members(OUTDIR, dict(load_project(OUTDIR), exclude=[]))
                     if m["kind"] == "manual"}
-        for block, session in sessions:
-            info = dict(session)
-            expected = info.pop("ris_path", None)
-            file = _export_files(expected.parent, {block}).get(block) if expected else files.get(block)
+        for block, info, file in sessions:
             if file is None and info["reported_hits"] != 0:
                 print(f"  {block} {info['acquisition_id']}: {info['reported_hits']} reported hits, RIS export pending")
                 continue
@@ -433,16 +488,48 @@ def ingest(search_id="", *, who=None, reason=None) -> None:
 
 def status() -> None:
     evidence = _evidence()
-    names = dict.fromkeys([*BLOCKS, *evidence])
-    files = _export_files(RDIR, names)
-    print(f"{'Block':6s} {'Hits':>8s}  Search date  RIS  Search ID")
+    names = dict.fromkeys([*evidence, *(f.stem for f in QDIR.glob("*.txt"))])
+    if getattr(BLOCKS, "_loaded", False):
+        names.update(dict.fromkeys(BLOCKS))
+    batches = [m for m in members(OUTDIR, dict(load_project(OUTDIR), exclude=[]))
+               if m["kind"] == "manual" and _from_wos_helper(m["source"])]
+    names.update(dict.fromkeys(m["source"]["block"] for m in batches))
+    files = _export_files(RDIR, names, strict=False)
+    unmatched = {file for name, file in files.items() if name not in names}
+    digests = {}
+
+    def digest(file):
+        if file not in digests:
+            digests[file] = hashlib.sha256(file.read_bytes()).hexdigest()
+        return digests[file]
+
+    print(f"{'Block':6s} {'Hits':>8s}  Search date  RIS file  Ingested  Search ID")
     for name in names:
         for info in evidence.get(name, [{}]):
             expected = info.get("ris_path")
-            ris = _export_files(expected.parent, {name}).get(name) if expected else files.get(name)
+            available = _export_files(expected.parent, {name}, strict=False) if expected else files
+            loose = {file for block, file in available.items() if block not in ({name} if expected else names)}
+            if expected:
+                unmatched.update(loose)
+            ris = available.get(name)
+            token = info.get("acquisition_id", "")
+            candidates = [m for m in batches if m["source"].get("block") == name
+                          and m["source"].get("acquisition_id", "") == token]
+            archived = {(item["name"], item["sha256"]) for m in candidates for item in manual_inputs(m)}
+            matched = {file for file in loose if (file.name, digest(file)) in archived}
+            unmatched.difference_update(matched)
+            if ris:
+                ingested = (ris.name, digest(ris)) in archived
+            elif matched:
+                ris, ingested = next(iter(matched)), True
+            else:
+                ingested = bool(candidates and token)
             print(f"{name:6s} {str(info.get('reported_hits', '-')):>8s}  "
-                  f"{info.get('search_date') or 'unknown':11s}  {'yes' if ris else 'no'}  "
-                  f"{info.get('acquisition_id') or '-'}{' [exploratory]' if info.get('exploratory') else ''}")
+                  f"{info.get('search_date') or 'unknown':11s}  {'yes' if ris else 'no':8s}  "
+                  f"{'yes' if ingested else 'no':8s}  {token or '-'}"
+                  f"{' [exploratory]' if info.get('exploratory') else ''}")
+    for file in sorted(unmatched):
+        print(f"Unmapped RIS file: {file}; current bytes unassigned (use --map-ris FILE BLOCK to ingest)")
 
 
 def main() -> int:
@@ -456,6 +543,9 @@ def main() -> int:
                     help="in walk, mark the search and its exports as exploratory")
     ap.add_argument("--search-id", default="",
                     help="ingest files for this saved search ID (see status), then refresh the combined exports")
+    ap.add_argument("--map-ris", nargs=2, action="append", default=[], metavar=("FILE", "BLOCK"),
+                    help="map a RIS filename relative to manual_wos/ris to an explicit block during ingest")
+    ap.add_argument("--editions", nargs="+", default=[], help="Core Collection editions selected for prep or walk")
     ap.add_argument("--queries", default=None, help="query JSON (default: queries.json)")
     add_common_args(ap)
     ap.add_argument("--version", action="version", version=f"scitech-librarian {librarian.VERSION}")
@@ -466,11 +556,24 @@ def main() -> int:
         ap.error("--exploratory applies to walk")
     if args.search_id and args.cmd != "ingest":
         ap.error("--search-id applies to ingest")
+    if args.editions:
+        try:
+            validate_editions(args.editions)
+        except ValueError as ex:
+            ap.error(str(ex))
+    if args.editions and args.cmd not in ("prep", "walk"):
+        ap.error("--editions applies to prep and walk")
+    if args.map_ris and args.cmd != "ingest":
+        ap.error("--map-ris applies to ingest")
     outdir = resolve_outdir(args.outdir)
+    if args.cmd == "status" and not has_project_evidence(outdir):
+        print(f"No research workspace evidence in {outdir}", file=sys.stderr)
+        return 2
     BASE = outdir / "manual_wos"
     QDIR, RDIR = BASE / "queries", BASE / "ris"
     log = setup_logging("wos_manual", args, outdir)
     OUTDIR = outdir
+    BLOCKS = _LazyBlocks()
     try:
         if args.queries or args.cmd in ("prep", "walk"):
             BLOCKS = _LazyBlocks(load_blocks(args.queries))
@@ -480,11 +583,13 @@ def main() -> int:
                 if args.cmd == "walk" and not args.queries and not args.exploratory:
                     raise ValueError("Example search: select --queries explicitly or use --exploratory")
         if args.cmd == "walk":
-            walk(args.new_search, args.exploratory, who=args.who, reason=args.reason)
+            walk(args.new_search, args.exploratory, who=args.who, reason=args.reason, editions=args.editions)
         elif args.cmd == "ingest":
-            ingest(args.search_id, who=args.who, reason=args.reason)
+            ingest(args.search_id, who=args.who, reason=args.reason, map_ris=args.map_ris)
+        elif args.cmd == "prep":
+            prep(args.editions)
         else:
-            {"prep": prep, "status": status}[args.cmd]()
+            status()
     except (OSError, ValueError) as e:
         log.error("%s", e)
         return 2
