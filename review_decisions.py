@@ -365,7 +365,7 @@ def _selected(d, mapping):
             original = project.rec_key(r)
             key = r.get("_retry_reference") or original
             canonical = mapping.get(key, key)
-            kind = "manual" if r.get("backend", "").startswith("manual:") else "run"
+            kind = r.get("_member_kind", "run")
             member = r.get("member")
             route = "other" if methods.get((kind, member), "database") != "database" else "database"
             refs[key] = r.get("title", "")

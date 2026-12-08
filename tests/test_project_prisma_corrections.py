@@ -525,6 +525,24 @@ class ReportPopulationTests(unittest.TestCase):
         project.write_json(second / "counts.json", {"Q": {"openalex": "ERR"}})
         self.assertIsNone(self.flow(report.load_project(self.root))["to_screen"])
 
+    def test_matching_manual_named_automatic_provider_remains_unknown_when_damaged(self):
+        run = self.root / "runs/20260101T120000"
+        provider = "manual:index"
+        for file, value in (("blocks", {"A": {}}), ("backends", {provider: {}}),
+                            ("queries", {"A": {provider: "observed query"}}), ("counts", {"A": {provider: 1}})):
+            project.write_json(run / (file + ".json"), value)
+        (run / "meta.json").write_bytes(b"[")
+        for corroborated in (True, False):
+            if not corroborated:
+                (run / "queries.json").unlink()
+            data = report.apply_filters(report.load_project(self.root), backends=[provider])
+            member, = data["members"]
+            self.assertEqual(member["archived_call_scope"], [["A", provider]] if corroborated else None)
+            stats = report.stats(data)
+            with self.subTest(corroborated=corroborated):
+                for field in ("n_identified", "n_retrieved", "db_acquired", "db_unique", "n_unique"):
+                    self.assertIsNone(stats[field], field)
+
     def test_damaged_manifest_preserves_settings_uncertainty_in_its_possible_scope(self):
         import test_project_retries as fixtures
         archive = fixtures.ProjectRetryTests()

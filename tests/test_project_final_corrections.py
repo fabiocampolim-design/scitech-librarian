@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Archive interchange between supported installations, with isolated module paths."""
+import base64
 import csv
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -83,6 +85,54 @@ print(json.dumps([rows,[s[k] for k in ('db_acquired','db_unique','n_unique','n_d
         self.assertTrue(all(row[4] == ["one@" + run.name] for row in rows))
         repeat = self.command("-c", probe, self.tools, run)
         self.assertEqual(result.stdout, repeat.stdout)
+
+    def test_selected_oa_and_sparse_ids_match_full_reader(self):
+        run = self.study / "runs/20260101T120000"
+        probe = """import json,sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+import report
+data=report.load_run(Path(sys.argv[2]))
+report.apply_filters(data,backends=sys.argv[3:],oa_only=True)
+print(json.dumps([report.stats(data)['db_unique'],[r['title'] for r in data['unique']],
+                  data['oa_conflicts_excluded'],[r.get('oa_evidence',[]) for r in data['acquired_unique']]]))"""
+        paper = {"title": "Observed DOI", "doi": "10.1234/oa", "cited_by": 10}
+        for case in ("combined", "conflict", "excluded closed", "excluded open", "empty", "null"):
+            with self.subTest(case=case):
+                source = dict(paper, backend="one", block="A")
+                raw = {"one": [source]}
+                combined = [dict(source, is_oa=True)]
+                selected = ["one"]
+                if case in ("conflict", "excluded closed", "excluded open"):
+                    source["is_oa"] = case != "excluded open"
+                    raw["two"] = [dict(source, backend="two", cited_by=1, is_oa=not source["is_oa"])]
+                    if case == "conflict":
+                        selected.append("two")
+                elif case in ("empty", "null"):
+                    optional = "" if case == "empty" else None
+                    raw["one"] = [dict(title=title, block="A", backend="one", member=optional,
+                                       occurrence_id=optional, is_oa=True) for title in ("Sparse A", "Sparse B")]
+                    combined = raw["one"]
+                for path in (run / "records").glob("*.json"):
+                    path.unlink()
+                save(run / "counts.json", {"A": {key: len(rows) for key, rows in raw.items()}})
+                save(run / "all_records.json", combined)
+                for key, rows in raw.items():
+                    save(run / "records" / ("A_" + key + ".json"), rows)
+                for install in (self.tools, ROOT):
+                    result = self.command("-c", probe, install, run, *selected)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    unique, shown, conflicts, evidence = json.loads(result.stdout)
+                    if case in ("empty", "null"):
+                        self.assertEqual((unique, shown), (2, ["Sparse A", "Sparse B"]))
+                    else:
+                        self.assertEqual(unique, 1)
+                        self.assertEqual(shown, [] if case in ("conflict", "excluded open") else ["Observed DOI"])
+                        self.assertEqual(conflicts, ["10.1234/oa"] if case == "conflict" else [])
+                        self.assertEqual({o["is_oa"] for o in evidence[0]},
+                                         {True, False} if case == "conflict" else {case != "excluded open"})
+                        if case == "combined":
+                            self.assertEqual(evidence[0][0]["source"], "all_records.json@" + run.name)
 
     def test_latest_skips_running_search_before_selecting_partial_or_legacy(self):
         legacy = self.archive()
@@ -209,6 +259,107 @@ sys.exit(lib.main())"""
             result = self.recover(ROOT, run)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def interrupt(self, run, stop):
+        harness = """import os,sys,json
+from pathlib import Path
+sys.path.insert(0,sys.argv.pop(1))
+import librarian as lib
+stop=sys.argv.pop(1)
+replace=os.replace
+def interrupt(src,dst):
+    if ((stop=='before-meta' and Path(dst).name=='meta.json') or
+        (stop=='before-final-state' and Path(dst).name=='state.json' and
+         json.loads(Path(src).read_bytes()).get('status')!='running')):
+        raise OSError('injected interruption')
+    replace(src,dst)
+os.replace=interrupt
+sys.exit(lib.main())"""
+        return self.command("-c", harness, ROOT, stop, "--recover-run", run.name, "--outdir", run.parent.parent,
+                            "--who", "Planner", "--reason", "First recovery")
+
+    def test_present_empty_meta_is_invalid(self):
+        run = self.search(self.lone, self.study)
+        state = run / "state.json"
+        save(state, dict(json.loads(state.read_bytes()), status="running"))
+        meta = run / "meta.json"
+        save(meta, {})
+        before = state.read_bytes()
+        result = self.recover(self.lone, run)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((state.read_bytes(), meta.read_bytes()), (before, b"{}"))
+
+    def test_pending_target_is_immutable_across_operators_and_newlines(self):
+        source = self.search(self.lone, self.study)
+        state, meta = source / "state.json", source / "meta.json"
+        marker = json.loads(state.read_bytes())
+        marker.pop("combined_projection")
+        save(state, dict(marker, status="running"))
+        meta.unlink()
+        self.assertIn("injected interruption", self.interrupt(source, "before-meta").stderr)
+        planned = json.loads(state.read_bytes())["recovery_projection"]
+        for case in ("original", "LF", "CRLF", "estimate", "outcome", "unknown version", "extra field",
+                     "malformed payload", "digest", "wrong target", "duplicate JSON field", "invalid receipt", "v1 before", "v1 after"):
+            with self.subTest(case=case):
+                run = self.root / case / "runs" / source.name
+                shutil.copytree(source, run)
+                path, meta = run / "state.json", run / "meta.json"
+                checkpoint = json.loads(path.read_bytes())
+                intent = checkpoint["recovery_projection"]
+                encoded = base64.b64decode(intent.get("meta_b64", ""))
+                if case in ("estimate", "outcome"):
+                    calls = run / "acquisition.json"
+                    value = json.loads(calls.read_bytes())
+                    if case == "estimate":
+                        value["A"]["crossref"]["hit_count_kind"] = "estimate"
+                    else:
+                        value["A"]["crossref"]["stop_reason"] = "requested_limit"
+                    save(calls, value)
+                elif case in ("LF", "CRLF"):
+                    encoded = encoded.replace(b"\r\n", b"\n").replace(b"\n", b"\n" if case == "LF" else b"\r\n")
+                    intent.update(after=hashlib.sha256(encoded).hexdigest(),
+                                  meta_b64=base64.b64encode(encoded).decode())
+                elif case == "unknown version":
+                    intent["version"] = 3
+                elif case == "extra field":
+                    intent["extra"] = True
+                elif case == "malformed payload":
+                    intent["meta_b64"] = "!!!"
+                elif case == "digest":
+                    intent["after"] = "1" * 64
+                elif case in ("wrong target", "duplicate JSON field", "invalid receipt"):
+                    target = json.loads(encoded)
+                    if case == "wrong target":
+                        target["junk_count"] = True
+                    elif case == "invalid receipt":
+                        target["recovery"]["at"] = "unknown"
+                    encoded = json.dumps(target, ensure_ascii=False, indent=2).encode()
+                    if case == "duplicate JSON field":
+                        encoded = encoded.replace(b'"junk_count": 0', b'"junk_count": 9, "junk_count": 0')
+                    intent.update(after=hashlib.sha256(encoded).hexdigest(), meta_b64=base64.b64encode(encoded).decode())
+                elif case.startswith("v1"):
+                    intent["version"] = 1
+                    intent.pop("meta_b64", None)
+                    if case == "v1 after":
+                        meta.write_bytes(encoded)
+                save(path, checkpoint)
+                def artifacts():
+                    return {f.relative_to(run): f.read_bytes() for f in run.rglob("*") if f.is_file()}
+                before = artifacts()
+                result = self.command(self.lone / "librarian.py", "--recover-run", run.name,
+                                      "--outdir", run.parent.parent, "--who", "Resumer", "--reason", "Later recovery")
+                if case in ("original", "LF", "CRLF", "v1 after"):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(meta.read_bytes(), encoded)
+                    self.assertEqual(hashlib.sha256(encoded).hexdigest(), intent["after"])
+                    final = json.loads(path.read_bytes())
+                    self.assertEqual(final["recovery"], json.loads(encoded)["recovery"])
+                    self.assertEqual(final["recovery"]["who"], "Planner")
+                    self.assertEqual(final["finished"], final["recovery"]["at"])
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(artifacts(), before)
+        self.assertEqual(planned["version"], 2)
+
     def test_recovery_profile_publication_interruptions_check_both_metadata_versions(self):
         source = self.search(self.lone, self.study)
         for stop in ("before-meta", "before-final-state"):
@@ -225,20 +376,7 @@ sys.exit(lib.main())"""
                         save(path, data)
                     if damage in ("absent", "unexpected meta"):
                         meta_path.unlink()
-                    harness = """import sys
-sys.path.insert(0,sys.argv.pop(1))
-import librarian as lib
-stop=sys.argv.pop(1)
-write=lib.atomic_json
-def interrupt(path, value, *args, **kwargs):
-    if ((stop=='before-meta' and path.name=='meta.json') or
-        (stop=='before-final-state' and path.name=='state.json' and value.get('status')!='running')):
-        raise OSError('injected interruption')
-    write(path,value,*args,**kwargs)
-lib.atomic_json=interrupt
-sys.exit(lib.main())"""
-                    result = self.command("-c", harness, ROOT, stop, "--recover-run", run.name,
-                                          "--outdir", run.parent.parent)
+                    result = self.interrupt(run, stop)
                     self.assertIn("injected interruption", result.stderr)
                     if damage == "unexpected meta":
                         save(meta_path, {})

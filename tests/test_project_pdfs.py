@@ -207,6 +207,38 @@ class PdfDownloadTests(unittest.TestCase):
                 self.assertNotIn(private, content)
         self.assertEqual(original.read_bytes(), before)
 
+    def test_pdf_attribution_accepts_dash_text_and_apostrophe_url_paths(self):
+        self.add(dict(record(), is_oa=False, oa_pdf=""))
+        for option, text in (("--rea", "- use source https://paper.invalid/read?scope=dash-private#dash-fragment"),
+                             ("--who", "Reader at https://paper.invalid/O'Brien?view=apostrophe-private#apostrophe-fragment")):
+            with self.subTest(option=option):
+                result = subprocess.run([sys.executable, "-I", str(ROOT / "project.py"), "download-pdfs",
+                                         "--outdir", str(self.out), option, text], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                history = project.history_entries(self.out, project.load_project(self.out), {})
+                published = [json.dumps([ev for ev in history if ev["action"].startswith("pdf_")]),
+                             result.stdout, result.stderr]
+                published.extend(p.read_text(encoding="utf-8") for pattern in ("logs/project*.log", "pdfs/downloads/*/state.json")
+                                 for p in self.out.glob(pattern))
+                self.assertTrue(any("paper.invalid" in text for text in published))
+                for content in published:
+                    prefix = "dash" if option == "--rea" else "apostrophe"
+                    self.assertNotIn(prefix + "-private", content)
+                    self.assertNotIn(prefix + "-fragment", content)
+
+        self.add(record("10.5555/transfer"))
+        reason = "Read at https://paper.invalid/O'Brien?view=transfer-private#transfer-fragment"
+        with patch.object(pdf_downloads, "_open", return_value=Response()):
+            state = pdf_downloads.download(self.out, who="Reader", reason=reason)
+        transfers = [e for e in project.history_entries(self.out, project.load_project(self.out), {})
+                     if e["action"] == "pdf_transfer"]
+        self.assertTrue(transfers)
+        for evidence in (state, transfers):
+            published = json.dumps(evidence)
+            self.assertIn("paper.invalid/O'Brien", published)
+            self.assertNotIn("transfer-private", published)
+            self.assertNotIn("transfer-fragment", published)
+
     def test_merged_retry_preserves_first_parents_prior_title_privacy(self):
         capability = "fixture-previous-link-value"
         first = dict(record("10.5555/a"), title="Study " + capability)

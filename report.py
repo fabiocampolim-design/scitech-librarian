@@ -438,11 +438,15 @@ def _archived_replays(run, meta, records, junk):
     return set(), {}
 
 
-def _run_probes(meta, counts):
+def _count_mismatch(error):
+    return error.get("kind") == "count_mismatch" or bool(error.get("coverage_mismatch"))
+
+
+def _run_probes(meta, counts, errors):
     if not meta.get("counts_only"):
         return set()
     return {(block, backend) for block, calls in counts.items() for backend, value in calls.items()
-            if _int(value) != 0}
+            if _int(value) != 0 or _count_mismatch(errors.get(block, {}).get(backend, {}))}
 
 
 def load_run(run: Path, *, with_context=True) -> dict:
@@ -469,6 +473,7 @@ def load_run(run: Path, *, with_context=True) -> dict:
         member = {"path": run, "id": run.name, "kind": "run", "meta": meta,
                   "date": meta.get("started") or _project._stamp_to_date(run.name)}
         for r in _project.member_records(member):
+            r["_member_kind"] = "run"
             raw.setdefault(f"{r['block']}_{r['backend']}", []).append(r)
         if uniq and not raw:
             raise ValueError(f"{run / 'records'}: missing raw records for the archived bibliography")
@@ -476,10 +481,14 @@ def load_run(run: Path, *, with_context=True) -> dict:
         for f in sorted((run / "records").glob("*.json")):
             raw[f.stem] = _json(f, [])
             for index, row in enumerate(raw[f.stem]):
-                row.setdefault("member", run.name)
-                row.setdefault("occurrence_id", f"{run.name}/{f.stem}/{index}")
+                row["_member_kind"] = "run"
+                if not row.get("member"):
+                    row["member"] = run.name
+                if not row.get("occurrence_id"):
+                    row["occurrence_id"] = f"{run.name}/{f.stem}/{index}"
                 row.setdefault("block", f.stem.rsplit("_", 1)[0])
                 row.setdefault("backend", f.stem.rsplit("_", 1)[-1])
+        _standalone_legacy_oa(raw, uniq, run.name)
         if raw and not (run / "all_records.json").exists():
             raise ValueError(f"{run}: missing all_records.json")
     omitted = Counter()
@@ -508,7 +517,7 @@ def load_run(run: Path, *, with_context=True) -> dict:
     for r in uniq:
         r.setdefault("found_by", [r.get("backend", "?")])
     return {"run": run, "stamp": meta.get("run_id") or meta.get("stamp") or run.name, "meta": meta,
-            "nonempty_or_unknown_probes": _run_probes(meta, counts),
+            "nonempty_or_unknown_probes": _run_probes(meta, counts, errors),
             "counts": counts, "errors": errors, "state": state.get("status"), "oa": _run_oa(run, meta), "queries": queries, "blocks": blocks,
             "block_names": block_names, "backends": backends,
             "unique": uniq, "raw": raw, "junk": junk, "prisma": prisma,
@@ -655,7 +664,7 @@ def _extra_members(files, reserved=()):
         _project.tag_occurrences(recs, ident + "/" + str(path))
         for r in recs:
             r.update(block=r.get("block") or "MANUAL", backend="manual:" + ident,
-                     member=ident, member_date=date)
+                     member=ident, member_date=date, _member_kind="manual")
         yield {"id": ident, "kind": "manual", "path": path, "date": date,
                "label": "given on the command line (not stored)", "method": "other",
                "source": {"origin": str(path), "method": "other"}, "_records": recs,
@@ -997,7 +1006,7 @@ def _corroborated_run_scope(run):
 def _scope_overlaps(member, blocks, backends, aliases):
     if "archived_call_scope" not in member:
         return True
-    if blocks == [] or (backends is not None and all(b.startswith("manual:") for b in backends)):
+    if blocks == [] or backends == []:
         return False
     scope = member["archived_call_scope"]
     return scope is None or any((blocks is None or aliases.get(block, block) in blocks)
@@ -1040,6 +1049,7 @@ def _member_population(m, aliases):
         recs = _archived_references(recs, omitted, replay_ids)
         dropped = _archived_references(dropped, omitted, replay_ids)
     for r in chain(recs, dropped):
+        r["_member_kind"] = m["kind"]
         r.pop("_retry_slot", None)
         r.pop("_retry_reference", None)
         r.pop("_review_reference", None)
@@ -1216,6 +1226,7 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
                 comparison_paths.add(m["path"])
     retry_conflicts, retry_surpluses = {}, {}
     counts_only_searches, nonempty_or_unknown_probes = set(), set()
+    contradicted_probes, resolved_probes = defaultdict(set), defaultdict(set)
     retry_acquired, credited_slots, estimated_calls = Counter(), set(), set()
     order = {m["path"]: index for index, m in enumerate(archive)}
     backends, cfg = [], {}
@@ -1326,6 +1337,19 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
                 search = retry_roots.get(m["id"], m["id"])
                 call = (search, original, b)
                 observations[call][m["id"]] = _int(v)
+                if meta.get("counts_only") and _int(v) == 0:
+                    if _count_mismatch(e or {}):
+                        contradicted_probes[call].add(m["id"])
+                    elif e is None:
+                        # Only a successful zero in the verified retry chain resolves
+                        # an ancestor's contradictory sample. Siblings remain independent.
+                        attempt = m
+                        while attempt.get("retry_root"):
+                            parent = attempt["meta"]["retry_of"]
+                            if parent in resolved_probes[call]:
+                                break
+                            resolved_probes[call].add(parent)
+                            attempt = earlier_attempts[parent]
                 if meta.get("acquisition", {}).get(original, {}).get(b, {}).get("hit_count_kind") == "estimate":
                     estimated_calls.add(call)
                 totals = m["counts"].setdefault(n, {})
@@ -1352,11 +1376,11 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
             value = None
         else:
             value = next((v for v in values.values() if v is not None), None)
-        if search in counts_only_searches and value != 0:
+        call = (search, original, b)
+        if search in counts_only_searches and (value != 0 or contradicted_probes[call] - resolved_probes[call]):
             nonempty_or_unknown_probes.add((n, b))
         if value is not None:
             known_counts[n][b] += value
-            call = (search, original, b)
             if retry_acquired[call] > value and call not in estimated_calls:
                 retry_surpluses[call] = (value, retry_acquired[call])
         previous = counts[n].get(b, 0)
@@ -1600,8 +1624,8 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
                                           for m in possible)
             d["incomplete_counts"] = any({"counts", "manifest"}.intersection(m.get("damage", {})) for m in possible)
             # Credit a linked export to its first matching import in this view.
-            d["raw"] = {k: rows for k, rows in d["raw"].items()
-                        if rows and _occurrence_member(rows[0])[0] != "manual"}
+            d["raw"] = {k: [r for r in rows if _occurrence_member(r)[0] != "manual"]
+                        for k, rows in d["raw"].items()}
             _manual_selection(d, backends, blocks)
         d["raw"] = {k: [r for r in rs if selected_occurrence(r)] for k, rs in d["raw"].items()}
         rows = chain.from_iterable(d["raw"].values())
@@ -1683,9 +1707,35 @@ def _key(r: dict):
     return "occurrence:" + r["occurrence_id"] if r.get("occurrence_id") else ""
 
 
+_OA_FIELDS = ("is_oa", "oa_pdf", "oa_url", "oa_version")
+
+
+def _standalone_oa_observations(row, source):
+    if row.get("oa_evidence"):
+        return row["oa_evidence"]
+    if type(row.get("is_oa")) is not bool:
+        return []
+    return [dict({key: row[key] for key in _OA_FIELDS if key in row}, source=source, block=row.get("block", ""))]
+
+
+def _standalone_legacy_oa(raw, combined, member):
+    # Older writers sometimes saved DOI-level observations only in the combined
+    # file. As in project.member_records, a raw observation takes precedence
+    # across the entire archive, before selecting providers.
+    observed = {_key(r) for rows in raw.values() for r in rows if "is_oa" in r or r.get("oa_evidence")}
+    legacy = defaultdict(list)
+    for r in combined:
+        if r.get("doi") and _key(r) not in observed:
+            legacy[_key(r)].extend(_standalone_oa_observations(r, "all_records.json@" + member))
+    for rows in raw.values():
+        for r in rows:
+            if legacy.get(_key(r)):
+                r["oa_evidence"] = legacy[_key(r)]
+
+
 def _standalone_unique(rows):
     """Apply the lone acquisition writer's richest-citation ordering to selected occurrences."""
-    unique = {}
+    unique, observations = {}, defaultdict(list)
     for row in sorted(rows, key=lambda r: r["cited_by"] if r.get("cited_by") is not None else -1, reverse=True):
         key = _key(row)
         if key not in unique:
@@ -1696,11 +1746,30 @@ def _standalone_unique(rows):
             selected["found_by"].append(source)
         if block not in selected["blocks"]:
             selected["blocks"].append(block)
+        for observation in _standalone_oa_observations(row, source):
+            if observation not in observations[key]:
+                observations[key].append(observation)
+        if row.get("oa_conflict"):
+            selected["oa_conflict"] = True
+    for key, evidence in observations.items():
+        selected = unique[key]
+        selected["oa_evidence"] = evidence
+        if len({obs["is_oa"] for obs in evidence}) > 1:
+            selected["oa_conflict"] = True
+        if selected.get("oa_conflict"):
+            for field in _OA_FIELDS:
+                selected.pop(field, None)
+        else:
+            selected["is_oa"] = evidence[0]["is_oa"]
+            for obs in evidence:
+                for field in _OA_FIELDS[1:]:
+                    if obs.get(field) and not selected.get(field):
+                        selected[field] = obs[field]
     return list(unique.values())
 
 
 def _occurrence_member(r):
-    return ("manual" if r.get("backend", "").startswith("manual:") else "run", r.get("member"))
+    return r.get("_member_kind", "run"), r.get("member")
 
 
 def _first_in_selection(d):
@@ -1991,14 +2060,13 @@ def stats(d: dict) -> dict:
     selected_blocks = set(d["block_names"])
     allocation_unknown = any(not set(rows).issubset(selected_blocks)
                              for _, rows in d.get("unallocated_blocks", {}).values())
-    mismatch = any(e.get("kind") == "count_mismatch" or e.get("coverage_mismatch")
-                   for _, _, _, e in _failed_calls(d))
+    mismatch = any(_count_mismatch(e) for _, _, _, e in _failed_calls(d))
     result["db_unacquired"] = (hits - acquired if hits is not None and acquired is not None and hits >= acquired
                                and not (estimated or allocation_unknown or mismatch or d.get("visible_count_issues")
                                         or d.get("manual_surpluses") or any(_selected_retry_surpluses(d))) else None)
     probes = d.get("nonempty_or_unknown_probes")
     if probes is None:
-        probes = _run_probes(d["meta"], counts)
+        probes = _run_probes(d["meta"], counts, d.get("errors", {}))
     unresolved_probe = any(block in selected_blocks and backend in backends for block, backend in probes)
     result["db_to_screen"] = None if unresolved_probe else result["db_unique"]
     result["n_displayed"] = len(d["unique"])

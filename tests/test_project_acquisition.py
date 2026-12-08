@@ -313,6 +313,33 @@ class AcquisitionTests(unittest.TestCase):
         self.assertEqual(read(page)["response"], reply)
         self.assertEqual(read(run / "errors.json")["A"]["ads"]["retrieved"], 0)
 
+        file = self.out / "citation.json"
+        project.write_json(file, [{"title": "Cited", "doi": "10.5555/cited"}])
+        project.ingest(self.out, [file], name="Citation", method="citation", block="A")
+        for args in (["screen", "10.5555/cited", "fulltext", "include"], ["link-study", "Study", "10.5555/cited"]):
+            result = subprocess.run([sys.executable, str(ROOT / "project.py"), *args, "--outdir", str(self.out),
+                                     "--who", "Reviewer", "--reason", "Read citation"], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        direct = report.load_run(run)
+        for data in (direct, {k: v for k, v in direct.items() if k != "nonempty_or_unknown_probes"},
+                     report.load_project(self.out)):
+            with self.subTest(project=bool(data["project"]), indexed="nonempty_or_unknown_probes" in data):
+                flow = report.prisma_numbers(data, report.stats(data))
+                self.assertEqual((flow["identified"], flow["db_acquired"], flow["db_unacquired"]), (0, 0, None))
+                self.assertIsNone(flow["to_screen"])
+                if data["project"]:
+                    self.assertEqual(flow["other_assessed"], 1)
+                    self.assertIsNone(flow["reports_included"])
+                    self.assertIsNone(flow["studies_included"])
+
+        empty = {"response": {"numFound": 0, "docs": []}}
+        for extra, expected in (([], None), (["--retry-of", run.name], 0)):
+            status, console = self.search([empty], self.args + ["--counts-only", *extra])
+            self.assertEqual(status, 0, console)
+            data = report.load_project(self.out)
+            self.assertEqual(report.stats(data)["db_to_screen"], expected)
+            self.assertIn(run.name, " ".join(report.diagnostics(data)))
+
     def test_empty_scopus_result_marker_is_not_a_returned_record(self):
         args = [("scopus" if arg == "ads" else arg) for arg in self.args]
         empty = {"search-results": {"opensearch:totalResults": "0",

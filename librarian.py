@@ -27,6 +27,7 @@ See .env.example for variable names. Searches use documented APIs.
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import csv
 import errno
@@ -3407,26 +3408,71 @@ def _verify_posthoc_oa(run, projections, combined_target):
     return projections[combined_target][0]
 
 
-def _recovery_meta_written(state, meta, digest):
-    """Recognize only the two exact metadata versions in an unfinished legacy recovery."""
+_MAX_RECOVERY_META = 16 * 1024 * 1024
+
+
+def _recovery_target(state, previous_bytes):
+    """Read an immutable publication target and locate the interrupted metadata replacement."""
     intent = state["recovery_projection"]
-    if (state["status"] != "running" or "combined_projection" in state or not isinstance(intent, dict)
-            or set(intent) != {"version", "profile", "before", "after"}
-            or type(intent["version"]) is not int or intent["version"] != 1
+    if not isinstance(intent, dict):
+        raise ValueError("invalid recovery projection checkpoint")
+    version = intent.get("version")
+    fields = {"version", "profile", "before", "after"}
+    if version == 2:
+        fields.add("meta_b64")
+    if (state["status"] != "running" or "combined_projection" in state or set(intent) != fields
+            or type(version) is not int or version not in (1, 2)
             or intent["profile"] not in (_PROJECT_PROJECTION, _STANDALONE_PROJECTION)):
         raise ValueError("invalid recovery projection checkpoint")
     for field in ("before", "after"):
         value = intent[field]
         if field == "before" and value is None:
-            continue  # The original worker had not published metadata yet.
+            continue
         if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
             raise ValueError("invalid recovery metadata digest")
-    if digest == intent["before"] and "combined_projection" not in meta:
-        return False
-    if (digest == intent["after"] and meta.get("combined_projection") == intent["profile"]
-            and (meta.get("recovery") or {}).get("combined_projection") == intent["profile"]):
-        return True
-    raise ValueError("finalization metadata disagree with recovery checkpoint")
+    digest = hashlib.sha256(previous_bytes).hexdigest() if previous_bytes is not None else None
+    written = digest == intent["after"]
+    if not written and digest != intent["before"]:
+        raise ValueError("finalization metadata disagree with recovery checkpoint")
+    if version == 1:
+        if not written:
+            raise ValueError("version-1 recovery checkpoint lacks the intended metadata bytes")
+        encoded = previous_bytes
+    else:
+        payload = intent["meta_b64"]
+        if not isinstance(payload, str) or len(payload) > 4 * ((_MAX_RECOVERY_META + 2) // 3):
+            raise ValueError("invalid recovery metadata payload")
+        encoded = base64.b64decode(payload, validate=True)
+        if (len(encoded) > _MAX_RECOVERY_META or base64.b64encode(encoded).decode("ascii") != payload
+                or hashlib.sha256(encoded).hexdigest() != intent["after"]):
+            raise ValueError("recovery metadata payload disagrees with checkpoint")
+    target = json.loads(encoded.decode("utf-8"))
+    newline = "\r\n" if b"\r\n" in encoded else "\n"
+    if json.dumps(target, ensure_ascii=False, indent=2).replace("\n", newline).encode("utf-8") != encoded:
+        raise ValueError("recovery payload is not the exact output of the metadata writer")
+    receipt = target.get("recovery") if isinstance(target, dict) else None
+    confirmed = not state.get("writer_protocol")
+    if (not isinstance(receipt, dict) or target.get("combined_projection") != intent["profile"]
+            or receipt.get("combined_projection") != intent["profile"]
+            or receipt.get("confirmed_stopped") is not confirmed
+            or any(k not in receipt or receipt[k] is not None and not isinstance(receipt[k], str)
+                   for k in ("who", "reason")) or not isinstance(receipt.get("at"), str)
+            or datetime.fromisoformat(receipt["at"]).tzinfo is None):
+        raise ValueError("invalid recovery attribution in planned metadata")
+    return encoded, target, written
+
+
+def _publish_recovery_bytes(path, encoded):
+    # Keep the original writer's line endings when recovery moves between hosts.
+    tmp = path.with_name(f".{path.name}-{uuid.uuid4()}.tmp")
+    try:
+        with tmp.open("xb") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _validate_recovery_meta(run, state, meta, terminal):
@@ -3483,6 +3529,26 @@ def _missing_call_error(started, pair, received, has_page):
                         "No saved evidence establishes whether this call started.")}
 
 
+def _check_call_outcome(stem, call, entry, limits, backend, limit, hits, received, retained, error):
+    figures = {"reported_hits": hits, "retrieved": received, "retained": retained, "requested_limit": limit}
+    if (not isinstance(call, dict) or any(k not in call or _page_digest(call[k]) != _page_digest(v)
+                                           for k, v in figures.items()) or not error and hits is None):
+        raise ValueError(f"{stem}: saved outcome disagrees with page evidence")
+    if "hit_count_kind" in call and (call["hit_count_kind"] != "estimate" or entry.get("hit_count_kind") != "estimate"):
+        raise ValueError(f"{stem}: call hit classification disagrees with archived provider")
+    # Earlier writers did not implement estimates. Only an explicitly classified
+    # call can use the estimated-provider stopping rules.
+    definition = dict(entry, hit_count_kind=call.get("hit_count_kind"))
+    expected = _outcome(definition, limit, hits, received, retained, error)
+    reasons = {expected["stop_reason"]}
+    if error and expected["stop_reason"] in ("repeated_token", "provider_limit", "unknown_stage"):
+        reasons.add("incomplete")  # older failure vocabulary
+    if (call.get("stop_reason") not in reasons or "ordering" in call and call["ordering"] != expected["ordering"]
+            or backend in limits and "effective_limit" in call
+            and _page_digest(call["effective_limit"]) != _page_digest(limits[backend])):
+        raise ValueError(f"{stem}: saved call semantics disagree with archived evidence")
+
+
 def _finalize_recovery(run, state, project, who, reason, confirmed):
     """Validate all source checkpoints and existing derivatives before publishing any recovery output."""
     if "bibliography_version" in state and (type(state["bibliography_version"]) is not int
@@ -3513,13 +3579,24 @@ def _finalize_recovery(run, state, project, who, reason, confirmed):
             or any(p.is_dir() and p.name not in stems for p in (run / "pages").glob("*"))):
         raise ValueError("unexpected block/provider evidence")
     started = datetime.strptime(run.name[:15], "%Y%m%dT%H%M%S").strftime("%Y-%m-%d %H:%M:%S")
-    previous = _recovery_json(run / "meta.json", dict, None if terminal else {})
     meta_path = run / "meta.json"
-    meta_digest = hashlib.sha256(meta_path.read_bytes()).hexdigest() if meta_path.exists() else None
+    prior_bytes = meta_path.read_bytes() if meta_path.exists() or terminal else None
+    previous = json.loads(prior_bytes.decode("utf-8")) if prior_bytes is not None else {}
+    if prior_bytes is not None and (not isinstance(previous, dict) or not previous):
+        raise ValueError(f"{meta_path}: invalid finalization metadata")
     pending = state.get("recovery_projection")
-    meta_written = _recovery_meta_written(state, previous, meta_digest) if "recovery_projection" in state else False
-    meta_state = dict(state, combined_projection=pending["profile"]) if meta_written else state
+    target = encoded = None
+    meta_state, meta_written = state, False
+    if "recovery_projection" in state:
+        encoded, target, meta_written = _recovery_target(state, prior_bytes)
+        bound_state = dict(state, combined_projection=pending["profile"])
+        _validate_recovery_meta(run, bound_state, target, terminal=False)
+        if meta_written:
+            meta_state = bound_state
     _validate_recovery_meta(run, meta_state, previous, terminal)
+    if meta_written and pending["before"] is None:
+        # Reconstruct from the original absent manifest and independent call checkpoints.
+        previous = {}
     written = terminal or pending is not None
     old_counts = _recovery_json(run / "counts.json", dict, None if written else {})
     errors = _recovery_json(run / "errors.json", dict, None if written else {})
@@ -3576,13 +3653,8 @@ def _finalize_recovery(run, state, project, who, reason, confirmed):
             if call is not None:
                 if page_error and not error:
                     raise ValueError(f"{stem}: page failure absent from saved call")
-                figures = {"reported_hits": hits, "retrieved": received, "retained": len(kept), "requested_limit": limit}
-                if (not isinstance(call, dict) or any(k not in call or _page_digest(call[k]) != _page_digest(v)
-                                                      for k, v in figures.items())
-                        or bool(error) != (call.get("stop_reason") in {"incomplete", "not_attempted", "interrupted",
-                                                                      "unknown_stage", "repeated_page",
-                                                                      "repeated_token", "provider_limit"})):
-                    raise ValueError(f"{stem}: saved outcome disagrees with page evidence")
+                _check_call_outcome(stem, call, entry, state.get("effective_limits", {}), backend,
+                                    limit, hits, received, len(kept), error)
             else:
                 if error is None:
                     error = (dict(page_error, retrieved=received) if page_error else
@@ -3633,8 +3705,10 @@ def _finalize_recovery(run, state, project, who, reason, confirmed):
             raise ValueError("published history disagrees with archived count evidence")
     if terminal:
         return  # Validated final derivatives are immutable; the caller can now publish history.
-    now = datetime.now(timezone.utc).isoformat()
-    receipt = previous.get("recovery") or {"who": who, "reason": reason, "at": now, "confirmed_stopped": confirmed}
+    receipt = previous.get("recovery") or (target or {}).get("recovery")
+    if receipt is None:
+        receipt = {"who": who, "reason": reason, "at": datetime.now(timezone.utc).isoformat(),
+                   "confirmed_stopped": confirmed}
     final = {k: v for k, v in state.items() if k not in ("inputs", "recovery_projection")}
     bind_recovery = "combined_projection" not in state
     if bind_recovery:
@@ -3644,14 +3718,23 @@ def _finalize_recovery(run, state, project, who, reason, confirmed):
         raise ValueError("invalid finalization status")
     final.update(status=previous.get("status", "partial"), finished=previous.get("finished", receipt["at"]),
                  recovery=receipt)
-    if meta_written:
-        atomic_json(run / "state.json", final)
-        return
     meta = dict(previous, **final)
     meta.update(stamp=run.name[:15], started=started, recorded_at=state["started"],
                 interrupted=previous.get("interrupted", True),
                 archive_version=2, record_files=manifest, junk_count=len(junk), acquisition=calls,
                 checked_repeated_pages=bool(state.get("writer_protocol")))
+    if target is not None:
+        if _page_digest(meta) != _page_digest(target):
+            raise ValueError("reconstructed metadata disagree with immutable recovery target")
+        # The intent is committed only after validated derivatives are published.
+        if not meta_written:
+            _publish_recovery_bytes(meta_path, encoded)
+        atomic_json(run / "state.json", final)
+        return
+    if bind_recovery:
+        encoded = json.dumps(meta, ensure_ascii=False, indent=2).replace("\n", os.linesep).encode("utf-8")
+        if len(encoded) > _MAX_RECOVERY_META:
+            raise ValueError("planned recovery metadata exceed the 16 MiB checkpoint limit")
     for key, value in scope.items():
         if not (run / (key + ".json")).exists():
             atomic_json(run / (key + ".json"), value)
@@ -3670,12 +3753,13 @@ def _finalize_recovery(run, state, project, who, reason, confirmed):
         (run / "run.log").write_text("Offline recovery after interruption. See meta.json and errors.json.\n",
                                      encoding="utf-8")
     if bind_recovery:
-        # Both supported atomic_json writers use UTF-8 and native text newlines.
-        encoded = json.dumps(meta, ensure_ascii=False, indent=2).replace("\n", os.linesep).encode("utf-8")
-        intent = {"version": 1, "profile": profile, "before": meta_digest,
-                  "after": hashlib.sha256(encoded).hexdigest()}
+        intent = {"version": 2, "profile": profile,
+                  "before": hashlib.sha256(prior_bytes).hexdigest() if prior_bytes is not None else None,
+                  "after": hashlib.sha256(encoded).hexdigest(), "meta_b64": base64.b64encode(encoded).decode("ascii")}
         atomic_json(run / "state.json", dict(state, recovery_projection=intent))
-    atomic_json(meta_path, meta)
+        _publish_recovery_bytes(meta_path, encoded)
+    else:
+        atomic_json(meta_path, meta)
     atomic_json(run / "state.json", final)
 
 

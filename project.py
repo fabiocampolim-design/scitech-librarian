@@ -121,6 +121,11 @@ def _pdf_log_command(argv):
     # The download worker records equivalent references after resolving every
     # operand in the selected members. Unverified spellings can contain titles.
     for argument in argv:
+        if placeholder == "[see PDF attribution]":
+            # A successfully parsed required value can start with a dash (e.g. "- use copy").
+            result.append(placeholder)
+            placeholder = ""
+            continue
         if argument.startswith("-"):
             option, equals, _ = argument.partition("=")
             placeholder = ""
@@ -129,10 +134,10 @@ def _pdf_log_command(argv):
             elif option in ("--w", "--wh", "--who", "--rea", "--reas", "--reaso", "--reason"):
                 placeholder = "[see PDF attribution]"
             result.append(option + equals + placeholder if placeholder and equals else argument)
+            if equals and placeholder == "[see PDF attribution]":
+                placeholder = ""
         else:
             result.append(placeholder or argument)
-            if placeholder == "[see PDF attribution]":
-                placeholder = ""
     return result
 
 
@@ -1687,7 +1692,8 @@ def select_members(outdir, available, operands):
 
 def tag_occurrences(records, prefix):
     for index, r in enumerate(records):
-        r.setdefault("occurrence_id", f"{prefix}/{index}")
+        if not r.get("occurrence_id"):
+            r["occurrence_id"] = f"{prefix}/{index}"
 
 
 def _accepted_records(src, digest):

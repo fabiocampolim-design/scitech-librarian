@@ -242,6 +242,21 @@ class ScreeningAssistanceTests(unittest.TestCase):
                   "records": [{k: row[k] for k in fields} for row in saved["records"]]}
         self.assertEqual(saved["input_sha256"], hashlib.sha256(self.api()._encoded(inputs)).hexdigest())
 
+    def test_historical_automatic_provider_with_manual_prefix_uses_run_origin(self):
+        run = self.out / "runs/20260101T120000"
+        provider = "manual:index"
+        row = {"title": "Historical", "doi": "10.5555/run", "backend": provider, "block": "A"}
+        for name, data in (("counts", {"A": {provider: 1}}), ("records/legacy", [row]), ("all_records", [row])):
+            project.write_json(run / (name + ".json"), data)
+        raw = (run / "records/legacy.json").read_bytes()
+        self.cli("suggest-screening", "--rules", str(self.rules()))
+        path, = self.out.glob("screening_assistance/*/artifact.json")
+        saved = json.loads(path.read_bytes())
+        self.assertEqual(saved["records"][0]["members"], ["runs/" + run.name])
+        data = report.apply_filters(report.load_project(self.out), backends=[provider])
+        self.assertEqual([r["title"] for r in data["unique"]], ["Historical"])
+        self.assertEqual((run / "records/legacy.json").read_bytes(), raw)
+
     def test_duplicate_imports_use_richest_abstract_and_keep_both_member_references(self):
         first = self.add({"doi": "10.5555/a", "title": "Quantum paper"})
         second = self.add({"doi": "10.5555/A", "title": "Quantum paper", "abstract": "Lattice evidence"})
