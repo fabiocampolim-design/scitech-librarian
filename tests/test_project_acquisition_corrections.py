@@ -24,8 +24,17 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def archive_bytes(run):
-    return {p.relative_to(run).as_posix(): p.read_bytes() for p in run.rglob("*") if p.is_file()}
+def archive_snapshot(run):
+    """Compare archive evidence byte for byte and track OS lock sidecars by presence."""
+    evidence, locks = {}, set()
+    for path in run.rglob("*"):
+        if path.is_file():
+            name = path.relative_to(run).as_posix()
+            if name in {"writer.lock", "all_records.lock"}:
+                locks.add(name)
+            else:
+                evidence[name] = path.read_bytes()
+    return evidence, locks
 
 
 def cross(rows=None, total=2, token=None):
@@ -39,7 +48,7 @@ class Corrections(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.query = self.root / "queries.json"
         self.query.write_text('{"A":{"groups":[["stars"]]}}')
         stack = ExitStack()
@@ -323,9 +332,9 @@ class Corrections(unittest.TestCase):
                 with patch.object(lib, "_json", side_effect=AssertionError("offline recovery")):
                     code, msg = self.cli(args)
                     self.assertEqual(code, 0, msg)
-                    evidence = archive_bytes(run)
+                    evidence = archive_snapshot(run)
                     self.assertEqual(self.cli(args)[0], 0)
-                    self.assertEqual(evidence, archive_bytes(run))
+                    self.assertEqual(evidence, archive_snapshot(run))
                 data = report.load_run(run)
                 call = data["meta"]["acquisition"]["A"]["crossref"]
                 persisted = point not in ("_safe_response", "page_persist")
@@ -479,13 +488,13 @@ class Corrections(unittest.TestCase):
             before = path.read_bytes()
             path.write_text(json.dumps(invalid))
             with self.subTest(file=file):
-                invalid_archive = archive_bytes(run)
+                invalid_archive, locks = archive_snapshot(run)
                 self.assertEqual(self.recover(run)[0], 1)
                 self.assertFalse(history.exists())
                 self.assertEqual(read(path), invalid)
-                self.assertEqual(archive_bytes(run), {"all_records.lock": b""} | invalid_archive)
+                self.assertEqual(archive_snapshot(run), (invalid_archive, locks | {"all_records.lock"}))
             path.write_bytes(before)
-        before = archive_bytes(run)
+        before = archive_snapshot(run)
         publish = lib._publish_or_report
         def publish_while_locked(path):
             for name in ("writer", "all_records.json"):
@@ -496,7 +505,7 @@ class Corrections(unittest.TestCase):
         with patch.object(lib, "_publish_or_report", publish_while_locked):
             self.assertEqual(self.recover(run)[0], 0)
         self.assertEqual(self.recover(run)[0], 0)
-        self.assertEqual(before, archive_bytes(run))
+        self.assertEqual(before, archive_snapshot(run))
         self.assertEqual([r["count"] for r in lib.read_history(history)], ["2"])
 
     def test_legacy_counts_only_validates_saved_sample_and_keeps_bodyless_success(self):
@@ -874,10 +883,11 @@ class Corrections(unittest.TestCase):
             if path.name == "all_records.json":
                 self.assertIs(read(run / "records/A_crossref.json")[0]["is_oa"], False)
                 self.assertNotIn("is_oa", read(path)[0])
-                before = {p: p.read_bytes() for p in run.rglob("*") if p.is_file()}
+                before, locks = archive_snapshot(run)
+                self.assertEqual(locks, {"writer.lock", "all_records.lock"})
                 attempts.append(self.recover(run))
                 self.assertFalse((self.root / "counts_history.csv").exists())
-                self.assertEqual(before, {p: p.read_bytes() for p in run.rglob("*") if p.is_file()})
+                self.assertEqual(archive_snapshot(run), (before, locks))
             return save(outdir, path, *args, **kwargs)
         with patch.dict(os.environ, UNPAYWALL_EMAIL="test@example.invalid"), patch.object(
                 lib, "unpaywall", return_value={"is_oa": False}), patch.object(project.audit, "versioned_write", check_during_write):
@@ -929,32 +939,31 @@ class Corrections(unittest.TestCase):
             worker = pool.submit(project.oa_pass, self.root, [run.name], who="Librarian", reason="Find accessible copies")
             try:
                 self.assertTrue(ready.wait(5))
-                before = archive_bytes(run)
-                self.assertNotIn("writer.lock", before)
-                self.assertEqual(before["all_records.lock"], b"")
+                before, locks = archive_snapshot(run)
+                self.assertEqual(locks, {"all_records.lock"})
                 with patch.object(lib, "_publish_or_report", publish_after_retained_write):
                     code, msg = self.recover(run)
                 self.assertEqual((code, history.exists()), (1, False), msg)
                 self.assertIn("active writer", msg)
-                self.assertEqual(archive_bytes(run), before | {"writer.lock": b""})
+                self.assertEqual(archive_snapshot(run), (before, {"writer.lock", "all_records.lock"}))
                 write_retained.set()
                 self.assertTrue(halfway.wait(5))
-                partial = archive_bytes(run)
+                partial = archive_snapshot(run)
                 code, msg = self.recover(run)
                 self.assertEqual(code, 1, msg)
                 self.assertIn("active writer", msg)
                 self.assertFalse(history.exists())
-                self.assertEqual(archive_bytes(run), partial)
+                self.assertEqual(archive_snapshot(run), partial)
             finally:
                 write_retained.set()
                 finish.set()
             worker.result(timeout=5)
 
-        before = archive_bytes(run)
+        before = archive_snapshot(run)
         for _ in range(2):
             code, msg = self.recover(run)
             self.assertEqual(code, 0, msg)
-            self.assertEqual(archive_bytes(run), before)
+            self.assertEqual(archive_snapshot(run), before)
         self.assertEqual([r["count"] for r in lib.read_history(history)], ["2"])
         data = report.load_run(run)
         self.assertEqual((data["meta"]["acquisition"]["A"]["crossref"]["retrieved"], len(data["unique"])), (2, 1))

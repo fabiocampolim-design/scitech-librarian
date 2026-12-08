@@ -21,7 +21,7 @@ class PublicationTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="guard's fixture ")
         self.addCleanup(tmp.cleanup)
-        self.tmp = Path(tmp.name)
+        self.tmp = Path(tmp.name).resolve()
         self.repo = self.tmp / "source repo"
         self.repo.mkdir()
         self.remote = self.tmp / "destination.git"

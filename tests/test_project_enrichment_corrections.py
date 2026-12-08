@@ -360,13 +360,13 @@ class EnrichmentCorrections(unittest.TestCase):
         code, msg = self.cli(wos.main, "prep", *args)
         self.assertEqual(code, 0, msg)
         checklist = self.base / "CHECKLIST.md"
-        self.assertNotIn("SCI-EXPANDED ✅", checklist.read_text())
-        checklist.write_text("Reviewed ☑\n")
+        self.assertNotIn("SCI-EXPANDED ✅", checklist.read_text(encoding="utf-8"))
+        checklist.write_text("Reviewed ☑\n", encoding="utf-8")
         code, msg = self.cli(wos.main, "walk", *args, "--editions", "ESCI", "SSCI",
                              answers=["", "12x", "1,234", "2025-02-30", "2025-02-28", "", "13", ""])
         self.assertEqual(code, 0, msg)
         evidence = json.loads((self.base / "counts.json").read_text())
-        self.assertEqual(checklist.read_text(), "Reviewed ☑\n")
+        self.assertEqual(checklist.read_text(encoding="utf-8"), "Reviewed ☑\n")
         self.assertEqual(evidence["A"]["reported_hits"], 1234)
         self.assertEqual(evidence["A"]["search_date"], "2025-02-28")
         self.assertEqual(evidence["B"]["editions"], ["ESCI", "SSCI"])

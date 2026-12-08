@@ -33,7 +33,7 @@ class ProjectRetryTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.out = Path(temp.name)
+        self.out = Path(temp.name).resolve()
 
     def attempt(self, name, calls, *, parent=None, root=FIRST, partial=False, query="stellar", junk=(), backend="openalex"):
         run = self.out / "runs" / name

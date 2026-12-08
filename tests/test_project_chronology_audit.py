@@ -288,7 +288,7 @@ class ProgressTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
 
     def test_retained_bytes_for_distinct_workflow_records(self):
         for route in ("pdf", "openalex", "crossref"):
