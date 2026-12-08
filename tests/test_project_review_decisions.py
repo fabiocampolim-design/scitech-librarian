@@ -96,7 +96,7 @@ class ReviewDecisionTests(unittest.TestCase):
         self.cli("screen", "10.5555/a", "title", "exclude", reason="Wrong population")
         self.assertIsNone(self.figures()["excluded"])
         older = self.figures(year_to=2020)
-        self.assertEqual((older["screened"], older["excluded"]), (1, 1))
+        self.assertEqual((older["screened"], older["excluded"]), (None, None))
         self.assertIsNone(self.figures(year_from=2025)["screened"])
         self.cli("screen", "10.5555/b", "title", "include")
         self.cli("screen", "10.5555/b", "fulltext", "exclude", reason="Wrong intervention")
@@ -219,7 +219,7 @@ class ReviewDecisionTests(unittest.TestCase):
         self.add([{"title": "Pilot"}], "pilot", exploratory=True)
         self.cli("aggregate", "records_screened", "2", "--members", "manual/" + ident)
         self.assertEqual(self.figures()["screened"], 2)
-        self.assertIsNone(self.figures(year_to=2020)["screened"])
+        self.assertEqual(self.figures(year_to=2020)["screened"], 2)
         self.add([{"title": "New batch"}], "more")
         self.assertIsNone(self.figures()["screened"])
 

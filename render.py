@@ -51,18 +51,24 @@ def _flow_boxes(pn: dict) -> list[tuple[str, list[str]]]:
     _ = _tr(pn)
     m = _.num                                   # None -> '--'
     ident = [f"{b}: {m(k)}" for b, k in pn["identified_by"].items()]
+    if "db_acquired" in pn:
+        ident.extend([_("Database records acquired (n = {n})", n=m(pn["db_acquired"])),
+                      _("Database hits not acquired (n = {n})", n=m(pn["db_unacquired"]))])
+    exclusions = [f"{r} (n = {m(k)})" for r, k in pn["excluded_reasons"].items()]
+    if not exclusions:
+        exclusions.append(_("(n = {n})", n=m(pn.get("fulltext_excluded"))))
     boxes = [
         ("id-left", [_("Records identified from databases"), _("(n = {n})", n=m(pn["identified"]))] + ident),
         ("id-right", [_("Records removed before screening:"),
                       _("automation tools (venue filter) (n = {n})", n=m(pn["automation_removed"])),
                       _("duplicates removed (n = {n})", n=m(pn.get("db_duplicates_removed", pn["duplicates_removed"])))]),
-        ("sc-left", [_("Records screened (n = {n})", n=m(pn["screened"]))]),
+        ("sc-left", [_("Unique acquired records (n = {n})", n=m(pn.get("db_unique", pn.get("to_screen")))),
+                     _("Records screened (n = {n})", n=m(pn["screened"]))]),
         ("sc-right", [_("Records excluded (n = {n})", n=m(pn["excluded"]))]),
         ("sc-left2", [_("Reports sought for retrieval (n = {n})", n=m(pn["sought"]))]),
         ("sc-right2", [_("Reports not retrieved (n = {n})", n=m(pn["not_retrieved"]))]),
         ("sc-left3", [_("Reports assessed for eligibility (n = {n})", n=m(pn["assessed"]))]),
-        ("sc-right3", [_("Reports excluded:")] + (
-            [f"{r} (n = {m(k)})" for r, k in pn["excluded_reasons"].items()] or ["(n = --)"])),
+        ("sc-right3", [_("Reports excluded:")] + exclusions),
         ("in-left", [_("Studies included in review (n = {n})", n=m(pn["studies_included"])),
                      _("Reports of included studies (n = {n})", n=m(pn["reports_included"]))]),
     ]
@@ -73,13 +79,25 @@ def _flow_boxes(pn: dict) -> list[tuple[str, list[str]]]:
             other.extend([_("Within-route duplicates (n = {n})", n=m(pn["other_duplicates"])),
                           _("Also found in databases (n = {n})", n=m(pn["cross_route"])),
                           _("Unique to this route (n = {n})", n=m(pn["other_only"]))])
+        excluded = pn.get("other_title_excluded")
+        eligible = pn.get("other_only")
+        if eligible is not None and excluded is not None:
+            eligible -= excluded
+        else:
+            eligible = None
+        assessments = [_("Reports assessed for eligibility (n = {n})", n=m(pn["other_assessed"]))]
+        if pn["other_excluded_reasons"]:
+            assessments.extend(_("excluded: {r} (n = {n})", r=r, n=m(k))
+                               for r, k in pn["other_excluded_reasons"].items())
+        else:
+            assessments.append(_("Reports excluded:") + " " + _("(n = {n})", n=m(pn.get("other_fulltext_excluded"))))
         boxes += [
             ("ot-id", other),
+            ("ot-screen", [_("Excluded at title screening (n = {n})", n=m(excluded)),
+                           _("Eligible for retrieval (n = {n})", n=m(eligible))]),
             ("ot-sought", [_("Reports sought for retrieval (n = {n})", n=m(pn["other_sought"])),
                            _("not retrieved (n = {n})", n=m(pn["other_not_retrieved"]))]),
-            ("ot-assessed", [_("Reports assessed for eligibility (n = {n})", n=m(pn["other_assessed"]))]
-                            + [_("excluded: {r} (n = {n})", r=r, n=m(k))
-                               for r, k in pn["other_excluded_reasons"].items()]),
+            ("ot-assessed", assessments),
         ]
     if pn.get("other_by") and not pn["identified_by"]:
         boxes = [(key, lines) for key, lines in boxes if key.startswith("ot-") or key == "in-left"]
@@ -90,7 +108,7 @@ def _flow_boxes(pn: dict) -> list[tuple[str, list[str]]]:
 # separate PRISMA routes. Only the included-studies node is shared.
 _FLOW_ROWS = (
     ("id-left", "id-right", "ot-id"),
-    ("sc-left", "sc-right", None),
+    ("sc-left", "sc-right", "ot-screen"),
     ("sc-left2", "sc-right2", "ot-sought"),
     ("sc-left3", "sc-right3", "ot-assessed"),
     ("in-left", None, None),
@@ -99,14 +117,14 @@ _FLOW_EDGES = (
     ("id-left", "sc-left"), ("sc-left", "sc-left2"), ("sc-left2", "sc-left3"),
     ("sc-left3", "in-left"), ("id-left", "id-right"), ("sc-left", "sc-right"),
     ("sc-left2", "sc-right2"), ("sc-left3", "sc-right3"),
-    ("ot-id", "ot-sought"), ("ot-sought", "ot-assessed"), ("ot-assessed", "in-left"),
+    ("ot-id", "ot-screen"), ("ot-screen", "ot-sought"), ("ot-sought", "ot-assessed"), ("ot-assessed", "in-left"),
 )
 
 
 def _flow_layout(boxes):
     columns = [i for i in range(3) if any(row[i] in boxes for row in _FLOW_ROWS)]
     if "id-left" not in boxes:
-        return [(key,) for key in ("ot-id", "ot-sought", "ot-assessed", "in-left")]
+        return [(key,) for key in ("ot-id", "ot-screen", "ot-sought", "ot-assessed", "in-left")]
     return [tuple(key if key in boxes else None for key in (row[i] for i in columns))
             for row in _FLOW_ROWS]
 
@@ -149,7 +167,7 @@ def _ascii_flow(pn: dict) -> str:
                 left.insert(0, _("SCREENING"))
             lines += lanes(left, box(boxes[other]) if other else [])
             if primary != "sc-left3":
-                lines += lanes(arrow, arrow if other != "ot-id" and other else [])
+                lines += lanes(arrow, arrow if other else [])
         lines += [" " * (W // 2) + "+" + "-" * (W + 4) + "+",
                   " " * (W // 2) + "v", _("INCLUDED")]
     elif "id-left" in boxes:
@@ -160,7 +178,7 @@ def _ascii_flow(pn: dict) -> str:
         lines += arrow + [_("INCLUDED")]
     else:
         lines = [_("IDENTIFICATION VIA OTHER METHODS")] + box(boxes["ot-id"])
-        lines += arrow + box(boxes["ot-sought"]) + arrow + box(boxes["ot-assessed"])
+        lines += arrow + box(boxes["ot-screen"]) + arrow + box(boxes["ot-sought"]) + arrow + box(boxes["ot-assessed"])
         lines += arrow + [_("INCLUDED")]
     lines += box(boxes["in-left"])
     return "\n".join(ln.rstrip() for ln in lines)

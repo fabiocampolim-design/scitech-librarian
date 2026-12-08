@@ -60,7 +60,7 @@ class ProjectUpdateTests(unittest.TestCase):
         self.assertIn("| Records identified from databases | 2 |", md)
         self.assertIn("| Records retrieved (downloaded / ingested) | 2 |", md)
         form = json.loads((self.out / "screening.json").read_text())
-        self.assertIsNone(form["members"])  # A discoveries-only report cannot confirm screening totals.
+        self.assertEqual(form["members"], [f"runs/{FEB}"])  # Screening covers the selected acquisition.
         md = self.report("--until", "2026-01-31")
         self.assertIn(early.name, md)
         self.assertNotIn(late.name, md)

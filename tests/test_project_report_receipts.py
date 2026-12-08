@@ -57,9 +57,10 @@ class ReportReceiptTests(unittest.TestCase):
         self.assertEqual(snapshot["filters"]["year_from"], 2021)
         self.assertEqual(snapshot["screening_input"]["records_excluded"], 1)
         self.assertIn("runs/" + self.run.name, snapshot["members"])
-        self.assertEqual(snapshot["flow"]["all_unique"], 2)
+        self.assertEqual(snapshot["flow"]["all_unique"], 3)
+        self.assertEqual(snapshot["statistics"]["n_displayed"], 2)
         self.assertEqual((snapshot["statistics"]["n_identified"], snapshot["statistics"]["n_retrieved"],
-                          snapshot["statistics"]["n_unique"]), (2, 2, 2))
+                          snapshot["statistics"]["n_unique"]), (2, 3, 3))
         self.assertIsNone(snapshot["flow"]["excluded"])
         self.assertEqual(snapshot["outputs"]["md"]["sha256"], hashlib.sha256(original["md"]).hexdigest())
         self.assertEqual(snapshot["transient_inputs"][0]["sha256"], hashlib.sha256(transient.read_bytes()).hexdigest())
@@ -139,10 +140,10 @@ class ReportReceiptTests(unittest.TestCase):
         self.write(self.study / "screening.json", {"members": ["runs/" + self.run.name],
                                                    "records_screened": 2, "records_excluded": 1})
         data = report.apply_filters(report.load_project(self.study), year_from=2022)
-        self.assertIsNone(report.prisma_numbers(data, report.stats(data))["excluded"])
+        self.assertEqual(report.prisma_numbers(data, report.stats(data))["excluded"], 1)
         md = report.render_md(*report.build(data))
-        self.assertIn("Project-wide records excluded", md)
-        self.assertIn("| Project-wide records excluded | 1 |", md)
+        self.assertIn("Acquisition and screening totals cover the selected sources", md)
+        self.assertIn("| Records excluded at screening | 1 |", md)
 
     def test_damaged_history_preserves_verified_retrievals_and_leaves_review_figures_unknown(self):
         self.write(self.study / "project.json", {"history": "truncated ledger"})

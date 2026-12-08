@@ -136,6 +136,128 @@ def missing(lang: str) -> list:
 # ---------------------------------------------------------------------------
 
 _C = {
+    "Database records acquired": ("Registros das bases obtidos", "Registros de bases obtenidos",
+                                  "Abgerufene Datenbankdatensätze", "Références obtenues des bases"),
+    "Database hits not acquired": ("Resultados das bases não obtidos", "Resultados de bases no obtenidos",
+                                   "Nicht abgerufene Datenbanktreffer", "Résultats des bases non obtenus"),
+    "Database records acquired (n = {n})": (
+        "Registros das bases obtidos (n = {n})", "Registros de bases obtenidos (n = {n})",
+        "Abgerufene Datenbankdatensätze (n = {n})", "Références obtenues des bases (n = {n})"),
+    "Database hits not acquired (n = {n})": (
+        "Resultados das bases não obtidos (n = {n})", "Resultados de bases no obtenidos (n = {n})",
+        "Nicht abgerufene Datenbanktreffer (n = {n})", "Résultats des bases non obtenus (n = {n})"),
+    "Unique acquired records (n = {n})": (
+        "Registros únicos obtidos (n = {n})", "Registros únicos obtenidos (n = {n})",
+        "Eindeutige abgerufene Datensätze (n = {n})", "Références uniques obtenues (n = {n})"),
+    "{member} / {block} / {backend} / {page}: {received} entries received, "
+    "{acquired} rows acquired before venue filtering.": (
+        "{member} / {block} / {backend} / {page}: {received} entradas recebidas, {acquired} registros obtidos antes do filtro de veículos.",
+        "{member} / {block} / {backend} / {page}: {received} entradas recibidas, {acquired} registros obtenidos antes del filtro de fuentes.",
+        "{member} / {block} / {backend} / {page}: {received} Einträge empfangen, {acquired} Datensätze vor der Quellenfilterung erfasst.",
+        "{member} / {block} / {backend} / {page} : {received} entrées reçues, {acquired} références obtenues avant filtrage des sources."),
+    "Eligible for retrieval (n = {n})": (
+        "Elegíveis para recuperação (n = {n})", "Elegibles para recuperación (n = {n})",
+        "Für die Beschaffung geeignet (n = {n})", "Admissibles pour la recherche du texte (n = {n})"),
+    "Excluded at title screening (n = {n})": (
+        "Excluídos na triagem de títulos (n = {n})", "Excluidos en el cribado de títulos (n = {n})",
+        "Nach Titelsichtung ausgeschlossen (n = {n})", "Exclus après sélection sur titre (n = {n})"),
+    "Excluded at title screening": ("Excluídos na triagem de títulos", "Excluidos en el cribado de títulos",
+                                   "Nach Titelsichtung ausgeschlossen", "Exclus après sélection sur titre"),
+    "Other methods: reports excluded": ("Outros métodos: relatos excluídos", "Otros métodos: informes excluidos",
+                                        "Andere Methoden: ausgeschlossene Berichte", "Autres méthodes : rapports exclus"),
+    "{search}: {hits} reported hits, {acquired} acquired rows. Acquisition gap unknown.": (
+        "{search}: {hits} resultados informados, {acquired} registros obtidos. Quantidade não obtida desconhecida.",
+        "{search}: {hits} resultados declarados, {acquired} registros obtenidos. Se desconoce cuántos no se obtuvieron.",
+        "{search}: {hits} gemeldete Treffer, {acquired} erfasste Datensätze. Die Erfassungslücke ist unbekannt.",
+        "{search} : {hits} résultats déclarés, {acquired} références obtenues. Le nombre de résultats non obtenus est inconnu."),
+    "Database hits": ("Resultados das bases", "Resultados de bases", "Datenbanktreffer", "Résultats des bases"),
+    "Other-method records": ("Registros de outros métodos", "Registros de otros métodos",
+                             "Datensätze aus anderen Methoden", "Références issues d’autres méthodes"),
+    "Duplicates within databases": ("Duplicatas entre registros das bases", "Duplicados entre registros de bases",
+                                    "Dubletten unter Datenbankdatensätzen", "Doublons parmi les références des bases"),
+    "Duplicates across all routes": ("Total de duplicatas em todas as vias", "Total de duplicados en todas las vías",
+                                     "Dubletten insgesamt", "Doublons toutes voies confondues"),
+    "Discovery dates use the full project history. The dated view includes earlier formal "
+    "discoveries inside the window. Without a date window, only first discoveries by selected "
+    "sources are shown. Omitted pilots and excluded sources retain their original credit.": (
+        "A data da descoberta considera todo o histórico. O intervalo inclui descobertas formais anteriores "
+        "dentro do período. Sem intervalo, só entram descobertas das fontes selecionadas. A descoberta "
+        "original continua atribuída aos pilotos omitidos e às fontes excluídas.",
+        "La fecha de descubrimiento usa todo el historial. El intervalo incluye descubrimientos formales "
+        "anteriores del período. Sin intervalo solo figuran los de las fuentes elegidas. Los pilotos "
+        "omitidos y las fuentes excluidas conservan la atribución original.",
+        "Das Erstfunddatum beruht auf der gesamten Projekthistorie. Im Zeitfenster zählen auch frühere "
+        "formale Erstfunde. Ohne Zeitfenster erscheinen nur Erstfunde gewählter Quellen. Ausgelassene "
+        "Pilotläufe und ausgeschlossene Quellen behalten die ursprüngliche Zuordnung.",
+        "La date de découverte repose sur tout l’historique. La période inclut les découvertes formelles "
+        "antérieures qui y ont eu lieu. Sans période, seules figurent celles des sources choisies. Les "
+        "recherches pilotes omises et sources exclues conservent l’attribution initiale."),
+    "Acquisition dates": ("Datas de aquisição", "Fechas de adquisición", "Erfassungsdaten", "Dates d’acquisition"),
+    "{start} to {end}": ("{start} a {end}", "{start} a {end}", "{start} bis {end}", "du {start} au {end}"),
+    "(link)": ("(link)", "(enlace)", "(Link)", "(lien)"),
+    " Found by (project-wide): {who}.": (
+        " Encontrado no projeto por: {who}.", " Encontrado en el proyecto por: {who}.",
+        " Projektweit gefunden von: {who}.", " Trouvé dans le projet par : {who}."),
+    "Import {member} recorded a future search date ({date}).": (
+        "A importação {member} registrou uma data de busca futura ({date}).",
+        "La importación {member} registró una fecha de búsqueda futura ({date}).",
+        "Der Import {member} enthält ein zukünftiges Suchdatum ({date}).",
+        "L’import {member} a enregistré une date de recherche future ({date})."),
+    "Import {member}: hit count belongs to {block}. Its allocation to row blocks ({rows}) is unknown.": (
+        "Importação {member}: a contagem pertence a {block}. A distribuição entre os blocos ({rows}) é desconhecida.",
+        "Importación {member}: el recuento corresponde a {block}. Se desconoce el reparto entre los bloques ({rows}).",
+        "Import {member}: Die Trefferzahl gehört zu {block}. Ihre Verteilung auf die Blöcke ({rows}) ist unbekannt.",
+        "Import {member} : le décompte concerne {block}. Sa répartition entre les blocs ({rows}) est inconnue."),
+    "{member} / {block} / {backend}: reported hits are an estimate. Acquisition gap unknown.": (
+        "{member} / {block} / {backend}: o total é uma estimativa. Quantidade não obtida desconhecida.",
+        "{member} / {block} / {backend}: el total es una estimación. Se desconoce cuántos no se obtuvieron.",
+        "{member} / {block} / {backend}: Die Trefferzahl ist geschätzt. Die Erfassungslücke ist unbekannt.",
+        "{member} / {block} / {backend} : total estimé. Le nombre de résultats non obtenus est inconnu."),
+    "Calls failed ({providers}). For a finalized partial run, repeat the original acquisition command with `--retry-of {member}` to retry this search.": (
+        "Falha nas chamadas ({providers}). Para uma execução parcial finalizada, repita o comando original com `--retry-of {member}`.",
+        "Fallaron las llamadas ({providers}). Para una ejecución parcial finalizada, repita el comando original con `--retry-of {member}`.",
+        "Aufrufe fehlgeschlagen ({providers}). Bei einem abgeschlossenen Teillauf den ursprünglichen Befehl mit `--retry-of {member}` wiederholen.",
+        "Échec des appels ({providers}). Pour une exécution partielle finalisée, relancer la commande d’origine avec `--retry-of {member}`."),
+    "Block {n}: {tot} reported hits. Read each record before claiming novelty.": (
+        "Bloco {n}: {tot} resultados informados. Leia os registros antes de afirmar que há novidade.",
+        "Bloque {n}: {tot} resultados declarados. Lea los registros antes de afirmar que hay novedad.",
+        "Block {n}: {tot} gemeldete Treffer. Vor Aussagen zur Neuheit jeden Datensatz lesen.",
+        "Bloc {n} : {tot} résultats déclarés. Lire chaque référence avant de conclure à la nouveauté."),
+    "Obtain researcher approval before adding databases or expanding the search.": (
+        "Obtenha a aprovação do pesquisador antes de adicionar bases ou ampliar a busca.",
+        "Obtenga la aprobación del investigador antes de añadir bases o ampliar la búsqueda.",
+        "Vor zusätzlichen Datenbanken oder einer Ausweitung der Suche die Zustimmung der Forschenden einholen.",
+        "Obtenir l’accord de l’équipe de recherche avant d’ajouter des bases ou d’élargir la recherche."),
+    "For manual exports, record the source and acquisition method with `project.py ingest`.": (
+        "Para exportações manuais, registre a fonte e o método com `project.py ingest`.",
+        "Para exportaciones manuales, registre la fuente y el método con `project.py ingest`.",
+        "Bei manuellen Exporten Quelle und Methode mit `project.py ingest` erfassen.",
+        "Pour les exports manuels, consigner la source et la méthode avec `project.py ingest`."),
+    "Strategies are listed by source and search date. Missing archived queries are unknown.": (
+        "Estratégias por fonte e data da busca. Consultas ausentes do arquivo são desconhecidas.",
+        "Estrategias por fuente y fecha. Se desconocen las consultas ausentes del archivo.",
+        "Suchstrategien nach Quelle und Suchdatum. Fehlende archivierte Abfragen sind unbekannt.",
+        "Stratégies par source et date de recherche. Les requêtes absentes des archives sont inconnues."),
+    "Acquisition and screening totals cover the selected sources. Before the per-block display "
+    "limit, {shown} unique references match the bibliography filters; {removed} are omitted.": (
+        "Os totais de aquisição e triagem abrangem as fontes selecionadas. Antes do limite por bloco, a seleção "
+        "mostra {shown} referências únicas; {removed} omitidas da exibição.",
+        "Los totales de adquisición y cribado cubren las fuentes elegidas. Antes del límite por bloque, la bibliografía "
+        "muestra {shown} referencias únicas; {removed} omitidas de la vista.",
+        "Erfassungs- und Screeningzahlen gelten für die gewählten Quellen. Vor der Anzeigegrenze je Block enthält die "
+        "Bibliografie {shown} eindeutige Referenzen; {removed} ausgeblendet.",
+        "Les totaux d’acquisition et de sélection couvrent les sources choisies. Avant la limite par bloc, la bibliographie "
+        "affiche {shown} références uniques ; {removed} masquées."),
+    "Missing filter evidence (counts may overlap): {values}.": (
+        "Dados de filtro ausentes (as contagens podem se sobrepor): {values}.",
+        "Datos de filtro ausentes (los recuentos pueden solaparse): {values}.",
+        "Fehlende Filterangaben (Mehrfachzählung möglich): {values}.",
+        "Données de filtrage manquantes (comptages pouvant se recouper) : {values}."),
+    "The study count requires complete study links or a supported study total.": (
+        "A contagem de estudos requer vínculos completos ou um total de estudos documentado.",
+        "El recuento de estudios requiere vínculos completos o un total de estudios documentado.",
+        "Die Studienzahl erfordert vollständige Studienzuordnungen oder eine belegte Gesamtzahl.",
+        "Le nombre d’études exige des liens complets vers les études ou un total documenté."),
     "Seed DOI": ("DOI de partida", "DOI inicial", "Ausgangs-DOI", "DOI de départ"),
     "Direction": ("Direção", "Dirección", "Richtung", "Direction"),
     "Reported hits": ("Resultados informados", "Resultados declarados", "Gemeldete Treffer", "Résultats annoncés"),
@@ -200,8 +322,8 @@ _C = {
         "Datenbanktreffer für das Screening",
         "Notices des bases disponibles pour la sélection"),
     "Duplicates within other methods": (
-        "Duplicatas entre os outros métodos",
-        "Duplicados entre otros métodos",
+        "Duplicatas entre registros de outros métodos",
+        "Duplicados entre registros de otros métodos",
         "Dubletten innerhalb der anderen Methoden",
         "Doublons parmi les autres méthodes"),
     "Other-method records also found in databases": (
@@ -217,8 +339,8 @@ _C = {
     "Unique records across all routes": (
         "Registros únicos de todas as fontes",
         "Registros únicos de todas las vías",
-        "Eindeutige Treffer über alle Suchwege",
-        "Notices uniques toutes voies confondues"),
+        "Eindeutige Datensätze über alle Suchwege",
+        "Références uniques toutes voies confondues"),
     "Within-route duplicates (n = {n})": (
         "Duplicatas nesta via (n = {n})",
         "Duplicados en esta vía (n = {n})",

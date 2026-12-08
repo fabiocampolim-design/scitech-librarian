@@ -1687,7 +1687,7 @@ with tempfile.TemporaryDirectory() as td:
     check("Diagnostics is translated with the rest of the scaffolding",
           "## Diagnóstico" in _pt and "vocabulário" in _pt, _pt[:200])
     check("backend names, flags and HTTP codes stay verbatim in the translation",
-          "openalex" in _pt and "HTTP 429" in _pt and "--backends" in _pt)
+          "openalex" in _pt and "HTTP 429" in _pt and "--retry-of" in _pt)
     # a run archived before 3.6.0 has no errors.json and must still render
     (_rd / "errors.json").unlink()
     _old = report.write_reports(_rd, "simple", ["md"], basename="report_old",

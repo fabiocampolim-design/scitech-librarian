@@ -11,7 +11,7 @@ import librarian_audit as audit
 COMMANDS = {"authorize", "revoke", "screen", "records", "aggregate", "reconcile",
             "link-study", "unlink-study", "confirm-duplicate", "revoke-duplicate", "reject-duplicate"}
 FIELDS = ("records_screened", "records_excluded", "reports_sought", "reports_not_retrieved",
-          "reports_assessed", "excluded_reasons", "other_sought", "other_not_retrieved",
+          "reports_assessed", "excluded_reasons", "other_title_excluded", "other_sought", "other_not_retrieved",
           "other_assessed", "other_excluded_reasons", "reports_included", "studies_included")
 
 
@@ -485,6 +485,8 @@ def _derived(stats, routes, events):
         dependencies = _event_ids(events, "screen-title", keys) | _event_ids(events, "screen-fulltext", eligible)
         all_ids.update(dependencies)
         sought = {k for k in eligible if full[k][0] is not None}
+        if prefix == "other_" and all(title[k] in ("include", "exclude") or k in sought for k in keys):
+            facts["other_title_excluded"] = (len(keys - eligible), dependencies)
         if sought == eligible:
             facts[prefix + "sought"] = (len(eligible), dependencies)
         resolved = {k for k in sought if full[k][0] != "sought"}
@@ -516,7 +518,7 @@ def _compare(d, stats, observed):
     events = _decisions(p, mapping, d["retry_aliases"])
     derived, notes = _derived(stats, routes, events)
     scope = d.get("screening_members")
-    usable = dict(observed)
+    usable = {k: v for k, v in observed.items() if not (k.endswith("excluded_reasons") and v == {})}
     conflicts = {}
     for field in FIELDS:
         target = _encoded([scope, field])
@@ -557,7 +559,7 @@ def screening_evidence(d, stats, observed):
     """Combine scoped aggregates, a legacy form and completed paper decisions for this report."""
     if not any(e["action"] in ("screen-title", "screen-fulltext", "aggregate", "reconcile", "study")
                for e in (d.get("project") or {}).get("history", ())):
-        return dict(observed), []
+        return {k: v for k, v in observed.items() if not (k.endswith("excluded_reasons") and v == {})}, []
     usable, notes, _ = _compare(d, stats, observed)
     return usable, notes
 

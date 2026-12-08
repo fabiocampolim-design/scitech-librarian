@@ -1,0 +1,325 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Offline acquisitions, report views and stage conservation through public entry points."""
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import project
+import report
+
+
+class ReportPopulationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def archive(self, letters="aabcd", *, stamp="20260401T100000", meta=None, hits=1500, junk=True, query="alpha"):
+        run = self.root / "runs" / stamp
+
+        def paper(key):
+            row = {"title": "Paper " + key, "doi": "10.1234/" + key, "backend": "ads", "block": "A"}
+            if key == "a":
+                row.update(year="2024", cited_by=5, is_oa=True)
+            return row
+
+        rows = [paper(k) for k in letters]
+        for path, value in {"counts": {"A": {"ads": hits}}, "records/A_ads": rows, "all_records": rows,
+                            "queries": {"A": {"ads": query}}, "meta": meta or {},
+                            "junk": [paper("z")] if junk else []}.items():
+            project.write_json(run / (path + ".json"), value)
+        return run
+
+    def manual(self, letters, method, **options):
+        file = self.root / (method + ".json")
+        file.write_text(json.dumps([{"title": "Paper " + k, "doi": "10.1234/" + k} for k in letters]))
+        return project.ingest(self.root, [file], name=method, block="A", method=method, **options)
+
+    def cli(self, program, *args):
+        return subprocess.run([sys.executable, program.__file__, *args, "--outdir", str(self.root)],
+                              capture_output=True, text=True)
+
+    def flow(self, d):
+        return report.prisma_numbers(d, report.stats(d))
+
+    def test_filtered_flow_and_receipt_keep_acquisition_and_scoped_form(self):
+        run = self.archive()
+        project.write_json(run / "prisma.json", {"records_screened": 4, "records_excluded": 3})
+        d = report.apply_filters(report.load_run(run), year_from=2020, oa_only=True, min_citations=0)
+        flow = self.flow(d)
+        self.assertEqual([flow.get(k) for k in ("identified", "db_acquired", "db_unacquired", "automation_removed",
+                                                "db_duplicates_removed", "to_screen", "screened", "excluded")],
+                         [1500, 6, 1494, 1, 1, 4, 4, 3])
+        boxes = dict(report._flow_boxes(flow))
+        for line in ("Database records acquired (n = 6)", "Database hits not acquired (n = 1,494)"):
+            self.assertIn(line, boxes["id-left"])
+        self.assertIn("(n = 1,500)", boxes["id-left"])
+        self.assertIn("automation tools (venue filter) (n = 1)", boxes["id-right"])
+        self.assertIn("duplicates removed (n = 1)", boxes["id-right"])
+        self.assertIn("Unique acquired records (n = 4)", boxes["sc-left"])
+        self.assertEqual(boxes["sc-right2"], ["Reports not retrieved (n = --)"])
+        self.assertIsNone(flow["not_retrieved"])
+        report.write_reports(d=d, formats=["txt"], quiet=True)
+        snap = json.loads(next(self.root.glob("audit/reports/*/snapshot.json")).read_text())
+        stats = snap["statistics"]
+        self.assertEqual((stats["n_displayed"], stats["n_display_removed"]), (1, 3))
+        self.assertEqual(stats["display_missing"], {"year": 3, "citations": 3, "oa": 3})
+        self.assertEqual([r["title"] for r in d["unique"]], ["Paper a"])
+
+    def test_count_only_and_estimate_preserve_acquisition_uncertainty(self):
+        run = self.archive("", hits=10, junk=False, meta={"counts_only": True})
+        flow = self.flow(report.load_run(run))
+        self.assertIsNone(flow["to_screen"])
+        self.assertEqual(flow["db_acquired"], 0)
+        run = self.archive("a", junk=False, meta={"acquisition": {"A": {"ads": {
+            "reported_hits": 1500, "hit_count_kind": "estimate", "stop_reason": "exhausted"}}}})
+        d = report.load_run(run)
+        flow = self.flow(d)
+        self.assertEqual((flow["identified"], flow["db_acquired"], flow["db_unacquired"]), (1500, 1, None))
+        self.assertIn("estimate", " ".join(report.diagnostics(d)).lower())
+
+    def test_two_routes_summary_diagram_and_receipt(self):
+        self.manual("aab", "database", reported_hits=1000)
+        self.manual("bcc", "citation")
+        d = report.load_project(self.root)
+        nodes = report.build(d)[1]
+        summary, = [n for n in nodes if n[0] == "table" and "Database hits" in n[1]]
+        self.assertEqual(dict(zip(summary[1][-4:], summary[2][-1][-4:])),
+                         {"Database hits": "1,000", "Other-method records": "3", "Retrieved": "6", "Unique": "3"})
+        self.assertNotIn("1,003", str(summary))
+        stage = dict(next(n[2] for n in nodes if n[:2] == ("table", ["Stage", "n"])))
+        for label, expected in (("Database records acquired", "3"), ("Duplicates within databases", "1"),
+                                ("Duplicates within other methods", "1"),
+                                ("Other-method records also found in databases", "1"), ("Duplicates across all routes", "3")):
+            self.assertEqual(stage[label], expected)
+        report.write_reports(d=d, formats=["txt"], quiet=True)
+        snap = json.loads(next(self.root.glob("audit/reports/*/snapshot.json")).read_text())
+        self.assertEqual(snap["statistics"]["db_identified"], {"manual:database": 1000})
+        self.assertEqual(snap["statistics"]["other_by"], {"citation": 3})
+
+    def test_stage_bounds_preserve_form_and_multiple_studies(self):
+        run = self.archive("abcde", hits=5, junk=False)
+        good = {"records_screened": 5, "records_excluded": 4, "reports_sought": 1,
+                "reports_assessed": 1, "reports_included": 1, "studies_included": 2}
+        for patch, field in (({}, None), ({"reports_sought": 2}, "sought"), ({"other_sought": 20}, "other_sought"),
+                             ({"excluded_reasons": {"ineligible": 1}}, "reports_included"),
+                             ({"reports_sought": 10, "reports_assessed": 8}, "assessed")):
+            with self.subTest(patch=patch):
+                form = dict(good, **patch)
+                project.write_json(run / "prisma.json", form)
+                d = report.load_run(run)
+                flow = self.flow(d)
+                if field:
+                    self.assertIsNone(flow[field])
+                    self.assertTrue(report.diagnostics(d))
+                else:
+                    self.assertEqual(flow["studies_included"], 2)
+                    self.assertFalse(report.diagnostics(d))
+                self.assertEqual(d["prisma"], form)
+
+    def test_ledger_zero_exclusions_unknown_studies_and_other_title_stage(self):
+        self.manual("a", "database", reported_hits=1)
+        self.manual("b", "citation")
+        for key, stage, decision in (("a", "title", "include"), ("a", "fulltext", "include"), ("b", "title", "exclude")):
+            result = self.cli(project, "screen", "10.1234/" + key, stage, decision, "--who", "Reader", "--reason", "Reviewed")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        d = report.load_project(self.root)
+        flow = self.flow(d)
+        boxes = dict(report._flow_boxes(flow))
+        self.assertEqual(boxes["sc-right3"][-1], "(n = 0)")
+        self.assertIn("Excluded at title screening (n = 1)", str(boxes.get("ot-screen")))
+        self.assertEqual((flow["other_sought"], flow["other_assessed"], flow["studies_included"]), (0, 0, None))
+        self.assertIn("study links", str(report.build(d)[1]).lower())
+
+    def test_invalid_report_controls_never_publish_receipt(self):
+        run = self.archive()
+        for opts in (["--since", "2026-2-01"], ["--until", "2026-02-30"], ["--since", "2027-01-01", "--until", "2020-01-01"],
+                     ["--metric", "absent"], ["--min-metric", "nan"], ["--min-metric", "inf"], ["--min-metric", "-1"],
+                     ["--top", "-1"], ["--year-from", "2022", "--year-to", "2021"], ["--min-citations", "-1"]):
+            with self.subTest(opts=opts):
+                before = list(self.root.glob("audit/reports/*/receipt.json"))
+                self.assertEqual(self.cli(report, "--project", *opts).returncode, 2)
+                self.assertEqual(list(self.root.glob("audit/reports/*/receipt.json")), before)
+        self.assertEqual(self.cli(report, str(run), "--since", "2026-01-01").returncode, 2)
+        self.assertEqual(sum(n[0:2] == ("h", 4) for n in report.build(report.load_run(run), "full", top=0)[1]), 4)
+
+    def test_dated_queries_local_filter_and_retry_advice(self):
+        self.archive(query="first version")
+        run = self.archive(stamp="20260402T100000", query="second version")
+        project.write_json(run / "errors.json", {"A": {"ads": {"kind": "network", "message": "timeout"}}})
+        d = report.load_project(self.root)
+        nodes = report.build(d)[1]
+        for q, date in (("first version", "2026-04-01"), ("second version", "2026-04-02")):
+            self.assertTrue(any(q in str(row) and date in str(row) for n in nodes if n[0] == "table" for row in n[2]))
+        items = {k: v for k, _, v in report._prisma_s_rows(d, report.stats(d))}
+        self.assertEqual(items["10"], "not recorded")
+        self.assertIn("--retry-of " + run.name, " ".join(report.suggest(d, report.stats(d))))
+        for lang in ("pt-BR", "es", "de", "fr"):
+            text = str(report.build(d, "full", lang=lang)[1])
+            self.assertNotIn("2026-04-01 to 2026-04-02", text)
+            self.assertNotIn(" cited.", text)
+
+    def test_manual_platform_search_date_query_and_ambiguous_blocks(self):
+        file = self.root / "batch.csv"
+        file.write_text("title,doi,block\nPaper A,10.1234/a,B\nPaper B,10.1234/b,C\n")
+        result = self.cli(project, "ingest", str(file), "--method", "database", "--name", "Index", "--reported-hits", "7",
+                          "--platform", "Archive X", "--search-query", "term AND filter", "--search-date", "2099-01-01")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("future", (result.stderr + result.stdout).lower())
+        d = report.load_project(self.root)
+        items = {k: v for k, _, v in report._prisma_s_rows(d, report.stats(d))}
+        self.assertIn("Archive X", items["1"])
+        self.assertIn("term AND filter", items["8"])
+        self.assertIn("2099-01-01", items["13"])
+        self.assertEqual(report.stats(d)["n_identified"], 7)
+        self.assertIn("allocation", " ".join(report.diagnostics(d)).lower())
+        scoped = report.apply_filters(report.load_project(self.root), blocks=["B"])
+        self.assertIsNone(report.stats(scoped)["n_identified"])
+        count_block = report.apply_filters(report.load_project(self.root), blocks=["MANUAL"])
+        self.assertIsNone(self.flow(count_block)["db_unacquired"])
+
+    def test_diff_uses_the_same_pilot_history_for_project_and_single_run(self):
+        self.archive("a", stamp="20260101T100000", meta={"exploratory": True}, junk=False)
+        run = self.archive("ab", stamp="20260301T100000", junk=False)
+        for bounded in (False, True):
+            for single in (False, True):
+                with self.subTest(single=single, bounded=bounded):
+                    d = report.load_run(run) if single else report.load_project(self.root, latest=True)
+                    report.apply_filters(d, diff=True, since="2026-01-01" if bounded else "")
+                    self.assertEqual([r["title"] for r in d["unique"]], ["Paper b"])
+                    self.assertEqual(self.flow(d)["db_acquired"], 2)
+
+    def test_unknown_active_other_method_total_is_explicit_in_checklist(self):
+        src = self.manual("a", "citation")
+        (self.root / "manual" / src["import_id"] / "records.json").write_text("[")
+        self.archive("b", hits=1, junk=False)
+        d = report.load_project(self.root)
+        items = {k: v for k, _, v in report._prisma_s_rows(d, report.stats(d))}
+        self.assertIn("-- via other methods", items["15"])
+
+    def test_excluded_first_discovery_and_direct_pilot_report(self):
+        first = self.archive("a", meta={"exploratory": True}, stamp="20260101T100000", junk=False)
+        self.archive("a", stamp="20260201T100000", junk=False)
+        for pilot in (True, False):
+            if not pilot:
+                project.write_json(first / "meta.json", {"exploratory": False})
+                project.write_json(self.root / "project.json", {"exclude": [first.name]})
+            for since in ("", "0001-01-01"):
+                direct = report.apply_filters(report.load_run(first), diff=True, since=since)
+                self.assertEqual([r["title"] for r in direct["unique"]], ["Paper a"])
+                formal = report.apply_filters(report.load_project(self.root), diff=True, since=since)
+                self.assertEqual(formal["unique"], [])
+                self.assertEqual(formal["acquired_unique"][0]["first_seen"][:10], "2026-01-01")
+
+    def test_same_source_label_across_routes_keeps_database_hits_in_each_column(self):
+        for method, letters in (("database", "aab"), ("citation", "bca")):
+            file = self.root / (method + ".json")
+            file.write_text(json.dumps([{"title": x, "doi": "10.1234/" + x} for x in letters]))
+            project.ingest(self.root, [file], name="same", method=method, block="A",
+                           **({"reported_hits": 1000} if method == "database" else {}))
+        d = report.load_project(self.root)
+        self.assertEqual(report.stats(d)["identified"], {"manual:same": 1000})
+        summary = next(n for n in report.build(d)[1] if n[0] == "table" and "Database hits" in n[1])
+        self.assertEqual(summary[2][0], ["A", "1,000", "1,000", "3", "6", "3"])
+
+    def test_blank_reason_maps_do_not_change_signed_form_reconciliation(self):
+        src = self.manual("ab", "database", reported_hits=2)
+        form = dict(report.PRISMA_TEMPLATE, members=["manual/" + src["import_id"]], records_excluded=1)
+        project.write_json(self.root / "screening.json", form)
+        for args in (("aggregate", "records_excluded", "0"), ("reconcile", "records_excluded", "--use", "form")):
+            result = self.cli(project, *args, "--who", "Reader", "--reason", "Verified log")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        flow = self.flow(report.load_project(self.root))
+        self.assertEqual(flow["excluded"], 1)
+        self.assertIsNone(flow["fulltext_excluded"])
+
+    def test_received_page_excess_stays_in_acquisition_diagnostics(self):
+        run = self.archive("ab", hits=6, junk=False, meta={"acquisition": {"A": {"ads": {
+            "reported_hits": 6, "requested_limit": 2, "retrieved": 2, "retained": 2, "stop_reason": "requested_limit"}}}})
+        project.write_json(run / "pages/A_ads/000001.json", {
+            "block": "A", "backend": "ads", "page": 1, "received": 4, "rows": [{"title": "a"}, {"title": "b"}]})
+        for d in (report.load_run(run), report.load_project(self.root)):
+            flow = self.flow(d)
+            self.assertEqual((flow["db_acquired"], flow["db_unacquired"], flow["excluded"]), (2, 4, None))
+            self.assertIn("4 entries received, 2 rows acquired", " ".join(report.diagnostics(d)))
+
+    def test_contradictory_call_cannot_be_offset_against_an_independent_count(self):
+        run = self.archive("a", hits=0, junk=False)
+        self.archive("a", hits=100, junk=False, stamp="20260502T100000")
+        d = report.load_project(self.root)
+        self.assertIn(run.name, " ".join(report.diagnostics(d)))
+        self.assertEqual(self.flow(d)["identified"], 100)
+        self.assertIsNone(self.flow(d)["db_unacquired"])
+
+    def test_metric_without_observations_preserves_selected_population(self):
+        run = self.archive("ab", hits=100, junk=False)
+        d = report.apply_filters(report.load_run(run), metric="openalex_2yr", min_metric=0)
+        stats = report.stats(d)
+        self.assertEqual((stats["n_identified"], stats["db_acquired"], stats["n_unique"]), (100, 2, 2))
+        self.assertEqual((stats["n_displayed"], stats["n_display_removed"], stats["display_missing"]), (0, 2, {"metric": 2}))
+
+    def test_chained_source_and_display_filters_preserve_both_populations(self):
+        run = self.archive("ab", hits=50, junk=False)
+        project.write_json(run / "counts.json", {"A": {"ads": 50}, "B": {"openalex": 20}})
+        project.write_json(run / "records/B_openalex.json", [
+            {"title": "Paper c", "doi": "10.1234/c", "backend": "openalex", "block": "B", "year": "2025"}])
+        for d in (report.load_project(self.root), report.load_run(run)):
+            report.apply_filters(d, year_from=2020)
+            report.apply_filters(d, min_citations=0)
+            self.assertEqual([r["title"] for r in d["unique"]], ["Paper a"])
+            self.assertEqual(report.stats(d)["display_missing"], {"year": 1, "citations": 2})
+            report.apply_filters(d, backends=["ads"])
+            stats = report.stats(d)
+            self.assertEqual((stats["n_identified"], stats["n_unique"], stats["n_displayed"], stats["n_display_removed"]),
+                             (50, 2, 1, 1))
+            self.assertEqual(stats["display_missing"], {"year": 1, "citations": 1})
+            report.apply_filters(d, blocks=["B"])
+            self.assertEqual(self.flow(d)["db_acquired"], 0)
+
+    def test_chained_manual_block_selectors_cannot_restore_an_omitted_source(self):
+        self.manual("a", "database", reported_hits=2)
+        self.manual("b", "citation")
+        d = report.apply_filters(report.load_project(self.root), backends=["manual:database"])
+        report.apply_filters(d, blocks=["A"])
+        self.assertEqual([r["title"] for r in d["unique"]], ["Paper a"])
+        self.assertEqual(self.flow(d)["other"], 0)
+
+    def test_export_surplus_does_not_hide_missing_metadata_from_another_search(self):
+        self.manual("aab", "database", reported_hits=2)
+        self.manual("c", "database", reported_hits=30)
+        d = report.load_project(self.root)
+        self.assertEqual(self.flow(d)["identified"], 32)
+        self.assertIsNone(self.flow(d)["db_unacquired"])
+        self.assertIn("3 acquired", " ".join(report.diagnostics(d)))
+
+    def test_independent_run_surplus_does_not_reduce_another_runs_gap(self):
+        self.archive("ab", hits=1, junk=False)
+        self.archive("c", hits=30, junk=False, stamp="20260503T100000")
+        d = report.load_project(self.root)
+        self.assertEqual(self.flow(d)["identified"], 31)
+        self.assertIsNone(self.flow(d)["db_unacquired"])
+
+    def test_filtered_suggestions_use_selected_provider_counts(self):
+        run = self.archive("a", hits=1, junk=False)
+        project.write_json(run / "counts.json", {"A": {"ads": 1, "openalex": 9000}})
+        data = report.apply_filters(report.load_run(run), backends=["ads"])
+        advice = " ".join(report.suggest(data, report.stats(data)))
+        self.assertNotIn("openalex", advice)
+        self.assertIn("1 reported hits", advice)
+
+    def test_no_acquisition_does_not_support_positive_included_reports(self):
+        project.write_json(self.root / "screening.json", {"reports_included": 1})
+        data = report.load_project(self.root)
+        self.assertIsNone(self.flow(data)["reports_included"])
+        self.assertIn("reports_included=1", " ".join(report.diagnostics(data)))
+
+    def test_attributed_study_total_can_exceed_included_publications(self):
+        self.manual("a", "database", reported_hits=1)
+        for field, count in (("reports_assessed", "1"), ("reports_included", "1"), ("studies_included", "2")):
+            result = self.cli(project, "aggregate", field, count, "--who", "Reader", "--reason", "Verified trial reports")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        flow = self.flow(report.load_project(self.root))
+        self.assertEqual((flow["reports_included"], flow["studies_included"]), (1, 2))

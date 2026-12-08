@@ -81,11 +81,11 @@ class ReportingTests(unittest.TestCase):
         self.assertCountEqual(form["members"], expected)
         save(path, dict(form, members=expected, records_screened=2, records_excluded=0))
         confirmed = path.read_bytes()
-        for options in ((), ("--since", "0001-01-01")):
+        for options in ((), ("--since", "0001-01-01"), ("--diff",)):
             md = draft(*options)
             self.assertIn("| Records screened | 2 |", md)
             self.assertIn("| Records excluded at screening | 0 |", md)
-        for options in (("--sources", "auto"), ("--latest",), ("--blocks", "A"), ("--diff",),
+        for options in (("--sources", "auto"), ("--latest",), ("--blocks", "A"),
                         ("--records", str(extra))):
             self.assertIn("| Records screened | -- |", draft(*options))
         save(self.root / "project.json", {"exclude": []})
@@ -104,7 +104,7 @@ class ReportingTests(unittest.TestCase):
         dest = self.root / "draft"
         result = self.cli("--project", "--year-from", "2025", "--out", dest)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIsNone(json.loads(path.read_text())["members"])
+        self.assertEqual(json.loads(path.read_text())["members"], ["runs/" + run.name])
         for scope in ({}, {"members": None}, {"members": []}, {"members": ["manual/" + run.name]},
                       {"members": ["runs/" + run.name] * 2}, {"members": run.name}, {"members": [1]}):
             with self.subTest(scope=scope):

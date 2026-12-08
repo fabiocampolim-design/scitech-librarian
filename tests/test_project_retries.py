@@ -248,7 +248,8 @@ class ProjectRetryTests(unittest.TestCase):
         rich, = [r for r in data["unique"] if r.get("abstract")]
         self.assertEqual(rich["found_by"], ["openalex@" + FIRST, "openalex@" + SECOND])
         self.assertEqual(rich["first_seen"][:10], "2026-01-01")
-        self.assertEqual(self.numbers(report.apply_filters(data, oa_only=True)), (8, 1, 1, 0))
+        self.assertEqual(self.numbers(report.apply_filters(data, oa_only=True)), (8, 5, 5, 0))
+        self.assertEqual([project.rec_key(r) for r in data["unique"]], ["10.1234/d"])
         latest = report.apply_filters(report.load_project(self.out, latest=True), diff=True)
         self.assertEqual([r["title"] for r in latest["unique"]], ["Sparse entry"])
 

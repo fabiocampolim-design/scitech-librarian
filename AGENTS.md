@@ -44,7 +44,7 @@ For project decisions, supply `--who NAME --reason TEXT`. Scripts can set `LIBRA
 | --- | --- |
 | `init --name NAME [--description TEXT] [--backends NAME ...]` | Create the project index. |
 | `status` | List members, labels and the latest project report. |
-| `ingest FILE ...` or `ingest --inbox` | Use `--name` as a source label. The import ID identifies this action. Set `--kind` and `--block` when needed. Link exports from the same search with `--same-search-as ID`. Record a correction with `--supersedes ID --who NAME --reason TEXT`. Use `exclude ID` if the earlier action should be omitted from reports. Use `--reported-hits N` and `--search-date YYYY-MM-DD` for an observed database count and search date. Without an observed hit count, the database total stays unknown. Record provenance with `--method`, `--who`, `--origin` and `--note`. |
+| `ingest FILE ...` or `ingest --inbox` | Use `--name` as a source label. The import ID identifies this action. Set `--kind` and `--block` when needed. Link exports from the same search with `--same-search-as ID`. Record a correction with `--supersedes ID --who NAME --reason TEXT`. Use `exclude ID` if the earlier action should be omitted from reports. Use `--reported-hits N` and `--search-date YYYY-MM-DD` for an observed database count and search date. Supply the original platform and search string with `--platform` and `--search-query`. Without an observed hit count, the database total stays unknown. Record provenance with `--method`, `--who`, `--origin` and `--note`. |
 | `label ID TEXT`, `exclude ID`, `include ID` | Label a member, hide it in project reports, or restore it. |
 | `approve-backends NAME ...` | Record a researcher-approved change to the project's database list. |
 | `authorize NAME`, `revoke NAME` | A researcher grants or withdraws a named agent's authority to review. Agents pass `--agent --who NAME` for decisions. |
@@ -99,7 +99,7 @@ Each project report and each report on a run in the project's `runs/` directory 
 | Metric threshold and display | `--metric NAME`, `--min-metric N`, `--sort cited/year/metric`, `--top N` |
 | Additional inputs | `--records FILE ...` adds records to this report. In project mode `--diff` lists references first seen anywhere in the project during the selected period. Retrieval totals include repeat finds. |
 
-A metric threshold, sort order and displayed values use the same metric. Supply `--metric` to override the project default.
+Record filters select the bibliography. Acquisition and screening totals cover the selected sources and blocks. `--top 0` lists every matching reference. A metric threshold, sort order and displayed values use the same metric. Supply `--metric` to override the project default.
 
 An older `screening.json` without `members` supplies screening totals only to an unrestricted project report with no exclusions. To use those totals after an exclusion, first verify which archives they describe and enter that list in the form.
 

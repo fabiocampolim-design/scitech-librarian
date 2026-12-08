@@ -748,7 +748,7 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
            who: str = "", origin: str | None = None, method: str | None = None, note: str = "",
            log: logging.Logger | None = None, *, same_search_as: str = "", supersedes: str = "",
            inbox_claim: str = "", reported_hits=_UNSET, search_date: str | None = None,
-           acquisition_id: str | None = None, search_query: str | None = None,
+           acquisition_id: str | None = None, search_query: str | None = None, platform: str | None = None,
            exploratory: bool | None = None, reason: str | None = None,
            citation_search: dict | None = None) -> dict:
     """Publish one manual import action and return its portable source manifest."""
@@ -802,6 +802,10 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
         acquisition_id = previous.get("acquisition_id", "")
     if search_query is None:
         search_query = previous.get("search_query", "")
+    if platform is None:
+        platform = previous.get("platform", "")
+    if not isinstance(platform, str) or not isinstance(search_query, str):
+        raise ValueError("platform and search_query must be text")
     if method not in METHODS:
         raise ValueError(f"--method must be one of {METHODS}")
     if reported_hits is not _UNSET and method != "database":
@@ -868,6 +872,8 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
             src["search_date"] = search_date
         if acquisition_id:
             src["acquisition_id"] = acquisition_id
+        if platform:
+            src["platform"] = platform
         if search_query:
             src["search_query"] = search_query
         if supersedes:
@@ -897,6 +903,8 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
                     continue
                 raise
             break
+    if search_date and search_date > started.date().isoformat():
+        log.warning("Import %s records a future search date (%s). Check the original search evidence.", ident, search_date)
     if method == "database" and reported_hits == 0 and recs:
         log.warning("Import %s reports 0 hits but contains %d record(s). Check the database count and export.",
                     ident, len(recs))
@@ -1330,7 +1338,8 @@ def _source(path):
             or src["citation_search"]["acquisition_id"] != src.get("acquisition_id")
             or sum(call["retrieved"] for call in src["citation_search"]["calls"]) != src.get("n_records")):
         raise ValueError(f"{file}: invalid citation search evidence")
-    for k in ("name", "display_name", "block", "ingested", "search_id", "method", "supersedes", "same_search_as"):
+    for k in ("name", "display_name", "block", "ingested", "search_id", "method", "supersedes",
+              "same_search_as", "platform", "search_query"):
         if k in src and not isinstance(src[k], str):
             raise ValueError(f"{file}: invalid {k}")
     if any(not _nonnegative(src[k]) for k in ("n_records", "same_time_order") if k in src):
@@ -2067,6 +2076,8 @@ def main() -> int:
                    help="PRISMA 2020 identification method (inherits the linked search method, otherwise other)")
     s.add_argument("--note", default="")
     s.add_argument("--reported-hits", type=int, default=_UNSET, help="database hit count recorded by the operator")
+    s.add_argument("--platform", help="platform used for the original search")
+    s.add_argument("--search-query", help="verbatim search string used on the original platform")
     s.add_argument("--search-date", help="operator-recorded database search date (YYYY-MM-DD)")
     s.add_argument("--same-search-as", metavar="IMPORT_ID", default="",
                    help="link these exports to a prior manual search for repeat retrieval accounting")
@@ -2180,7 +2191,8 @@ def _dispatch(args, outdir: Path, log: logging.Logger, *, editing=False) -> int:
         options = dict(block=args.block, kind=args.kind, who=who or "", reason=reason, origin=args.origin,
                        method=args.method, note=args.note, log=log,
                        supersedes=args.supersedes, same_search_as=args.same_search_as,
-                       reported_hits=args.reported_hits, search_date=args.search_date, exploratory=args.exploratory)
+                       reported_hits=args.reported_hits, search_date=args.search_date, platform=args.platform,
+                       search_query=args.search_query, exploratory=args.exploratory)
         try:
             if args.inbox:
                 done = ingest_inbox(outdir, name=args.name, **options)

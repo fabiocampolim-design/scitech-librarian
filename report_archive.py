@@ -46,7 +46,7 @@ def publish(data, document, statistics, flow, options, written, who, reason, arg
                              "oa", "damage", "retry_error", "retry_root") if key in member}
     inputs = {key: data.get(key) for key in (
         "meta", "blocks", "queries", "counts", "errors", "failed_calls", "raw", "junk", "unique",
-        "retrieved_unique", "provenance", "journals", "history", "oa", "screening_members",
+        "acquired_unique", "display_missing", "provenance", "journals", "history", "oa", "screening_members",
         "screening_scoped", "exploratory_members", "project_exclusions", "known_counts",
         "manual_known_counts", "search_count_issues", "visible_count_issues", "review_mapping", "retry_aliases",
         "ambiguous_retry_keys", "retry_record_keys")}
