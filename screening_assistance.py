@@ -9,8 +9,10 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
 import uuid
 
+import librarian as lib
 import librarian_audit as audit
 import project
 import report
@@ -97,13 +99,8 @@ def _scope(outdir, p, requested):
     if (not isinstance(requested, (list, tuple)) or not requested
             or any(not isinstance(v, str) or not v for v in requested)):
         raise ValueError("members must be a nonempty list of included formal archive IDs")
-    selected = []
-    for ident in requested:
-        matches = [ref for ref, member in available.items() if ref == ident or member["id"] == ident]
-        if len(matches) != 1:
-            raise ValueError("unknown, ambiguous, excluded or exploratory member: " + ident)
-        selected.append(matches[0])
-    if len(set(selected)) != len(selected):
+    selected = [project.member_ref(m) for m in project.select_members(outdir, list(available.values()), requested)]
+    if len(selected) != len(requested):
         raise ValueError("members contains repeated archive IDs")
     return sorted(selected)
 
@@ -169,6 +166,7 @@ def _collect(outdir, member_ids):
 def _new(kind, who, reason, members, input_sha256, notes):
     ident = "screen-" + ("suggest-" if kind == "suggestions" else "sample-") + uuid.uuid4().hex
     return {"version": 1, "id": ident, "kind": kind, "at": datetime.now(timezone.utc).isoformat(),
+            "tool_version": lib.VERSION, "python": sys.version.split()[0], "source": lib._source_identity(),
             "who": who, "reason": reason, "members": members, "input_sha256": input_sha256,
             "artifact_file": "screening_assistance/" + ident + "/artifact.json",
             "notes": notes, "authoritative_decisions_changed": False}

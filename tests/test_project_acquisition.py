@@ -532,7 +532,9 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                       "fields": {"title": "label", "year": {"path": "date", "first4": True}}},
         }
         overlay.write_text(json.dumps({"local": custom}), encoding="utf-8")
-        args = self.args[:self.args.index("--backends")] + ["--backends", "local", "arxiv"]
+        args = self.args[:self.args.index("--backends")] + ["--backends", "local", "arxiv",
+                "--credential-host", "ADS_TOKEN=https://example.invalid",
+                "--credential-host", "LOCAL_PARTNER=https://example.invalid"]
         requests = []
         def offline(url, headers):
             requests.append((url, headers))
@@ -574,8 +576,17 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             "parse": {"total": "n", "items": "results", "fields": {"title": "title"}},
         }
         overlay.write_text(json.dumps({"local": custom}), encoding="utf-8")
-        args = self.args[:self.args.index("--backends")] + ["--backends", "local", "--backends-file"]
-        secrets = ("hard-coded-auth", "private-header", "person:passphrase", "embedded-private",
+        # Historical archives can still contain userinfo. Inspect their redaction
+        # independently of the unambiguous authority required for a new request.
+        archived = librarian._archived_backend(custom)
+        self.assertNotIn("person:passphrase", json.dumps(archived))
+        historical = librarian._safe_response({"echo": "person:passphrase"}, librarian._provider_secrets(custom))
+        self.assertNotIn("person:passphrase", json.dumps(historical))
+        custom["request"]["url"] = "https://example.invalid/papers?access_token=embedded-private"
+        overlay.write_text(json.dumps({"local": custom}), encoding="utf-8")
+        args = self.args[:self.args.index("--backends")] + [
+            "--backends", "local", "--credential-host", "ADS_TOKEN=https://example.invalid", "--backends-file"]
+        secrets = ("hard-coded-auth", "private-header", "embedded-private",
                    "private-param", "researcher@example.invalid", "synthetic/secret")
         with patch.multiple(librarian, BACKENDS_CFG=librarian.BACKENDS_CFG, BACKENDS=librarian.BACKENDS,
                             NOKEY=librarian.NOKEY, DEFAULT_EXCLUDE=librarian.DEFAULT_EXCLUDE):

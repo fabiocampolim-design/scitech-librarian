@@ -47,6 +47,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
@@ -475,6 +476,33 @@ def _request_slot(provider):
                 raise BackendError(f"Semantic Scholar pacing state unavailable: {error}", kind="config") from None
 
 
+def _api_origin(url):
+    """The scheme, host and effective port used by the HTTP client."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if (parts.scheme not in ("http", "https") or not parts.hostname
+                or any(ord(c) <= 32 or ord(c) == 127 for c in url)
+                or not re.fullmatch(r"(?:[a-zA-Z0-9._-]+|\[[a-fA-F0-9:._]+\])(?::[0-9]+)?", parts.netloc)
+                or parts.port == 0):
+            raise ValueError
+        return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+    except (TypeError, ValueError):
+        raise BackendError("API transport requires an HTTP(S) URL with an unambiguous host and port", kind="config") from None
+
+
+def _credential_grant(value):
+    name, separator, url = value.partition("=")
+    try:
+        origin = _api_origin(url)
+        parts = urllib.parse.urlsplit(url)
+        if (not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+                or parts.path not in ("", "/") or "?" in url or "#" in url):
+            raise ValueError
+        return name, origin
+    except (ValueError, BackendError):
+        raise argparse.ArgumentTypeError("expected ENV=ORIGIN with an exact HTTP(S) origin") from None
+
+
 class _ProviderRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, message, headers, newurl):
         if "semanticscholar" in (_contact_provider(request.full_url), _contact_provider(newurl)):
@@ -483,7 +511,18 @@ class _ProviderRedirectHandler(urllib.request.HTTPRedirectHandler):
             fp.close()
             raise BackendError("API redirect involving Semantic Scholar was not followed; "
                                "configure the documented endpoint explicitly", kind="query", code=code)
-        return super().redirect_request(request, fp, code, message, headers, newurl)
+        try:
+            origin = _api_origin(newurl)
+            scope = getattr(request, "credential_origin", None)
+            if scope is not None and origin != scope:
+                raise BackendError("Cross-origin redirect for a credentialed API request refused", kind="auth", code=code)
+        except BackendError:
+            fp.close()
+            raise
+        redirected = super().redirect_request(request, fp, code, message, headers, newurl)
+        if redirected is not None:
+            redirected.credential_origin = scope
+        return redirected
 
 
 def _open_http(request, *, timeout):
@@ -492,6 +531,10 @@ def _open_http(request, *, timeout):
 
 def _get(url: str, headers: dict | None = None, tries: int = 3,
          timeout: float | None = None) -> bytes:
+    origin = _api_origin(url)
+    scope = getattr(headers, "credential_origin", None)
+    if scope is not None and origin != scope:
+        raise BackendError("Credentialed API request is outside its granted origin", kind="auth")
     provider = _contact_provider(url)
     contact = contact_for(provider) if provider else ""
     agent = f"scitech-librarian/{VERSION}" + (f" (mailto:{contact})" if contact else "")
@@ -500,6 +543,12 @@ def _get(url: str, headers: dict | None = None, tries: int = 3,
                if re.search("authorization|token|key", k, re.I) and v]
     secrets.extend(v for k, v in urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query)
                    if _private_param(k) and v)
+    if scope is None and secrets:
+        scope = origin
+    if scope is not None and any(key.casefold() in ("host", "proxy-authorization") for key in hdr):
+        raise BackendError("Credentialed API requests must leave Host and proxy authentication to the HTTP client",
+                           kind="config")
+    secrets.extend(getattr(headers, "credential_values", ()))
     secrets.extend(v for v in (CONTACT, contact) if v)
     tmo = timeout or TIMEOUT
     last, last_kind, last_code = None, "network", None
@@ -508,8 +557,10 @@ def _get(url: str, headers: dict | None = None, tries: int = 3,
             print(f" retry {attempt+1}/{tries}...", end="", flush=True)
         try:
             request = urllib.request.Request(url)
+            request.credential_origin = scope
             for key, value in hdr.items():
-                if key.casefold() in ("accept", "accept-language", "accept-encoding", "content-type"):
+                if (key.casefold() in ("accept", "accept-language", "accept-encoding", "content-type")
+                        and key.casefold() not in getattr(headers, "bound_headers", ())):
                     request.add_header(key, value)
                 else:
                     # Provider identity and credentials apply to this endpoint,
@@ -1270,36 +1321,57 @@ def _field(item: dict, spec, *, defaults=True):
     return val
 
 
-def _auth_headers(entry: dict) -> dict:
-    """Build headers from the auth spec; RuntimeError when a required key is
-    absent so the caller reports it exactly like any backend failure."""
+def _auth_specs(entry):
     auth = entry.get("auth")
-    hdr = {}
-    if not auth:
-        return hdr
-    hdr.update(auth.get("static", {}))
-    specs = [auth] + list(auth.get("extra", []))
-    for a in specs:
-        val = os.environ.get(a["env"], "")
-        if not val:
-            if a.get("optional"):
+    return (auth, *auth.get("extra", ())) if auth else ()
+
+
+# Freeze the trusted shipped origins before reading overlays. Invocation grants
+# live outside provider files and are cleared when the command returns.
+_BUILTIN_GRANTS = frozenset((spec["env"], _api_origin(entry["request"]["url"]))
+                            for entry in DEFAULT_BACKENDS.values() for spec in _auth_specs(entry))
+_invocation_grants = ContextVar("credential_grants", default=frozenset())
+
+
+class _AuthHeaders(dict):
+    """Carry the scope of both header and query credentials to the redirect boundary."""
+    def __init__(self, static):
+        super().__init__(static)
+        self.credential_origin = None
+        self.bound_headers = set()
+        self.credential_values = set()
+
+
+def _auth_values(entry, endpoint):
+    for spec in _auth_specs(entry):
+        name = spec["env"]
+        value = os.environ.get(name, "")
+        if not value:
+            if spec.get("optional"):
                 continue
-            raise BackendError(f"{a['env']} not set in the environment or .env"
-                               f" -- {a.get('hint', 'see .env.example')}", kind="config")
-        if a.get("param"):                 # required query keys are validated before contact, too
-            continue
-        hdr[a["header"]] = a.get("value", "{key}").format(key=val)
+            raise BackendError(f"{name} not set in the environment or .env"
+                               f" -- {spec.get('hint', 'see .env.example')}", kind="config")
+        origin = _api_origin(endpoint or entry["request"]["url"])
+        if (name, origin) not in _BUILTIN_GRANTS and (name, origin) not in _invocation_grants.get():
+            raise BackendError(f"{name} has no grant for this API origin. Use --credential-host ENV=ORIGIN "
+                               "to authorize this destination.", kind="config")
+        yield spec, value, origin
+
+
+def _auth_headers(entry: dict, endpoint=None) -> dict:
+    hdr = _AuthHeaders((entry.get("auth") or {}).get("static", {}))
+    for spec, value, origin in _auth_values(entry, endpoint):
+        hdr.credential_origin = origin
+        hdr.credential_values.add(value)
+        if not spec.get("param"):
+            name = spec["header"]
+            hdr[name] = spec.get("value", "{key}").format(key=value)
+            hdr.bound_headers.add(name.casefold())
     return hdr
 
 
-def _auth_params(entry: dict) -> dict:
-    """Auth specs with "param" are query parameters (OpenAlex api_key, IEEE apikey)."""
-    auth = entry.get("auth") or {}
-    out = {}
-    for a in [auth] + list(auth.get("extra", [])) if auth else []:
-        if a.get("param") and os.environ.get(a.get("env", ""), ""):
-            out[a["param"]] = os.environ[a["env"]]
-    return out
+def _auth_params(entry: dict, endpoint=None) -> dict:
+    return {spec["param"]: value for spec, value, _ in _auth_values(entry, endpoint) if spec.get("param")}
 
 
 # Public work identifiers from the built-in endpoints. Prior archives can replay
@@ -1447,6 +1519,7 @@ def _make_fetch(entry: dict, provider_name: str | None = None):
 
     @_paged_backend
     def fetch(q, want):
+        _api_origin(req["url"])
         hdr = _auth_headers(entry)
         acquired = 0
         cursor = paging.get("start", "")
@@ -3274,6 +3347,14 @@ def _operator(args):
 
 
 def main() -> int:
+    token = _invocation_grants.set(frozenset())
+    try:
+        return _main()
+    finally:
+        _invocation_grants.reset(token)
+
+
+def _main() -> int:
     global TIMEOUT, BLOCKS, OUTDIR
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -3284,6 +3365,8 @@ def main() -> int:
                     help="publish saved counts from a completed run to its project's history and exit")
     ap.add_argument("--queries", default=None,
                     help="path to the query JSON (default: ./queries.json)")
+    ap.add_argument("--credential-host", action="append", type=_credential_grant, default=[], metavar="ENV=ORIGIN",
+                    help="grant this invocation access to a credential at an exact HTTP(S) API origin; repeat as needed")
     ap.add_argument("--backends-file", default=None,
                     help="provider overlay for this invocation (default: shared installation backends.json)")
     ap.add_argument("--init-backends", action="store_true",
@@ -3332,12 +3415,13 @@ def main() -> int:
         ap.add_argument("--who", help="researcher or authorized agent running the search")
         ap.add_argument("--reason", help="reason for this search")
     args = ap.parse_args()
+    _invocation_grants.set(frozenset(args.credential_host))
 
     if args.confirm_stopped and args.recover_run is None:
         ap.error("--confirm-stopped requires --recover-run")
     if args.recover_run is not None:
         if (args.retry_of or args.publish_history or args.selftest or args.list or args.init_backends or
-                args.queries or args.backends_file or args.backends or args.blocks or args.skip or args.pdfs or
+                args.queries or args.backends_file or args.credential_host or args.backends or args.blocks or args.skip or args.pdfs or
                 args.pdf_blocks or args.exploratory or args.keep_junk or args.counts_only):
             ap.error("--recover-run uses only archived search settings")
         outdir = Path(args.outdir).resolve() if args.outdir else default_outdir()

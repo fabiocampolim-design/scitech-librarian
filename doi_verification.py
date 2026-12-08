@@ -53,8 +53,10 @@ def _metadata(work, provider):
                 "authors": [a.get("author", {}).get("display_name", "") for a in work.get("authorships", [])
                             if isinstance(a, dict) and isinstance(a.get("author"), dict)],
                 "publication_type": work.get("type"), "provider_id": work.get("id")}
-    parts = (work.get("issued") or {}).get("date-parts", [])
-    year = str(parts[0][0]) if isinstance(parts, list) and parts and isinstance(parts[0], list) and parts[0] else ""
+    issued = work.get("issued")
+    parts = issued.get("date-parts") if isinstance(issued, dict) else None
+    component = parts[0][0] if isinstance(parts, list) and parts and isinstance(parts[0], list) and parts[0] else None
+    year = str(component) if type(component) is int and 1 <= component <= 9999 else ""
     authors, names = [], []
     for person in work.get("author", []):
         if not isinstance(person, dict):
@@ -76,11 +78,8 @@ def _load(outdir, member_ids, keys):
     guard_sources(outdir)
     available = project.members(Path(outdir))
     formal = [m for m in available if not m.get("exploratory")]
-    lookup = {alias: m for m in formal for alias in (m["id"], ("runs/" if m["kind"] == "run" else "manual/") + m["id"])}
-    if member_ids is not None and set(member_ids) - lookup.keys():
-        raise ValueError("--members must identify included formal archives")
-    chosen = list({lookup[name]["id"]: lookup[name] for name in member_ids}.values()) if member_ids is not None else formal
-    refs = [("runs/" if m["kind"] == "run" else "manual/") + m["id"] for m in chosen]
+    chosen = project.select_members(outdir, formal, member_ids)
+    refs = [project.member_ref(m) for m in chosen]
     data = report.load_project(Path(outdir), member_refs=refs)
     selected = {(m["path"].relative_to(Path(outdir))).as_posix() for m in data["members"]}
     if selected != set(refs):
@@ -102,7 +101,7 @@ def _save(root, folder, value, secrets):
 
 def _request(root, folder, provider, endpoint, params, artifact, secrets, timeout, phase, key):
     definition = lib.DEFAULT_BACKENDS[provider]
-    query = {**params, **lib._auth_params(definition)}
+    query = {**params, **lib._auth_params(definition, endpoint)}
     contact = getattr(lib, "contact_for", lambda _: lib.CONTACT)(provider)
     if provider == "crossref" and contact:
         query["mailto"] = contact
@@ -111,7 +110,7 @@ def _request(root, folder, provider, endpoint, params, artifact, secrets, timeou
             "endpoint": endpoint, "params": params, "status": "pending"}
     try:
         time.sleep(0.35)
-        body = lib._get(url, headers=lib._auth_headers(definition), timeout=timeout)
+        body = lib._get(url, headers=lib._auth_headers(definition, endpoint), timeout=timeout)
         page["response_text"] = body.decode("utf-8", "replace")
         data = json.loads(body)
         page["response"] = data

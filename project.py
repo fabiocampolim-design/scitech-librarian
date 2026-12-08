@@ -1464,6 +1464,18 @@ def members(outdir: Path, project: dict | None = None, *, draft=False) -> list[d
     return sorted(out, key=lambda m: (m["date"], m.get("source", {}).get("same_time_order", 0)))
 
 
+def select_members(outdir, available, operands):
+    """Resolve explicit operands against the archive before applying workflow eligibility."""
+    if operands is None:
+        return available
+    index = _archive_index(outdir, load_project(outdir))
+    refs = {resolve_member(index, operand) for operand in operands}
+    eligible = {member_ref(m) for m in available}
+    if refs - eligible:
+        raise ValueError("excluded or ineligible archive member: " + ", ".join(sorted(refs - eligible)))
+    return [m for m in available if member_ref(m) in refs]
+
+
 def tag_occurrences(records, prefix):
     for index, r in enumerate(records):
         r.setdefault("occurrence_id", f"{prefix}/{index}")
@@ -1768,9 +1780,8 @@ def oa_pass(outdir: Path, member_ids=None, log: logging.Logger | None = None, *,
     reason = reason or os.environ.get("LIBRARIAN_REASON")
     stats = {"members": 0, "dois": 0, "fetched": 0, "oa": 0, "unresolved": 0}
     checked, opened, failures = set(), set(), {}
-    for m in members(outdir):
-        if member_ids and m["id"] not in member_ids:
-            continue
+    selected = select_members(outdir, members(outdir), member_ids)
+    for m in selected:
         manual = m["kind"] == "manual"
         manifest = m["path"] / "source.json"
 
@@ -1831,7 +1842,7 @@ def oa_pass(outdir: Path, member_ids=None, log: logging.Logger | None = None, *,
     not_found = {doi: failures.pop(doi) for doi in list(failures) if failures[doi]["kind"] == "not_found"}
     stats.update(dois=len(checked), oa=len(opened), unresolved=len(failures), not_found=len(not_found))
     audit.operation(outdir, "oa_lookup", "project", None, stats, who, reason,
-                    evidence={"provider": "Unpaywall", "selected_members": member_ids, "unresolved": failures,
+                    evidence={"provider": "Unpaywall", "selected_members": [member_ref(m) for m in selected], "unresolved": failures,
                               "not_found": not_found})
     if not_found:
         log.info("Unpaywall returned HTTP 404 for %d DOIs. Open-access status is unknown.", len(not_found))
@@ -2059,7 +2070,7 @@ def main() -> int:
     s.add_argument("--seeds", nargs="+", help="seed DOIs (no recursive expansion)")
     s.add_argument("--backends", nargs="+", choices=("openalex", "semanticscholar"))
     s.add_argument("--direction", choices=("backward", "forward", "both"))
-    s.add_argument("--limit", type=int, help="maximum records per seed/provider/direction")
+    s.add_argument("--limit", type=int, help="maximum received rows per seed/provider/direction")
     s.add_argument("--timeout", type=float, default=45)
     s.add_argument("--exploratory", action="store_true")
     s.add_argument("--publish", metavar="SEARCH_ID", help="publish saved pages offline after interruption")
@@ -2089,7 +2100,9 @@ def main() -> int:
     s.add_argument("--members", nargs="+", help="included member IDs (default: included formal members)")
     s.add_argument("--keys", nargs="+", help="portable record keys from project.py records")
     s.add_argument("--limit", type=int, help="maximum eligible records (default: 25)")
-    s.add_argument("--timeout", type=float, help="timeout per HTTP request (default: 45 seconds)")
+    s.add_argument("--timeout", type=float, help="deadline in seconds per PDF transfer, including redirects (default: 45)")
+    s.add_argument("--allow-local-network", action="store_true", default=None,
+                   help="allow PDF downloads from local and institutional network addresses")
     s.add_argument("--max-bytes", type=int, help="maximum bytes per downloaded PDF (default: 104857600)")
     s.add_argument("--retry", metavar="DOWNLOAD_ID", help="retry failed or unfinished files from this invocation")
     s = sub.add_parser("exclude", help="hide a member from project reports")
@@ -2246,7 +2259,7 @@ def _dispatch(args, outdir: Path, log: logging.Logger, *, editing=False) -> int:
     elif args.cmd == "download-pdfs":
         import pdf_downloads
         if args.retry:
-            if any(value is not None for value in (args.members, args.keys, args.limit, args.timeout, args.max_bytes)):
+            if any(value is not None for value in (args.members, args.keys, args.limit, args.timeout, args.max_bytes, args.allow_local_network)):
                 raise ValueError("--retry uses archived scope and limits; omit selection and transfer options")
             state = pdf_downloads.retry(outdir, args.retry, who=who, reason=reason)
         else:
@@ -2254,11 +2267,19 @@ def _dispatch(args, outdir: Path, log: logging.Logger, *, editing=False) -> int:
                                           25 if args.limit is None else args.limit,
                                           timeout=45 if args.timeout is None else args.timeout,
                                           max_bytes=pdf_downloads.MAX_BYTES if args.max_bytes is None else args.max_bytes,
+                                          allow_local_network=bool(args.allow_local_network),
                                           who=who, reason=reason)
+        for diagnostic in state.get("diagnostics", []):
+            log.warning("%s", diagnostic)
         counts = state["summary"]
         log.info("PDF download %s: %s; %d downloaded, %d cached, %d failed; %d skipped, %d eligible beyond cap",
                  state["id"], state["status"], counts["downloaded"], counts["cached"], counts["failed"],
                  counts["skipped"], counts["not_selected"])
+        if "original_selection" in counts:
+            original = counts["original_selection"]
+            log.info("Retry targets: %d. Original PDF download %s: cap %s, selected %s, beyond cap %s.",
+                     counts["retry_targets"], original["id"] or "unknown",
+                     *("unknown" if original[k] is None else original[k] for k in ("limit", "selected", "not_selected")))
         return int(state["status"] != "complete")
     elif args.cmd in ("exclude", "include"):
         ex = set(p["exclude"])

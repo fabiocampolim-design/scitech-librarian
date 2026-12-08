@@ -64,7 +64,7 @@ def _checkpoint(folder, page):
 
 def _request(folder, provider, operation, params, headers, secrets, *, call=None, timeout=45):
     """Save failures and undecodable bodies as evidence, too."""
-    base, query = operation, {**params, **lib._auth_params(lib.DEFAULT_BACKENDS[provider])}
+    base, query = operation, {**params, **lib._auth_params(lib.DEFAULT_BACKENDS[provider], operation)}
     url = base + ("?" + urlencode(query) if query else "")
     page = {"provider": provider, "call": call, "request": {"url": base, "params": params},
             "records": [], "received": 0, "errors": []}

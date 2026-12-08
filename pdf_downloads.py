@@ -3,17 +3,22 @@
 """Bounded downloads from archived OA links, with verified files and retry receipts."""
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import hashlib
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPSConnection, HTTPException
+import ipaddress
 import math
 import os
 from pathlib import Path
+import queue
 import re
+import socket
+import threading
 import time
 from urllib.error import HTTPError
 from urllib.parse import unquote, urlsplit, urlunsplit, urljoin, parse_qsl
-from urllib.request import Request, HTTPRedirectHandler, build_opener
+from urllib.request import Request, HTTPHandler, HTTPSHandler, HTTPRedirectHandler, ProxyHandler, build_opener
 import uuid
 
 import librarian as lib
@@ -59,7 +64,8 @@ def _sanitized(value):
                 host = "[" + host + "]"
             if p.port is not None:
                 host += ":" + str(p.port)
-            return urlunsplit((p.scheme, host, p.path, "[redacted]" if p.query else "", ""))
+            return lib._redact(urlunsplit((p.scheme, host, p.path, "[redacted]" if p.query else "", "")),
+                               secrets, prose=True)
         except ValueError:
             return "[invalid-link]"
     def scrub(item, field=""):
@@ -71,8 +77,12 @@ def _sanitized(value):
             if field in {"key", "aliases", "members", "id", "retry_of", "sha256", "url_sha256",
                          "path", "temporary", "receipt", "download_id", "manifest"}:
                 return item
-            text = safe_url(item) if field in _URL_FIELDS else pattern.sub(lambda m: safe_url(m[0]), item)
-            return lib._redact(text, secrets, prose=True)
+            if field in _URL_FIELDS:
+                return safe_url(item)
+            text = pattern.sub(lambda m: safe_url(m[0]), item)
+            if field in {"error", "publication_error", "diagnostics", "reason", "who", "content_type"}:
+                return lib._redact(text, secrets, prose=True)
+            return text
         return item
     return scrub(value)
 
@@ -105,7 +115,17 @@ def _folder(outdir, ident):
     return _path(outdir, "pdfs/downloads/" + ident)
 
 
-def _check_url(url):
+def _public_address(address):
+    ip = ipaddress.ip_address(address.split("%", 1)[0])
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        elif ip.is_site_local or ip.sixtofour or ip.teredo:
+            return False
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+def _check_url(url, allow_local_network=False):
     if (not isinstance(url, str) or any(ord(c) <= 32 or ord(c) == 127 for c in url)
             or "[redacted]" in unquote(url).casefold()):
         raise ValueError("invalid or masked saved PDF link")
@@ -115,11 +135,22 @@ def _check_url(url):
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("embedded credentials are not accepted in PDF links")
     parsed.port  # validate an explicitly supplied port, too
+    if not allow_local_network:
+        host = parsed.hostname.rstrip(".")
+        if host == "localhost" or host.endswith(".localhost"):
+            raise ValueError("local PDF destinations require --allow-local-network")
+        try:
+            public = _public_address(host)
+        except ValueError:
+            return  # Hostnames and legacy numeric forms are checked at connection time.
+        if not public:
+            raise ValueError("non-public PDF destinations require --allow-local-network")
 
 
 class _Redirects(HTTPRedirectHandler):
-    def __init__(self, observations):
+    def __init__(self, observations, allow_local_network=False):
         self.observations = observations
+        self.allow_local_network = allow_local_network
 
     def http_error_302(self, req, fp, code, msg, headers):
         try:
@@ -130,7 +161,7 @@ class _Redirects(HTTPRedirectHandler):
             self.observations.append({"from": req.full_url, "to": newurl, "code": code})
             if len(self.observations) > MAX_REDIRECTS:
                 raise ValueError("HTTP redirect limit exceeded")
-            _check_url(newurl)
+            _check_url(newurl, self.allow_local_network)
             request = Request(newurl, headers=_HEADERS)
         finally:
             # urllib's default handler drains the entire body and copies headers
@@ -141,9 +172,99 @@ class _Redirects(HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
-def _open(url, *, timeout, redirects):
+class _PDFTransport(HTTPHandler, HTTPSHandler):
+    """Direct connections to checked sockaddr values. TLS still uses the original hostname."""
+
+    def __init__(self, resources, deadline, allow_local_network):
+        super().__init__()
+        self.resources = resources
+        self.deadline = deadline
+        self.allow_local_network = allow_local_network
+
+    def remaining(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("PDF transfer deadline exceeded")
+        return remaining
+
+    def resolve(self, address):
+        # System DNS has no portable timeout. This worker resolves only: once
+        # the caller stops waiting it cannot connect, read or publish anything.
+        results = queue.Queue(maxsize=1)
+        def lookup():
+            try:
+                rows = socket.getaddrinfo(*address, type=socket.SOCK_STREAM)
+                results.put(rows)
+            except (OSError, ValueError, OverflowError) as error:
+                results.put(error)
+        threading.Thread(target=lookup, daemon=True).start()
+        try:
+            rows = results.get(timeout=min(self.remaining(), threading.TIMEOUT_MAX))
+        except queue.Empty:
+            raise TimeoutError("PDF transfer deadline exceeded during DNS lookup") from None
+        if isinstance(rows, Exception):
+            raise ValueError(f"PDF hostname lookup failed ({rows})") from rows
+        if not self.allow_local_network and any(not _public_address(row[4][0]) for row in rows):
+            raise ValueError("non-public PDF destinations require --allow-local-network")
+        return rows
+
+    def connect(self, address, timeout, source_address):
+        last_error = OSError("no PDF server address resolved")
+        for family, kind, protocol, _, sockaddr in self.resolve(address):
+            remaining = self.remaining()
+            sock = socket.socket(family, kind, protocol)
+            try:
+                sock.settimeout(min(remaining, threading.TIMEOUT_MAX))
+                sock.connect(sockaddr)
+                self.remaining()
+                # HTTP reads, including response headers and chunk framing, may
+                # keep resetting inactivity timeouts. Shutdown at the absolute
+                # deadline even after HTTPS or HTTPResponse takes socket ownership.
+                guard = sock.dup()
+                self.resources.callback(guard.close)
+                def expire(guard=guard):
+                    try:
+                        guard.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                timer = threading.Timer(min(self.remaining(), threading.TIMEOUT_MAX), expire)
+                timer.daemon = True
+                timer.start()
+                self.resources.callback(timer.cancel)
+                return sock
+            except OSError as error:
+                sock.close()
+                last_error = error
+        raise last_error
+
+    def connection(self, cls, host, **options):
+        conn = cls(host, **options)
+        conn._create_connection = self.connect
+        return conn
+
+    def http_open(self, req):
+        return self.do_open(lambda host, **kw: self.connection(HTTPConnection, host, **kw), req)
+
+    def https_open(self, req):
+        return self.do_open(lambda host, **kw: self.connection(HTTPSConnection, host, **kw), req)
+
+
+@contextmanager
+def _open(url, *, timeout, redirects, allow_local_network=False):
     request = Request(url, headers=_HEADERS)
-    return build_opener(_Redirects(redirects)).open(request, timeout=timeout)
+    with ExitStack() as resources:
+        transport = _PDFTransport(resources, time.monotonic() + timeout, allow_local_network)
+        opener = build_opener(ProxyHandler({}), _Redirects(redirects, allow_local_network), transport)
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                yield response
+        except (OSError, HTTPException, ValueError) as error:
+            if time.monotonic() >= transport.deadline:
+                if isinstance(error, HTTPError):
+                    error.close()
+                raise TimeoutError("PDF transfer deadline exceeded") from error
+            raise
+        transport.remaining()
 
 
 def validate_pdf(path):
@@ -175,18 +296,19 @@ class DownloadError(Exception):
         self.observation = observation
 
 
-def _fetch(url, temporary, *, timeout, max_bytes, completed=None):
+def _fetch(url, temporary, *, timeout, max_bytes, completed=None, allow_local_network=False):
     observation = {"url": url, "url_sha256": _sha(url), "at": _now(), "redirects": [],
                    "received": 0, "http_status": None, "content_length": None, "content_type": ""}
     digest = hashlib.sha256()
     try:
-        _check_url(url)
+        _check_url(url, allow_local_network)
         time.sleep(1)
-        with _open(url, timeout=timeout, redirects=observation["redirects"]) as response:
+        with _open(url, timeout=timeout, redirects=observation["redirects"],
+                   allow_local_network=allow_local_network) as response:
             status = getattr(response, "status", 200)
             observation.update(http_status=status, final_url=response.geturl(),
                                content_type=response.headers.get("Content-Type", ""))
-            _check_url(observation["final_url"])
+            _check_url(observation["final_url"], allow_local_network)
             if type(status) is not int or status != 200:
                 raise ValueError(f"HTTP status {status}")
             def values(name):
@@ -312,10 +434,23 @@ def _checked_json(outdir, relative):
 
 def _read_state(outdir, folder):
     state = _checked_json(outdir, f"pdfs/downloads/{folder.name}/state.json")
-    if (state.get("id") != folder.name or not isinstance(state.get("records"), list)
+    if (not isinstance(state, dict) or state.get("id") != folder.name or not isinstance(state.get("records"), list)
             or not isinstance(state.get("members"), list) or not all(isinstance(m, str) for m in state["members"])
-            or not isinstance(state.get("summary"), dict)):
+            or state.get("status") not in ("running", "partial", "complete")
+            or not isinstance(state.get("summary"), dict)
+            or any(type(state["summary"].get(key)) is not int for key in _STATUSES)
+            or type(state.get("allow_local_network", False)) is not bool):
         raise ValueError("invalid PDF download manifest")
+    _validate_options(state.get("limit"), state.get("timeout"), state.get("max_bytes"))
+    if type(state.get("not_selected")) is not int or state["not_selected"] < 0:
+        raise ValueError("invalid PDF selection count")
+    original = state.get("original_selection")
+    if original is not None:
+        fields = ("limit", "selected", "not_selected")
+        if not isinstance(original, dict) or not {"id", *fields}.issubset(original):
+            raise ValueError("invalid original PDF selection")
+        if any(v is not None and (type(v) is not int or v < 0) for v in (original[k] for k in fields)):
+            raise ValueError("invalid original PDF selection counts")
     seen = set()
     for entry in state["records"]:
         if (not isinstance(entry, dict) or not isinstance(entry.get("key"), str) or not entry["key"]
@@ -323,6 +458,8 @@ def _read_state(outdir, folder):
                 or not isinstance(entry.get("urls"), list) or not isinstance(entry.get("attempts"), list)):
             raise ValueError("invalid PDF record evidence")
         seen.add(entry["key"])
+        if any(not isinstance(a, dict) or not isinstance(a.get("temporary", ""), str) for a in entry["attempts"]):
+            raise ValueError("invalid PDF attempt evidence")
         for url in entry["urls"]:
             if (not isinstance(url, dict) or not isinstance(url.get("url"), str)
                     or not isinstance(url.get("sha256"), str) or not _SHA.fullmatch(url["sha256"])):
@@ -336,14 +473,37 @@ def _read_state(outdir, folder):
     return state
 
 
-def _cache(outdir, selection):
+def _original_selection(outdir, state, diagnostics):
+    # A legacy retry recorded its immediate target cap. Follow linked, checked
+    # manifests to recover the actual initial selection whenever possible.
+    seen = set()
+    while "original_selection" not in state and state.get("retry_of"):
+        seen.add(state["id"])
+        parent = state["retry_of"]
+        try:
+            if parent in seen:
+                raise ValueError("cyclic PDF retry lineage")
+            state = _read_state(outdir, _folder(outdir, parent))
+        except (ValueError, OSError) as error:
+            diagnostics.append(f"Original PDF selection unknown: unavailable retry ancestor {parent} ({error})")
+            return {"id": None, "limit": None, "selected": None, "not_selected": None}
+    return state.get("original_selection") or {
+        "id": state["id"], "limit": state["limit"], "selected": len(state["records"]),
+        "not_selected": state["not_selected"]}
+
+
+def _cache(outdir, selection, diagnostics):
     cache = {}
     allowed = {r["key"]: {_sha(url) for url in r["raw_urls"]} for r in selection if not r["skip"]}
     for folder in sorted(_path(outdir, "pdfs/downloads").glob("pdf-*")):
-        _folder(outdir, folder.name)
-        if not (folder / "state.json").exists():
+        try:
+            folder = _folder(outdir, folder.name)
+            if not _path(outdir, f"pdfs/downloads/{folder.name}/state.json").exists():
+                continue
+            state = _read_state(outdir, folder)
+        except (ValueError, OSError) as error:
+            diagnostics.append(f"PDF download {folder.name}: damaged manifest; skipped ({error})")
             continue
-        state = _read_state(outdir, folder)
         for entry in state["records"]:
             if entry["key"] not in allowed:
                 continue
@@ -414,10 +574,7 @@ def _collect(outdir, member_ids=None, keys=None):
     p = project.load_project(outdir)
     available = project.members(outdir, p)
     if member_ids is not None:
-        unknown = set(member_ids) - {m["id"] for m in available}
-        if unknown:
-            raise ValueError("unknown or excluded member IDs: " + ", ".join(sorted(unknown)))
-        members = [m for m in available if m["id"] in member_ids]
+        members = project.select_members(outdir, available, member_ids)
     else:
         members = [m for m in available if not m.get("exploratory")]
     # Record keys cover the entire archive. A member filter only narrows the
@@ -425,13 +582,14 @@ def _collect(outdir, member_ids=None, keys=None):
     archive = project.members(outdir, dict(p, exclude=[]), draft=True) if p["exclude"] else available
     _, _, context = report._retry_review_context(archive, report._retry_families(archive), p)
     mapping, ambiguous = context["review_mapping"], context["ambiguous_retry_keys"]
-    rows = [row for member in members for row in project.member_records(member, p["block_aliases"])]
+    rows = [dict(row, _download_member=project.member_ref(member)) for member in members
+            for row in project.member_records(member, p["block_aliases"])]
     sources, aliases = {}, {}
     for row in rows:
         original = project.rec_key(row)
         base = context["retry_record_keys"].get(row["occurrence_id"], original)
         key = row["_download_key"] = mapping.get(base, base)
-        sources.setdefault(key, set()).add(row["member"])
+        sources.setdefault(key, set()).add(row["_download_member"])
         aliases.setdefault(key, set()).update((base, key))
         if original not in ambiguous:
             aliases[key].add(original)
@@ -448,18 +606,21 @@ def _collect(outdir, member_ids=None, keys=None):
             continue
         urls = list(dict.fromkeys(e.get("oa_pdf", "") for e in row.get("oa_evidence", []) if e.get("is_oa") is True))
         urls = [u for u in urls if u]
-        reason = ("conflicting_oa" if row.get("oa_conflict") else "not_open" if row.get("is_oa") is not True
+        reason = ("conflicting_oa" if row.get("oa_conflict") else "unknown_oa" if row.get("is_oa") is None
+                  else "not_open" if row.get("is_oa") is False
                   else "no_pdf_link" if not urls else "")
         entries[key] = {"key": key, "title": row.get("title", ""), "members": sorted(sources[key]),
                         "aliases": sorted(aliases[key]), "raw_urls": urls if not reason else [], "skip": reason}
-    return entries, [m["id"] for m in members]
+    return entries, [project.member_ref(m) for m in members]
 
 
 def _counts(state):
     counts = {status: sum(r["status"] == status for r in state["records"])
               for status in ("downloaded", "cached", "failed", "pending", "prepared")}
-    return dict(counts, selected=len(state["records"]), skipped=len(state["skipped"]),
-                not_selected=state["not_selected"])
+    counts.update(selected=len(state["records"]), skipped=len(state["skipped"]), not_selected=state["not_selected"])
+    if "original_selection" in state:
+        counts.update(original_selection=state["original_selection"], retry_targets=state["retry_targets"])
+    return counts
 
 
 def _save(outdir, folder, state):
@@ -468,17 +629,23 @@ def _save(outdir, folder, state):
                           "pdf_download_checkpoint", state["who"], state["reason"])
 
 
-def _run(outdir, selection, members, cache, *, limit, timeout, max_bytes, who, reason, retry_of=None):
+def _run(outdir, selection, members, *, limit, timeout, max_bytes, allow_local_network, who, reason,
+         retry_of=None, original_selection=None, diagnostics=None):
     ident = "pdf-" + datetime.now().strftime("%Y%m%dT%H%M%S") + "-" + str(uuid.uuid4())
     folder = _folder(outdir, ident)
-    folder.mkdir(parents=True)
     eligible = [r for r in selection.values() if not r["skip"]]
     selected = eligible[:limit]
+    diagnostics = list(diagnostics or [])
+    cache = _cache(outdir, selected, diagnostics)
+    folder.mkdir(parents=True)
     state = {"id": ident, "started": _now(), "status": "running", "members": members,
              "who": who or os.environ.get("LIBRARIAN_ACTOR"), "reason": reason or os.environ.get("LIBRARIAN_REASON"),
              "limit": limit, "timeout": timeout, "max_bytes": max_bytes, "retry_of": retry_of,
+             "allow_local_network": allow_local_network, "diagnostics": diagnostics,
              "skipped": [{"key": r["key"], "reason": r["skip"]} for r in selection.values() if r["skip"]],
              "not_selected": len(eligible) - len(selected), "records": [], "source": lib._source_identity()}
+    if original_selection is not None:
+        state.update(original_selection=original_selection, retry_targets=len(selected))
     for row in selected:
         state["records"].append({"key": row["key"], "title": row["title"], "members": row["members"],
                                   "aliases": row.get("aliases", [row["key"]]),
@@ -504,29 +671,37 @@ def _run(outdir, selection, members, cache, *, limit, timeout, max_bytes, who, r
             entry["attempts"].append(attempt)
             _save(outdir, folder, state)
             def complete(observation):
-                attempt.update(observation)
                 sha = observation["sha256"]
-                entry.update(status="prepared", file={"path": f"pdfs/files/{_sha(entry['key'])}-{sha}.pdf",
-                             "sha256": sha, "size": observation["received"], "url_sha256": _sha(url),
-                             "temporary": relative})
-                receipt = {"key": entry["key"], "file": entry["file"], "observation": observation}
+                file = {"path": f"pdfs/files/{_sha(entry['key'])}-{sha}.pdf", "sha256": sha,
+                        "size": observation["received"], "url_sha256": _sha(url), "temporary": relative}
+                receipt = {"key": entry["key"], "file": file, "observation": observation}
                 audit.versioned_write(outdir, _path(outdir, relative + ".json"), _sanitized(receipt),
                                       "pdf_transfer", state["who"], state["reason"])
+                attempt.update(observation)
+                entry.update(status="prepared", file=file)
             try:
-                _fetch(url, temporary, timeout=timeout, max_bytes=max_bytes, completed=complete)
+                _fetch(url, temporary, timeout=timeout, max_bytes=max_bytes, completed=complete,
+                       allow_local_network=allow_local_network)
             except DownloadError as error:
                 attempt.update(error.observation)
                 _save(outdir, folder, state)
                 continue
             _save(outdir, folder, state)
-            _publish(outdir, folder, entry)
+            try:
+                _publish(outdir, folder, entry)
+            except (ValueError, OSError) as error:
+                # The transfer receipt and stage can still be recovered on retry.
+                attempt["publication_error"] = str(error)
+                _save(outdir, folder, state)
+                break
             entry["status"] = "downloaded"
             _save(outdir, folder, state)
             break
         if entry["status"] == "pending":
             entry["status"] = "failed"
             _save(outdir, folder, state)
-    state.update(status="partial" if any(r["status"] == "failed" for r in state["records"]) else "complete", finished=_now())
+    finished = all(r["status"] in ("cached", "downloaded") for r in state["records"])
+    state.update(status="complete" if finished else "partial", finished=_now())
     _save(outdir, folder, state)
     audit.operation(outdir, "pdf_download", f"pdfs/downloads/{ident}", None,
                     {"status": state["status"], **state["summary"]}, state["who"], state["reason"],
@@ -550,13 +725,15 @@ def _lock(outdir):
     return project.file_lock(_path(outdir, "pdfs/publication"))
 
 
-def download(outdir, member_ids=None, keys=None, limit=25, *, timeout=45, max_bytes=MAX_BYTES, who=None, reason=None):
+def download(outdir, member_ids=None, keys=None, limit=25, *, timeout=45, max_bytes=MAX_BYTES,
+             allow_local_network=False, who=None, reason=None):
     _validate_options(limit, timeout, max_bytes)
+    if type(allow_local_network) is not bool:
+        raise ValueError("allow_local_network must be a boolean")
     with _lock(outdir):
         selection, members = _collect(outdir, member_ids, keys)
-        selected = [r for r in selection.values() if not r["skip"]][:limit]
-        return _run(outdir, selection, members, _cache(outdir, selected), limit=limit, timeout=timeout,
-                    max_bytes=max_bytes, who=who, reason=reason)
+        return _run(outdir, selection, members, limit=limit, timeout=timeout, max_bytes=max_bytes,
+                    allow_local_network=allow_local_network, who=who, reason=reason)
 
 
 def retry(outdir, run_id, *, who=None, reason=None):
@@ -564,12 +741,18 @@ def retry(outdir, run_id, *, who=None, reason=None):
     if not folder.is_dir():
         raise ValueError("PDF download archive does not exist")
     with _lock(outdir):
-        previous = _read_state(outdir, folder)
-        _validate_options(previous["limit"], previous["timeout"], previous["max_bytes"])
+        try:
+            previous = _read_state(outdir, folder)
+        except (ValueError, OSError) as error:
+            raise ValueError(f"Cannot retry {run_id}: original selection unavailable ({error}). "
+                             "Inspect the manifest or start a new download with an explicit scope.") from error
         targets = [r for r in previous["records"] if r["status"] not in ("cached", "downloaded") or not _verified(outdir, r)]
         guard_sources(outdir)
-        available = {m["id"] for m in project.members(outdir)}
-        member_ids = [ident for ident in previous["members"] if ident in available]
+        available = project.members(outdir)
+        index = project._archive_index(outdir, project.load_project(outdir))
+        included = {project.member_ref(m) for m in available}
+        member_ids = [project.resolve_member(index, ref) for ref in previous["members"] if ref in index]
+        member_ids = [ref for ref in member_ids if ref in included]
         current, _ = _collect(outdir, member_ids)
         selection = {}
         for entry in targets:
@@ -578,18 +761,29 @@ def retry(outdir, run_id, *, who=None, reason=None):
                 row = {"key": entry["key"], "title": entry.get("title", ""), "members": entry.get("members", []),
                        "raw_urls": [], "skip": "", "unavailable": "original record or positive OA evidence is no longer available in the selected members"}
             selection[row["key"]] = row
-        cache = _cache(outdir, list(selection.values()))
-        return _run(outdir, selection, previous["members"], cache, limit=max(1, len(selection)),
-                    timeout=previous["timeout"], max_bytes=previous["max_bytes"], who=who, reason=reason, retry_of=run_id)
+        diagnostics = []
+        original = _original_selection(outdir, previous, diagnostics)
+        limit = original["limit"] if original["limit"] is not None else previous["limit"]
+        if len(selection) > limit:
+            raise ValueError("PDF retry selection exceeds its archived limit")
+        return _run(outdir, selection, previous["members"], limit=limit,
+                    timeout=previous["timeout"], max_bytes=previous["max_bytes"], who=who, reason=reason,
+                    allow_local_network=previous.get("allow_local_network", False), retry_of=run_id,
+                    original_selection=original, diagnostics=diagnostics)
 
 
 def status_lines(outdir):
     lines = []
     for folder in sorted(_path(outdir, "pdfs/downloads").glob("pdf-*")):
-        if not (folder / "state.json").exists():
-            lines.append(f"PDF download {folder.name}: no checkpoint was published")
+        try:
+            folder = _folder(outdir, folder.name)
+            if not _path(outdir, f"pdfs/downloads/{folder.name}/state.json").exists():
+                lines.append(f"PDF download {folder.name}: no checkpoint was published")
+                continue
+            state = _read_state(outdir, folder)
+        except (ValueError, OSError) as error:
+            lines.append(f"PDF download {folder.name}: damaged manifest ({error})")
             continue
-        state = _read_state(outdir, folder)
         counts = state["summary"]
         lines.append(f"PDF download {state['id']}: {state['status']}; {counts['downloaded']} downloaded, "
                      f"{counts['cached']} cached, {counts['failed']} failed, "

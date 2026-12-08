@@ -112,7 +112,7 @@ class PdfDownloadTests(unittest.TestCase):
         self.assertEqual((state["summary"]["downloaded"], len(state["skipped"])), (1, 3))
         self.assertEqual(get.call_count, 1)
         self.assertEqual(state["records"][0]["key"], "10.5555/one")
-        self.assertIn(src["import_id"], state["records"][0]["members"])
+        self.assertIn("manual/" + src["import_id"], state["records"][0]["members"])
         state, get = self.run_download(member_ids=[pilot["import_id"]])
         self.assertEqual([r["key"] for r in state["records"]], ["10.5555/pilot"])
 
@@ -140,7 +140,7 @@ class PdfDownloadTests(unittest.TestCase):
         entry, = state["records"]
         self.assertEqual(entry["status"], "downloaded")
         self.assertEqual([a["status"] for a in entry["attempts"]], ["failed", "downloaded"])
-        self.assertIn(first["import_id"], entry["members"])
+        self.assertIn("manual/" + first["import_id"], entry["members"])
 
     def test_html_mime_truncation_and_invalid_xref_do_not_publish_pdf(self):
         self.add(record())
@@ -295,7 +295,7 @@ class PdfDownloadTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_port}/start?token=private-value"
         self.add(dict(record(), oa_pdf=url))
-        state = pdf_downloads.download(self.out)
+        state = pdf_downloads.download(self.out, allow_local_network=True)
         self.assertEqual(state["summary"]["downloaded"], 1)
         self.assertEqual(len(requests), 2)
         self.assertTrue(requests[0][1]["User-Agent"].startswith("scitech-librarian/"))
@@ -331,10 +331,13 @@ class PdfDownloadTests(unittest.TestCase):
         data["records"][0]["urls"][0]["sha256"] = "f" * 64
         data["records"][0]["file"]["url_sha256"] = "f" * 64
         file.write_text(json.dumps(data))
-        with patch.object(pdf_downloads, "_open") as get:
-            with self.assertRaisesRegex(ValueError, "manifest.*checksum"):
-                pdf_downloads.download(self.out)
-            get.assert_not_called()
+        with patch.object(pdf_downloads, "_open", return_value=Response()) as get:
+            new = pdf_downloads.download(self.out)
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual((new["summary"]["cached"], new["summary"]["downloaded"]), (0, 1))
+        self.assertRegex(str(new["diagnostics"]), "manifest.*checksum")
+        with self.assertRaisesRegex(ValueError, "manifest.*checksum"):
+            pdf_downloads.retry(self.out, state["id"])
 
     def test_unsafe_archive_path_and_symlink_cannot_touch_external_files(self):
         self.add(record())
@@ -450,7 +453,7 @@ raise SystemExit(project.main())
             with self.subTest(route=route):
                 self.out = self.root / route
                 self.add(dict(record(), oa_pdf=f"http://127.0.0.1:{server.server_port}/{route}"))
-                state = pdf_downloads.download(self.out, max_bytes=1000)
+                state = pdf_downloads.download(self.out, max_bytes=1000, allow_local_network=True)
                 self.assertEqual((state["status"], state["summary"]["failed"]), ("partial", 1))
                 self.assertFalse(list((self.out / "pdfs/files").glob("*.pdf")))
                 attempt, = state["records"][0]["attempts"]

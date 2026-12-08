@@ -326,7 +326,7 @@ def fetch_openalex(name: str, issns: list) -> dict | None:
     base = "https://api.openalex.org/sources"
     contact = librarian.contact_for("openalex")
     parameters = {"mailto": contact} if contact else {}
-    parameters.update(librarian._auth_params(librarian.DEFAULT_BACKENDS["openalex"]))
+    parameters.update(librarian._auth_params(librarian.DEFAULT_BACKENDS["openalex"], base))
     extra = urllib.parse.urlencode(parameters)
     mail = "&" + extra if extra else ""
     for i in issns:
