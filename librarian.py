@@ -2720,14 +2720,87 @@ DIAG_CAUSE_TEXT = {
 }
 
 
+def _history_source(run):
+    # The standalone search script can also compare archived counts.
+    order, exploratory, retry = "", None, None
+    if run.is_symlink() or run.parent.is_symlink():
+        return order, exploratory, retry
+    for name, fields in (("meta.json", ("recorded_at", "recorded_local", "started")), ("state.json", ("started",))):
+        path = run / name
+        if path.is_symlink():
+            continue
+        try:
+            source = json.loads(path.read_bytes())
+        except (ValueError, OSError):
+            continue
+        if not isinstance(source, dict):
+            continue
+        if type(source.get("exploratory")) is bool:
+            exploratory = source["exploratory"]
+        if isinstance(source.get("retry_of"), str):
+            retry = source["retry_of"]
+        for field in fields:
+            stamp = source.get(field)
+            if not order and isinstance(stamp, str):
+                try:
+                    at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                    if at.tzinfo is not None:
+                        order = at.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+                except (ValueError, OverflowError):
+                    continue
+    return order, exploratory, retry
+
+
+def _wall_key(ident):
+    stamp = ident.partition("-")[0]
+    return datetime.strptime(stamp, "%Y%m%dT%H%M%S").isoformat() if _valid_stamp(stamp) else stamp
+
+
+def dated_history(run, rows):
+    """Attach acquisition starts for display/comparison without changing the counts CSV."""
+    sources = {}
+    for ident in {r.get("run_id") or r["timestamp"] for r in rows or []} | {run.name}:
+        if RUN_ID.fullmatch(ident) or _valid_stamp(ident):
+            sources[ident] = _history_source(run.parent / ident)
+    current = sources.get(run.name, ("", None, None))[0]
+    current_key = current or _wall_key(run.name)
+    result = []
+    for row in rows or []:
+        ident = row.get("run_id") or row["timestamp"]
+        prior, pilot, retry = sources.get(ident, ("", None, None))
+        prior_key = prior or _wall_key(row["timestamp"])
+        earlier = prior_key < current_key
+        uncertain = False
+        if bool(current) != bool(prior) and _valid_stamp(run.name[:15]):
+            # For a missing offset the true instant is within 24 hours of the
+            # original wall reading. Do not count an overlapping pair as earlier.
+            distance = datetime.fromisoformat(current_key) - datetime.fromisoformat(prior_key)
+            uncertain = abs(distance.total_seconds()) < 86400
+            earlier = distance.total_seconds() >= 86400
+        result.append(dict(row, acquisition_order=prior_key, earlier=earlier, comparison_run=run.name,
+                           known_instant=bool(prior), uncertain_order=uncertain,
+                           exploratory=pilot, retry_of=retry))
+    return result
+
+
+def _history_before(row, ident):
+    if row.get("comparison_run") == ident:
+        return row["earlier"]
+    return row["timestamp"] < ident.partition("-")[0]
+
+
+def _history_order(row):
+    return row.get("acquisition_order") or _wall_key(row["timestamp"]), row.get("run_id") or row["timestamp"]
+
+
 def _prev_counts(history: list, stamp: str) -> tuple:
     """({backend: hits}, stamp) of the most recent earlier run in
     counts_history.csv, or ({}, "") when there is no earlier run."""
     cutoff = stamp.partition("-")[0]
-    rows = [r for r in history if r.get("timestamp") and (not cutoff or r["timestamp"] < cutoff)]
+    rows = [r for r in history if r.get("timestamp") and (not cutoff or _history_before(r, stamp))]
     if not rows:
         return {}, ""
-    last = max(r.get("run_id") or r["timestamp"] for r in rows)
+    last = _history_order(max(rows, key=_history_order))[1]
     prev: dict = {}
     for r in rows:
         if (r.get("run_id") or r["timestamp"]) != last:
@@ -2797,6 +2870,8 @@ def comparable_history(run, history, queries, exploratory):
     if purpose is None or exploratory is not None and exploratory is not purpose:
         return []
     current = _comparison_requests(run)
+    if history and history[0].get("comparison_run") != run.name:
+        history = dated_history(run, history)
     archives = {}
     result = []
     for row in history or []:
@@ -2880,9 +2955,9 @@ def diagnose(counts: dict, errors: dict, backends: list, blocks: list,
             if num(block, backend) != 0:
                 continue
             earlier = [r for r in history or [] if r.get("comparable") and r["block"] == block
-                       and r["backend"] == backend and r["timestamp"] < stamp.partition("-")[0]]
+                       and r["backend"] == backend and _history_before(r, stamp)]
             if earlier:
-                last = max(earlier, key=lambda r: r.get("run_id") or r["timestamp"])
+                last = max(earlier, key=_history_order)
                 if str(last.get("count", "")).isdigit() and int(last["count"]) > 0:
                     out.append({"kind": "regression", "backend": backend, "block": block,
                                 "prev": int(last["count"]), "when": last.get("run_id") or last["timestamp"]})
@@ -3289,6 +3364,15 @@ def _verify_posthoc_oa(run, projections):
 
 
 def _validate_recovery_meta(run, state, meta, terminal):
+    if "recorded_local" in state:
+        try:
+            local = datetime.fromisoformat(state["recorded_local"])
+            start = datetime.fromisoformat(state["started"])
+        except (TypeError, ValueError) as error:
+            raise ValueError("invalid acquisition clock evidence") from error
+        if (local.tzinfo is None or start.tzinfo is None or local != start
+                or local.strftime("%Y%m%dT%H%M%S") != run.name[:15]):
+            raise ValueError("original local acquisition clock disagrees with run identity or start instant")
     if not meta and not terminal:
         return
     local_start = datetime.strptime(run.name[:15], "%Y%m%dT%H%M%S").strftime("%Y-%m-%d %H:%M:%S")
@@ -3299,7 +3383,7 @@ def _validate_recovery_meta(run, state, meta, terminal):
     # State.started is UTC. Meta.started is the original local timestamp. A running
     # marker may legitimately lack the final status/time and recovery attribution.
     shared = (state.keys() & meta.keys()) - {"inputs", "started", "status", "finished", "recovery"}
-    provenance = {"bibliography_version", "who", "reason", "search_id", "retry_of", "run_id", "blocks", "backends",
+    provenance = {"recorded_local", "bibliography_version", "who", "reason", "search_id", "retry_of", "run_id", "blocks", "backends",
                   "limit", "counts_only", "exploratory", "keep_junk", "pdfs"}
     for field in shared | provenance:
         if field in state or field in meta:
@@ -3815,6 +3899,7 @@ def _main() -> int:
 
 def _run_search(run, args, backends, definitions, queries, search_id, t_start, stamp, started, who, reason, want, _project):
     state = {"status": "running", "started": datetime.fromtimestamp(t_start, timezone.utc).isoformat(),
+             "recorded_local": datetime.fromtimestamp(t_start, timezone.utc).astimezone().isoformat(),
              "who": who, "reason": reason, "run_id": run.name, "search_id": search_id or run.name,
              "blocks": args.blocks, "backends": backends, "limit": args.limit, "counts_only": args.counts_only,
              "keep_junk": args.keep_junk, "exploratory": args.exploratory, "pdfs": args.pdfs}
@@ -3967,7 +4052,7 @@ def _run_search(run, args, backends, definitions, queries, search_id, t_start, s
         log(f"Historical comparisons unavailable: {e}")
         hist_rows = []
     hist_rows = comparable_history(run, hist_rows, queries, args.exploratory)
-    findings = diagnose(counts, errors, backends, args.blocks, BACKENDS_CFG, hist_rows, stamp)
+    findings = diagnose(counts, errors, backends, args.blocks, BACKENDS_CFG, hist_rows, run.name)
     if findings:
         log("\nDIAGNOSIS -- read this before the counts")
         for line in diagnosis_lines(findings):

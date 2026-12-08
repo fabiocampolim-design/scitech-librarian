@@ -71,7 +71,7 @@ import tempfile
 import time
 from collections import Counter, defaultdict
 from contextlib import ExitStack
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timezone
 from itertools import chain
 from pathlib import Path
 
@@ -345,13 +345,14 @@ def _screening_evidence(d, s=None):
     return usable, conflicts
 
 
-def _history(outdir: Path) -> list | None:
+def _history(outdir: Path, run=None) -> list | None:
     path = Path(outdir) / "counts_history.csv"
     try:
         if not path.exists():
             return None
         if hasattr(_lib, "read_history"):
-            return _lib.read_history(path)
+            rows = _lib.read_history(path)
+            return _lib.dated_history(run, rows) if run is not None else rows
         with path.open(encoding="utf-8", newline="") as f:
             reader = csv.DictReader(f, strict=True)
             fields = ["timestamp", "block", "backend", "count"]
@@ -362,6 +363,22 @@ def _history(outdir: Path) -> list | None:
                 if None in row or None in row.values():
                     raise ValueError(f"wrong number of fields on line {reader.line_num}")
                 rows.append(dict(row, run_id=row.get("run_id") or row["timestamp"]))
+            if run is not None:
+                current, known, _, _ = _standalone_clock(run)
+                sources = {}
+                for row in rows:
+                    ident = row["run_id"]
+                    if not re.fullmatch(r"[0-9]{8}T[0-9]{6}(?:-[0-9a-fA-F-]{36})?", ident):
+                        raise ValueError("invalid count-history run ID")
+                    if ident not in sources:
+                        sources[ident] = _standalone_clock(run.parent / ident)
+                    key, prior_known, pilot, retry = sources[ident]
+                    earlier, uncertain = key < current, False
+                    if known != prior_known:
+                        distance = datetime.fromisoformat(current) - datetime.fromisoformat(key)
+                        earlier, uncertain = distance.total_seconds() >= 86400, abs(distance.total_seconds()) < 86400
+                    row.update(acquisition_order=key, known_instant=prior_known, earlier=earlier,
+                               uncertain_order=uncertain, exploratory=pilot, retry_of=retry)
             return rows
     except (OSError, ValueError, csv.Error) as e:
         print(f"Historical comparisons unavailable for {path}: {e}", file=sys.stderr)
@@ -486,7 +503,7 @@ def load_run(run: Path, *, with_context=True) -> dict:
             "counts": counts, "errors": errors, "state": state.get("status"), "oa": _run_oa(run, meta), "queries": queries, "blocks": blocks,
             "block_names": block_names, "backends": backends,
             "unique": uniq, "raw": raw, "junk": junk, "prisma": prisma,
-            "log": log, "history": _history(outdir) if with_context else None, "project": None, "members": [],
+            "log": log, "history": _history(outdir, run) if with_context else None, "project": None, "members": [],
             "journals": _journals.load_store(outdir) if with_context and _journals else {},
             "prisma_file": run / "prisma.json", "outdir": outdir, "filters": {}}
 
@@ -643,6 +660,9 @@ def _project_unique(records, provenance):
         evidence = provenance[_key(r)]
         r["found_by"] = list(evidence["found_by"])
         r["first_seen"] = evidence["first_seen"]
+        r.pop("first_seen_at", None)
+        if evidence.get("first_seen_at"):
+            r["first_seen_at"] = evidence["first_seen_at"]
     return unique
 
 
@@ -690,7 +710,7 @@ def _retry_families(archive):
                 ident = parents[ident]
                 depth += 1
             return depth
-        archive.sort(key=lambda m: (m["date"], retry_depth(m)))
+        archive.sort(key=lambda m: (_project.member_clock(m), retry_depth(m)))
     return roots
 
 
@@ -759,6 +779,8 @@ def _note_discovery(provenance, row, member, order, duplicate_map):
     evidence = provenance.setdefault(key, {"found_by": {}})
     if "first_order" not in evidence or order < evidence["first_order"]:
         evidence.update(first_order=order, first_seen=member["date"], first_member=(member["kind"], member["id"]))
+        if member.get("recorded_at"):
+            evidence["first_seen_at"] = member["recorded_at"]
     tags = row.get("found_by") or [f"{row.get('backend', '?')}@{member['id']}"]
     for tag in tags:
         evidence["found_by"][tag] = min(order, evidence["found_by"].get(tag, order))
@@ -1013,14 +1035,10 @@ def _pending_wos(outdir, archive, aliases, since, until):
     for block, sessions in _evidence(outdir / "manual_wos").items():
         for session in sessions:
             token = session["acquisition_id"]
-            recorded = session.get("recorded_at") or ""
-            day, zone = "", ""
-            try:
-                stamp = datetime.fromisoformat(recorded.replace("Z", "+00:00"))
-                day = stamp.date().isoformat()
-                zone = "UTC" if stamp.utcoffset() == timedelta(0) else stamp.strftime("%z") or "timezone unknown"
-            except (TypeError, ValueError, AttributeError):
-                pass  # An undated observation cannot be placed inside or outside a date filter.
+            recorded = session.get("recorded_local") or session.get("recorded_at")
+            stamp = _project.audit.parse_clock(recorded)
+            day = stamp.date().isoformat() if stamp else ""
+            zone = _project.audit.clock_zone(recorded) if day else ""
             if session.get("exploratory") or (token and (block, token) in archived):
                 continue
             if day and (day < since or (until and day > until)):
@@ -1062,9 +1080,15 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
         except (ValueError, OSError) as ex:
             project_notes.append(f"Pending Web of Science observations unavailable: {ex}")
     if until:
-        archive = [m for m in archive if m["date"][:10] <= until]
+        # An earlier instant can have a later local date across time zones.
+        # Keep it as discovery/lineage context without adding its acquisition.
+        cutoff = max((_project.member_clock(m) for m in archive if m["date"][:10] <= until
+                      and _project.audit.clock_zone(m.get("recorded_at")) != "timezone unknown"), default="")
+        archive = [m for m in archive if m["date"][:10] <= until or
+                   (_project.audit.clock_zone(m.get("recorded_at")) != "timezone unknown"
+                    and _project.member_clock(m) <= cutoff)]
     retry_roots = _retry_families(archive)
-    ms = [m for m in archive if _project.member_ref(m) not in excluded]
+    ms = [m for m in archive if _project.member_ref(m) not in excluded and (not until or m["date"][:10] <= until)]
     included = [m for m in ms if not m.get("exploratory")]
     if sources != "all":
         ms = [m for m in ms if m["kind"] == ("run" if sources == "auto" else "manual")]
@@ -1221,7 +1245,6 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
     for evidence in provenance.values():
         evidence["first_formal"] = evidence["first_member"] in formal_members
         evidence["found_by"] = dict.fromkeys(sorted(evidence["found_by"], key=evidence["found_by"].get))
-        del evidence["first_order"]
     for (search, original, b), values in observations.items():
         n = aliases.get(original, original)
         historical = {**earlier_hits.get((search, original, b), {}), **values}
@@ -1243,14 +1266,17 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
     # member is excluded. A verified occurrence predating the damage stays known.
     identity_fields = {"records", "junk", "manifest"}
     damaged = [m for m in archive if m.get("damage")]
-    gaps = [m["date"] for m in damaged if identity_fields.intersection(m["damage"])]
+    gaps = [order[m["path"]] for m in damaged if identity_fields.intersection(m["damage"])]
     if gaps:
         first_gap = min(gaps)
         for evidence in provenance.values():
-            if evidence["first_seen"] >= first_gap:
+            if evidence["first_order"] >= first_gap:
                 evidence["earliest_verified"] = evidence["first_seen"]
                 evidence["first_seen"] = ""
+                evidence.pop("first_seen_at", None)
                 evidence["first_member"] = None
+    for evidence in provenance.values():
+        del evidence["first_order"]
     for records in raw.values():
         for r in records:
             # Surviving stored rows remain usable when a companion map is damaged.
@@ -1588,6 +1614,9 @@ def _discoveries(d, records, since, until):
             if not d.get("project"):
                 d["provenance"][_key(row)] = evidence
                 row.update(first_seen=evidence["first_seen"], found_by=list(evidence["found_by"]))
+                row.pop("first_seen_at", None)
+                if evidence.get("first_seen_at"):
+                    row["first_seen_at"] = evidence["first_seen_at"]
             if evidence.get("earliest_verified") and (not since or evidence["earliest_verified"][:10] >= since):
                 uncertain.append(row)
             if member not in selected and not evidence["first_formal"]:
@@ -2237,14 +2266,14 @@ def _drift(d: dict) -> list[tuple]:
     if not hist or d.get("project"):
         return out
     for n in d["block_names"]:
-        rows = [r for r in hist if r["block"] == n and r["timestamp"] < d["stamp"].partition("-")[0]]
+        rows = [r for r in hist if r["block"] == n and _lib._history_before(r, d["stamp"])]
         if not rows:
             continue
         candidates = {r["run_id"] for r in rows if r["comparable"]} - {
             r["run_id"] for r in rows if not r["comparable"]}
         if not candidates:
             continue
-        last = max(candidates)
+        last = max((r for r in rows if r["run_id"] in candidates), key=_lib._history_order)["run_id"]
         prior = [(r["backend"], r["count"]) for r in rows if r["run_id"] == last]
         current = d["counts"].get(n, {})
         if {b for b, _ in prior} != set(current) or set(current) != set(d["backends"]):
@@ -2350,12 +2379,15 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
     elif meta.get("mixed_modes") and not meta.get("counts_only"):
         mode = _("Mixed acquisition settings (see individual runs)")
     started = meta.get("started", d["stamp"])
+    if not proj and _project:
+        started = meta.get("recorded_local") or f"{started} ({_project.audit.clock_zone(started)})"
     if meta.get("date_range"):
         start, end = meta["date_range"]
         started = _("{start} to {end}", start=start, end=end)
     rows = [[_("Acquisition dates") if proj else _("Run started"), started]]
     if proj:
-        rows += [[_("Project"), proj["name"]], [_("Description"), proj.get("description") or "-"],
+        rows += [[_("Calendar dates"), _("Original local run start or import day. Legacy wall times with unknown offsets have uncertain cross-zone order.")],
+                 [_("Project"), proj["name"]], [_("Description"), proj.get("description") or "-"],
                  [_("Sources"), _("{runs} automated run(s), {manual} manual source(s)",
                                   runs=sum(1 for m in d["members"] if m["kind"] == "run"),
                                   manual=sum(1 for m in d["members"] if m["kind"] == "manual"))]]
@@ -2441,9 +2473,11 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
             retained = (_("Incomplete ({n} known)", n=_.num(retrieved_by_member[member]))
                         if missing else str(retrieved_by_member[member]))
             new_here = "--" if missing or history_damaged or member in uncertified else str(first[member])
-            rows.append([m["id"], m["kind"], m["date"][:16], m.get("method", ""), retained, new_here, label])
+            local = (m.get("source") or m.get("meta") or {}).get("recorded_local") or m["date"]
+            zone = _project.audit.clock_zone(local)
+            rows.append([m["id"], m["kind"], m["date"][:16], m.get("method", ""), retained, new_here, label, zone])
         N.append(("table", [_("Source"), _("Kind"), _("Date"), _("Method"), _("Records"),
-                            _("New here"), _("Label / origin")], rows))
+                            _("New here"), _("Label / origin"), _("Recording zone")], rows))
 
     # --- 3. search strategy ---------------------------------------------------
     N.append(("h", 2, _("Search strategy")))
@@ -2771,8 +2805,9 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
         for key, pairs in groups.items():
             total = _complete_total(pairs)
             totals[key] = _("Incomplete") if total is None else _.num(total)
+        dates = {r["run_id"]: r.get("acquisition_order") or r["timestamp"] for r in d["history"]}
         rows = [[ident] + [totals.get((ident, n), "-") for n in blocks]
-                for ident in sorted({r["run_id"] for r in d["history"]})[-6:]]
+                for ident in sorted(dates, key=lambda ident: (dates[ident], ident))[-6:]]
         N.append(("table", [_("Source")] + blocks, rows))
     if lvl >= 1:
         errs = [ln for ln in d["log"].splitlines() if "ERROR" in ln]
@@ -2942,9 +2977,20 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
         updates = _("Count history unavailable")
     else:
         cutoff = d["stamp"].partition("-")[0]
-        previous = {r["run_id"] for r in d["history"] if r["timestamp"] < cutoff}
+        previous = {r["run_id"] for r in d["history"]
+                    if r.get("earlier", r["timestamp"] < cutoff)}
         updates = (_("{n} earlier run(s) archived; counts tracked in counts_history.csv", n=len(previous))
                    if previous else _("No strictly earlier start is recorded in the count history"))
+        pilots = {r["run_id"] for r in d["history"] if r["run_id"] in previous and r.get("exploratory")}
+        retries = {r["run_id"] for r in d["history"] if r["run_id"] in previous and r.get("retry_of")}
+        if pilots:
+            updates += _(". Includes {n} exploratory run(s).", n=len(pilots))
+        if retries:
+            updates += _(" Includes {n} archived retry link(s).", n=len(retries))
+        if any(r.get("uncertain_order") for r in d["history"]):
+            updates += _(" Missing offsets leave the order of some starts uncertain.")
+        elif any(r["run_id"] in previous and not r.get("known_instant") for r in d["history"]):
+            updates += _(" Legacy comparisons use recorded wall times with unknown offsets.")
     modes = {ident: (m["meta"].get("counts_only"), m["meta"].get("limit")) for ident, m in selected_runs.items()
              if ident not in uncertain_runs}
     if uncertain_runs:
@@ -3181,9 +3227,9 @@ def main() -> int:
                     help="output directory (default: the run dir, or <outdir>/reports/<stamp>-<level>)")
     g = ap.add_argument_group("filters")
     g.add_argument("--since", default="", metavar="YYYY-MM-DD",
-                   help="include runs started or manual imports recorded on or after this date (--project)")
+                   help="use the original local run start or import day, on or after this date (--project)")
     g.add_argument("--until", default="", metavar="YYYY-MM-DD",
-                   help="include runs started or manual imports recorded on or before this date (--project)")
+                   help="use the original local run start or import day, on or before this date (--project)")
     g.add_argument("--diff", action="store_true",
                    help="only records first seen inside the --since/--until window")
     g.add_argument("--year-from", type=int, default=None, help="publication year >=")
@@ -3234,6 +3280,29 @@ def main() -> int:
             _project.close_logging(log)
 
 
+def _standalone_clock(run):
+    # report.py can be installed with only its rendering companions.
+    if _lib:
+        key, pilot, retry = _lib._history_source(run)
+        return key or _lib._wall_key(run.name), bool(key), pilot, retry
+    meta = _json(run / "meta.json", {})
+    state = _json(run / "state.json", {})
+    pilot, retry = meta.get("exploratory"), meta.get("retry_of")
+    for stamp in (meta.get("recorded_at"), state.get("started"), meta.get("recorded_local"), meta.get("started")):
+        if isinstance(stamp, str):
+            try:
+                instant = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                if instant.tzinfo is not None:
+                    return instant.astimezone(timezone.utc).replace(tzinfo=None).isoformat(), True, pilot, retry
+            except (ValueError, OverflowError):
+                continue
+    try:
+        wall = datetime.strptime(run.name[:15], "%Y%m%dT%H%M%S").isoformat()
+    except ValueError:
+        wall = meta.get("started") or ""
+    return wall, False, pilot, retry
+
+
 def _dispatch(args, outdir, log, ap):
     if args.top is not None and args.top < 0:
         raise ValueError("--top must be nonnegative (0 means unlimited)")
@@ -3258,7 +3327,7 @@ def _dispatch(args, outdir, log, ap):
             if _project:
                 runs = [m["path"] for m in _project.run_members(outdir)]
             else:
-                runs = sorted(p.parent for p in (outdir / "runs").glob("*/counts.json"))
+                runs = sorted((p.parent for p in (outdir / "runs").glob("*/counts.json")), key=lambda p: (_standalone_clock(p)[0], p.name))
             if not runs:
                 print("no runs found", file=sys.stderr)
                 return 2

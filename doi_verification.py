@@ -94,9 +94,9 @@ def _load(outdir, member_ids, keys):
     return [dict(row, key=key) for key, row in sorted(rows.items()) if keys is None or key in keys], refs
 
 
-def _save(root, folder, value, secrets):
-    audit.versioned_write(root, folder / "artifact.json", lib._safe_response(value, secrets, prose=True),
-                          "doi_verification_checkpoint", value["who"], value["reason"])
+def _save(root, folder, value, secrets, budget=None):
+    audit.progress_write(root, folder / "artifact.json", lib._safe_response(value, secrets, prose=True),
+                         "doi_verification_checkpoint", value["who"], value["reason"], budget=budget)
 
 
 def _request(root, folder, provider, endpoint, params, artifact, secrets, timeout, phase, key):
@@ -155,7 +155,7 @@ def _differences(original, metadata):
                  else not authors_match())}
 
 
-def _notices(root, folder, row, observation, artifact, secrets, timeout, limit):
+def _notices(root, folder, row, observation, artifact, secrets, timeout, limit, budget=None):
     cursor, received, fingerprints, cursors, totals = "*", 0, set(), set(), set()
     earlier_errors = len(observation["errors"])
     observation.update(notices=[], notices_status="pending", notices_reported=None, notices_received=0)
@@ -205,7 +205,7 @@ def _notices(root, folder, row, observation, artifact, secrets, timeout, limit):
                 observation["notices"].append({"doi": metadata["doi"], "title": metadata["title"], "types": types})
             except (ValueError, TypeError, AttributeError, KeyError) as failure:
                 observation["errors"].append(f"notice row {number}: {failure}")
-        _save(root, folder, artifact, secrets)
+        _save(root, folder, artifact, secrets, budget)
         if not items or totals and received >= max(totals):
             if totals and received < max(totals):
                 observation["errors"].append("notice paging ended before the reported total")
@@ -256,7 +256,7 @@ def verify(outdir, backends, *, member_ids=None, keys=None, limit=25, find_candi
     rows, members = _load(outdir, member_ids, keys)
     outdir = Path(outdir).resolve()
     from pdf_downloads import _path
-    for relative in ("verification", "audit/blobs", "audit/events", "audit/pending"):
+    for relative in ("verification", "audit/blobs", "audit/progress", "audit/events", "audit/pending"):
         _path(outdir, relative)
     ident = "verify-" + datetime.now().strftime("%Y%m%dT%H%M%S") + "-" + str(uuid.uuid4())
     folder = outdir / "verification" / ident
@@ -270,7 +270,8 @@ def verify(outdir, backends, *, member_ids=None, keys=None, limit=25, find_candi
                              "saved": {k: r.get(k) for k in ("title", "year", "authors")},
                              "status": "pending", "publication_status": "unknown", "observations": {}, "candidates": []}
                             for r in rows[:limit]], "source": lib._source_identity()}
-    _save(outdir, folder, artifact, secrets)
+    budget = audit.ProgressBudget()
+    _save(outdir, folder, artifact, secrets, budget)
     for row in artifact["records"]:
         if not row["doi"]:
             row["status"] = "missing_doi"
@@ -294,7 +295,7 @@ def verify(outdir, backends, *, member_ids=None, keys=None, limit=25, find_candi
                             row["candidate_errors"].append(str(failure))
                     if row["candidates"]:
                         row["status"] = "requires_review"
-            _save(outdir, folder, artifact, secrets)
+            _save(outdir, folder, artifact, secrets, budget)
             continue
         for provider in backends:
             obs = row["observations"][provider] = {"errors": []}
@@ -321,15 +322,15 @@ def verify(outdir, backends, *, member_ids=None, keys=None, limit=25, find_candi
                     obs["errors"].append(str(failure))
             else:
                 obs["errors"].append(error)
-            _save(outdir, folder, artifact, secrets)
+            _save(outdir, folder, artifact, secrets, budget)
             if provider == "crossref":
-                _notices(outdir, folder, row, obs, artifact, secrets, timeout, notice_limit)
-            _save(outdir, folder, artifact, secrets)
+                _notices(outdir, folder, row, obs, artifact, secrets, timeout, notice_limit, budget)
+            _save(outdir, folder, artifact, secrets, budget)
         row["publication_status"] = _publication(row)
         row["status"] = "observed" if all(not obs["errors"] for obs in row["observations"].values()) else "partial"
-        _save(outdir, folder, artifact, secrets)
+        _save(outdir, folder, artifact, secrets, budget)
     artifact.update(finished=_now(), status="complete" if all(r["status"] == "observed" for r in artifact["records"]) else "partial")
-    _save(outdir, folder, artifact, secrets)
+    _save(outdir, folder, artifact, secrets, budget)
     lines = ["# DOI verification observations", "", "| Record | DOI | Status | Publication-status observation |", "|---|---|---|---|"]
     lines.extend(f"| {r['key']} | {r['doi']} | {r['status']} | {r['publication_status']} |" for r in artifact["records"])
     lines += ["", "These are dated provider observations. No notice observed does not establish that no correction or retraction exists."]

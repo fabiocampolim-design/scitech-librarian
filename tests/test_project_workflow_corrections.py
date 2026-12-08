@@ -142,10 +142,10 @@ class WorkflowTests(unittest.TestCase):
                 self.out = self.root / damage
                 self.add(fixtures.record(), fixtures.record("10.5555/two"), fixtures.record("10.5555/three"))
                 save = pdfs._save
-                def interrupt(outdir, folder, state, known_urls):
+                def interrupt(outdir, folder, state, known_urls, budget=None):
                     if any(r["status"] == "prepared" for r in state["records"]):
                         raise KeyboardInterrupt
-                    save(outdir, folder, state, known_urls)
+                    save(outdir, folder, state, known_urls, budget)
                 with patch.object(pdfs.time, "sleep"), patch.object(pdfs, "_open", side_effect=lambda *a, **k: fixtures.Response()):
                     valid = pdfs.download(self.out, keys=["10.5555/three"])
                     with patch.object(pdfs, "_save", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
@@ -188,9 +188,21 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(receipts)
         for event in receipts:
             self.assertNotIn(token, json.dumps(event))
-            self.assertNotIn(token.encode(), (self.out / "audit/blobs" / event["after"]).read_bytes())
+            for proof in self.proof_bytes(event):
+                self.assertNotIn(token.encode(), proof)
+        for recipe in self.recipe_bytes():
+            self.assertNotIn(token.encode(), recipe)
         canonical, = json.loads((self.out / "manual" / member / "records.json").read_bytes())
         self.assertEqual((canonical["title"], canonical["oa_pdf"]), (title, url))
+
+    def recipe_bytes(self):
+        return [path.read_bytes() for path in (self.out / "audit/progress").rglob("*.json")]
+
+    def proof_bytes(self, event):
+        digest = event["after"]
+        if event["action"] == "pdf_transfer":
+            return [(self.out / "audit/blobs" / digest).read_bytes()]
+        return [pdfs.audit.progress_bytes(self.out, digest)]
 
     def pdf_evidence(self, state, *, transferred=True):
         folder = self.out / "pdfs/downloads" / state["id"]
@@ -199,7 +211,8 @@ class WorkflowTests(unittest.TestCase):
                   if e["action"] in {"pdf_download_checkpoint", "pdf_transfer"} and state["id"] in e["target"]]
         actions = {"pdf_download_checkpoint", "pdf_transfer"} if transferred else {"pdf_download_checkpoint"}
         self.assertEqual({e["action"] for e in events}, actions)
-        return manifests + [(self.out / "audit/blobs" / e["after"]).read_text() for e in events]
+        proofs = self.recipe_bytes() + [proof for event in events for proof in self.proof_bytes(event)]
+        return manifests + [proof.decode("utf-8") for proof in proofs]
 
     def test_source_query_spelling_is_masked_in_pdf_title_and_checkpoint_blobs(self):
         raw = "Synthetic%2fValue"
@@ -305,7 +318,10 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn(token.casefold().encode(), p.read_bytes().lower())
         for event in pdfs.audit.stored_events(self.out):
             if event["action"] in {"pdf_download_checkpoint", "pdf_transfer"}:
-                self.assertNotIn(token.encode(), (self.out / "audit/blobs" / event["after"]).read_bytes())
+                for proof in self.proof_bytes(event):
+                    self.assertNotIn(token.encode(), proof)
+        for recipe in self.recipe_bytes():
+            self.assertNotIn(token.casefold().encode(), recipe.lower())
         saved, = json.loads((self.out / "manual" / member / "records.json").read_bytes())
         self.assertEqual(project.rec_key(saved), canonical)
 

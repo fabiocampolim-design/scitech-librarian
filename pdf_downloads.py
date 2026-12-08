@@ -508,10 +508,19 @@ def _publish(outdir, folder, entry):
     temporary.replace(destination)
 
 
-def _checked_json(outdir, relative):
+def _checked_json(outdir, relative, *, progress=False):
     path = _path(outdir, relative)
-    value = project.read_json(path, {}, required=True)
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    data = path.read_bytes()
+    value = json.loads(data)
+    if not isinstance(value, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    digest = hashlib.sha256(data).hexdigest()
+    if progress:
+        try:
+            audit.progress_bytes(outdir, digest)
+        except (OSError, ValueError) as error:
+            raise ValueError(f"PDF download manifest checksum proof unavailable: {error}") from error
+        return value
     proof = _path(outdir, "audit/blobs/" + digest)
     if not proof.is_file() or hashlib.sha256(proof.read_bytes()).hexdigest() != digest:
         raise ValueError("PDF download manifest checksum has no matching audit evidence")
@@ -519,7 +528,7 @@ def _checked_json(outdir, relative):
 
 
 def _read_state(outdir, folder):
-    state = _checked_json(outdir, f"pdfs/downloads/{folder.name}/state.json")
+    state = _checked_json(outdir, f"pdfs/downloads/{folder.name}/state.json", progress=True)
     if (not isinstance(state, dict) or state.get("id") != folder.name or not isinstance(state.get("records"), list)
             or not isinstance(state.get("members"), list) or not all(isinstance(m, str) for m in state["members"])
             or state.get("status") not in ("running", "partial", "complete")
@@ -735,10 +744,10 @@ def _counts(state):
     return counts
 
 
-def _save(outdir, folder, state, known_urls=()):
+def _save(outdir, folder, state, known_urls=(), budget=None):
     state["summary"] = _counts(state)
-    audit.versioned_write(outdir, folder / "state.json", _sanitized(state, known_urls),
-                          "pdf_download_checkpoint", state["who"], state["reason"])
+    audit.progress_write(outdir, folder / "state.json", _sanitized(state, known_urls),
+                         "pdf_download_checkpoint", state["who"], state["reason"], budget=budget)
 
 
 def _publication_key(row):
@@ -779,11 +788,12 @@ def _run(outdir, selection, members, *, limit, timeout, max_bytes, allow_local_n
                                   "aliases": row.get("aliases", [row["key"]]),
                                   "urls": [{"url": u, "sha256": _sha(u)} for u in row["raw_urls"]],
                                   "status": "pending", "attempts": []})
-    _save(outdir, folder, state, known_urls)
+    budget = audit.ProgressBudget()
+    _save(outdir, folder, state, known_urls, budget)
     for entry, selected_row in zip(state["records"], selected):
         if selected_row.get("unavailable"):
             entry.update(status="failed", attempts=[{"status": "failed", "error": selected_row["unavailable"], "at": _now()}])
-            _save(outdir, folder, state, known_urls)
+            _save(outdir, folder, state, known_urls, budget)
             continue
         identity = _record_digest(entry)
         cached = next((cache[identity, _sha(url)] for url in selected_row["raw_urls"]
@@ -791,14 +801,14 @@ def _run(outdir, selection, members, *, limit, timeout, max_bytes, allow_local_n
         if cached:
             entry.update(status="cached", file={k: v for k, v in cached["file"].items() if k != "temporary"},
                          reused_from=cached["download_id"])
-            _save(outdir, folder, state, known_urls)
+            _save(outdir, folder, state, known_urls, budget)
             continue
         for url in selected_row["raw_urls"]:
             temporary = _path(outdir, f"pdfs/downloads/{ident}/.parts/{uuid.uuid4()}.part")
             relative = temporary.relative_to(Path(outdir).resolve()).as_posix()
             attempt = {"url": url, "url_sha256": _sha(url), "at": _now(), "status": "pending", "temporary": relative}
             entry["attempts"].append(attempt)
-            _save(outdir, folder, state, known_urls)
+            _save(outdir, folder, state, known_urls, budget)
             def complete(observation):
                 sha = observation["sha256"]
                 file = {"path": f"pdfs/files/{_record_digest(entry)}-{sha}.pdf", "sha256": sha,
@@ -816,25 +826,25 @@ def _run(outdir, selection, members, *, limit, timeout, max_bytes, allow_local_n
                        allow_local_network=allow_local_network)
             except DownloadError as error:
                 attempt.update(error.observation)
-                _save(outdir, folder, state, known_urls)
+                _save(outdir, folder, state, known_urls, budget)
                 continue
-            _save(outdir, folder, state, known_urls)
+            _save(outdir, folder, state, known_urls, budget)
             try:
                 _publish(outdir, folder, entry)
             except (ValueError, OSError) as error:
                 # The transfer receipt and stage can still be recovered on retry.
                 attempt["publication_error"] = str(error)
-                _save(outdir, folder, state, known_urls)
+                _save(outdir, folder, state, known_urls, budget)
                 break
             entry["status"] = "downloaded"
-            _save(outdir, folder, state, known_urls)
+            _save(outdir, folder, state, known_urls, budget)
             break
         if entry["status"] == "pending":
             entry["status"] = "failed"
-            _save(outdir, folder, state, known_urls)
+            _save(outdir, folder, state, known_urls, budget)
     finished = all(r["status"] in ("cached", "downloaded") for r in state["records"])
     state.update(status="complete" if finished else "partial", finished=_now())
-    _save(outdir, folder, state, known_urls)
+    _save(outdir, folder, state, known_urls, budget)
     audit.operation(outdir, "pdf_download", f"pdfs/downloads/{ident}", None,
                     {"status": state["status"], **state["summary"]}, state["who"], state["reason"],
                     evidence={"manifest": f"pdfs/downloads/{ident}/state.json", "retry_of": retry_of})
@@ -851,7 +861,7 @@ def _validate_options(limit, timeout, max_bytes):
 
 
 def _lock(outdir):
-    for relative in ("audit/blobs", "audit/events", "audit/pending"):
+    for relative in ("audit/blobs", "audit/progress", "audit/events", "audit/pending"):
         _path(outdir, relative)
     _path(outdir, "pdfs/publication.lock")
     return project.file_lock(_path(outdir, "pdfs/publication"))

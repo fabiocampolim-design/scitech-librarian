@@ -212,8 +212,9 @@ def _search_evidence(block, value, path):
         raise ValueError(f"{path}: {block}: {e}") from e
     info = dict(reported_hits=hits, search_date=day, acquisition_id=token, search_query=query,
                 exploratory=value.get("exploratory"))
-    if "recorded_at" in value:
-        info["recorded_at"] = value["recorded_at"]
+    for field in ("recorded_at", "recorded_local"):
+        if field in value:
+            info[field] = value[field]
     if "editions" in value:
         info["editions"] = validate_editions(value["editions"])
     if value.get("separate_export_dir"):
@@ -283,9 +284,10 @@ def walk(new_search=False, exploratory=False, *, who=None, reason=None, editions
                     break
                 print(f"Invalid search date {day!r}. Enter a calendar date in YYYY-MM-DD format.")
             token = str(uuid.uuid4())
+            now = datetime.now(timezone.utc)
             record = {"reported_hits": hits, "search_date": day, "search_id": token, "query": q,
                       "exploratory": exploratory, "who": who, "reason": reason,
-                      "recorded_at": datetime.now(timezone.utc).isoformat()}
+                      "recorded_at": now.isoformat(), "recorded_local": now.astimezone().isoformat()}
             if editions:
                 record["editions"] = list(editions)
             destination = RDIR / (name + ".ris")
@@ -494,6 +496,7 @@ def _intake_sessions(evidence, known_blocks, mappings, search_id, batches):
     sessions = []
     for block, session in chosen:
         info = dict(session)
+        info.pop("recorded_local", None)
         info.pop("recorded_at", None)  # The import records its own timestamp.
         expected = info.pop("ris_path", None)
         file = _export_files(expected.parent, {block}, mappings).get(block) if expected else files.get(block)

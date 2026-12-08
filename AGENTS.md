@@ -107,6 +107,10 @@ Record filters select the bibliography. Acquisition and screening totals cover t
 
 An older `screening.json` without `members` supplies screening totals only to an unrestricted project report with no exclusions. To use those totals after an exclusion, first verify which archives they describe and enter that list in the form.
 
+Calendar filters use the run start or import day at the original recording location. New archives save the local timestamp and its UTC instant. Known instants order searches across offset changes. Older wall times retain their original spelling and unknown offset, so their displayed position across zones is provisional. A manual database search date describes the search itself.
+
+`verify-evidence` retains the file bytes and their dated checksum. Repeating verification preserves each observation, and `clarify` appends the reviewer's note. Checksums can detect differences against retained evidence. Detecting deletion or replacement of the entire local history requires an independent retained copy.
+
 Counts from different databases depend on their coverage and query grammar. A retrieval cap applies in provider order. Compare saved queries when interpreting changes over time.
 
 Check Diagnostics when a manual PRISMA figure shows `--`. The report compares records screened with unique database records available after filtering and deduplication. It checks included reports against assessments from all applicable routes when those counts are known. A contradiction leaves the affected figure unresolved and preserves the submitted values in the screening form.

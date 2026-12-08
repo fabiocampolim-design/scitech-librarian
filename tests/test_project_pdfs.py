@@ -553,10 +553,10 @@ raise SystemExit(project.main())
     def test_verified_transfer_receipt_recovers_if_prepared_projection_is_interrupted(self):
         self.add(record())
         actual = pdf_downloads._save
-        def save(outdir, folder, state, known_urls=()):
+        def save(outdir, folder, state, known_urls=(), budget=None):
             if any(r["status"] == "prepared" for r in state["records"]):
                 raise KeyboardInterrupt()
-            actual(outdir, folder, state, known_urls)
+            actual(outdir, folder, state, known_urls, budget)
         with patch.object(pdf_downloads, "_save", side_effect=save), self.assertRaises(KeyboardInterrupt):
             self.run_download()
         folder, = (self.out / "pdfs/downloads").glob("pdf-*")

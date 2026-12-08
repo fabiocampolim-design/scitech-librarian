@@ -968,7 +968,7 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
         raise ValueError("citation search evidence requires one citation-method JSON export")
     display_name = name
     name = manual_source_name(name)
-    started = datetime.now()
+    started = datetime.now(timezone.utc).astimezone()
     manual.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".preparing-", dir=manual) as staging:
         # Membership discovery looks one level beneath manual/. It cannot see this
@@ -1023,7 +1023,8 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
                "method": method, "exploratory": bool(exploratory), "note": note, "reason": reason,
                "recorded_at": started.astimezone(timezone.utc).isoformat(), "block": block, "n_records": len(recs),
                "records_sha256": _records_sha256(recs),
-               "ingested": started.isoformat(" ", timespec="microseconds"), "tool_version": VERSION}
+               "recorded_local": started.isoformat(),
+               "ingested": started.replace(tzinfo=None).isoformat(" ", timespec="microseconds"), "tool_version": VERSION}
         if citation_search is not None:
             original = json.loads((bundle / inputs[0]["path"]).read_bytes())
             if original.get("citation_search") != citation_search:
@@ -1049,7 +1050,8 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
         # A fixed or coarse system clock can date both actions identically. Record
         # their known dependency so a repeat never receives first-discovery credit.
         for earlier in linked.values():
-            if earlier.get("ingested") == src["ingested"]:
+            if (earlier.get("recorded_at") == src["recorded_at"] or
+                    not earlier.get("recorded_at") and earlier.get("ingested") == src["ingested"]):
                 src["same_time_order"] = max(src.get("same_time_order", 0),
                                              earlier.get("same_time_order", 0) + 1)
         while True:
@@ -1434,13 +1436,15 @@ def _run_member(path, *, draft=False):
             return None
         if not draft:
             raise ValueError(f"{path / 'counts.json'}: required evidence is missing")
-    date = meta.get("started") or _stamp_to_date(path.name)
+    date = meta.get("started") or meta.get("recorded_local") or _stamp_to_date(path.name)
+    at = audit.known_stamp(meta.get("recorded_at"), read_json(path / "state.json", {}).get("started"),
+                           meta.get("recorded_local"), date)
     if "exploratory" in meta and not isinstance(meta["exploratory"], bool):
         raise ValueError(f"{path / 'meta.json'}: invalid exploratory designation")
     if not isinstance(date, str):
         raise ValueError(f"{path / 'meta.json'}: invalid start date")
     return {"id": path.name, "kind": "run", "path": path, "meta": meta,
-            "date": date, "method": "database", "exploratory": meta.get("exploratory", False)}
+            "date": date, "recorded_at": at, "method": "database", "exploratory": meta.get("exploratory", False)}
 
 
 def _damaged_member(path, kind, error):
@@ -1467,7 +1471,7 @@ def run_members(outdir: Path, *, draft=False) -> list[dict]:
             member = _damaged_member(path, "run", error)
         if member is not None:
             runs.append(member)
-    return sorted(runs, key=lambda m: (m["date"], m["id"]))
+    return sorted(runs, key=member_order)
 
 
 def _is_date(value):
@@ -1604,6 +1608,15 @@ def resolved_aliases(aliases, problems=None):
     return resolved
 
 
+def member_clock(member):
+    return audit.clock_key(member.get("recorded_at") or member["date"])
+
+
+def member_order(member):
+    return (member_clock(member), member.get("source", {}).get("same_time_order", 0),
+            member["kind"] == "manual", member["id"])
+
+
 def members(outdir: Path, project: dict | None = None, *, draft=False) -> list[dict]:
     """Included completed runs and archived manual sources, oldest first."""
     outdir = Path(outdir)
@@ -1623,7 +1636,8 @@ def members(outdir: Path, project: dict | None = None, *, draft=False) -> list[d
             src = _source(d)
             if not draft and not (d / "records.json").is_file():
                 raise ValueError(f"{d / 'records.json'}: required evidence is missing")
-            member = {"id": d.name, "kind": "manual", "path": d, "date": src.get("ingested", ""),
+            member = {"id": d.name, "kind": "manual", "path": d, "date": src.get("ingested") or src.get("recorded_local") or "",
+                      "recorded_at": audit.known_stamp(src.get("recorded_at"), src.get("recorded_local"), src.get("ingested")),
                       "source": src, "method": src.get("method", "other"), "exploratory": src.get("exploratory", False)}
         except (OSError, ValueError) as error:
             if not draft:
@@ -1631,7 +1645,7 @@ def members(outdir: Path, project: dict | None = None, *, draft=False) -> list[d
             member = _damaged_member(d, "manual", error)
         member["label"] = labels.get(member_ref(member), "")
         out.append(member)
-    return sorted(out, key=lambda m: (m["date"], m.get("source", {}).get("same_time_order", 0)))
+    return sorted(out, key=member_order)
 
 
 def select_members(outdir, available, operands):
@@ -1799,6 +1813,9 @@ def member_records(m: dict, aliases: dict | None = None, *, problems=None) -> li
         r["block"] = aliases.get(r.get("block", ""), r.get("block", ""))
         r["member"] = m["id"]
         r["member_date"] = m["date"]
+        r.pop("member_recorded_at", None)
+        if m.get("recorded_at"):
+            r["member_recorded_at"] = m["recorded_at"]
     return recs
 
 
@@ -1870,6 +1887,7 @@ def merge(records: list[dict], *, record_key=rec_key, legacy_bibliography=False)
     highest citation count, first DOI seen) and records provenance:
     found_by = ["backend@member", ...], first_seen = earliest member date."""
     by = {}
+    first_clocks = {}
     titles = {}
     observations = {}
     bibliography_observations = {}
@@ -1901,10 +1919,20 @@ def merge(records: list[dict], *, record_key=rec_key, legacy_bibliography=False)
             evidence = observations.setdefault(k, [])
             if observation not in evidence:
                 evidence.append(observation)
+        first_date = r.get("member_date", "")
+        if k not in by or r.get("first_seen_at"):
+            first_date = r.get("first_seen") or first_date
+        first_at = r.get("first_seen_at")
+        if not first_at and first_date == r.get("member_date"):
+            first_at = r.get("member_recorded_at")
+        clock = audit.clock_key(first_at or first_date)
         if k not in by:
             c = dict(r)
             c["found_by"] = tags                      # an already-merged record keeps its provenance
-            c["first_seen"] = r.get("first_seen") or r.get("member_date", "")
+            c["first_seen"] = first_date
+            if first_at:
+                c["first_seen_at"] = first_at
+            first_clocks[k] = clock
             c["blocks"] = list(r.get("blocks") or [r.get("block", "")])
             if k.startswith("occurrence:"):
                 c["match_review"] = "insufficient bibliographic metadata"
@@ -1941,8 +1969,12 @@ def merge(records: list[dict], *, record_key=rec_key, legacy_bibliography=False)
                     c[f] = r[f]
             if c.get("year"):
                 c.pop("year_raw", None)
-            if r.get("member_date", "") and (not c["first_seen"] or r["member_date"] < c["first_seen"]):
-                c["first_seen"] = r["member_date"]
+            if first_date and (not first_clocks[k] or clock < first_clocks[k]):
+                first_clocks[k] = clock
+                c["first_seen"] = first_date
+                c.pop("first_seen_at", None)
+                if first_at:
+                    c["first_seen_at"] = first_at
     for key, fields in bibliography_observations.items():
         conflicts = {field: evidence for field, evidence in fields.items()
                      if any(item["value"] != evidence[0]["value"] for item in evidence[1:])}
@@ -2106,7 +2138,8 @@ def status(outdir: Path) -> str:
                 flags.append(f"{field}={relation[field]}")
         if m["kind"] == "run" and m["id"] in children:
             flags.append("retried_by=" + ", ".join(children[m["id"]]))
-        lines.append(f"{member_ref(m)}  {m['date'][:19]}  {m['method']}  {label}  {state}  "
+        zone = audit.clock_zone(relation.get("recorded_local") or m["date"])
+        lines.append(f"{member_ref(m)}  {m['date'][:19]} {zone}  {m['method']}  {label}  {state}  "
                      f"reported={reported if reported is not None else 'unknown'} "
                      f"retrieved={retrieved} retained={retained}  " + " ".join(flags))
         if m["kind"] == "run":
@@ -2139,7 +2172,7 @@ def status(outdir: Path) -> str:
     receipts = [e for e in audit.stored_events(outdir, groups=("reports",))
                 if e["action"] == "report" and e["target"] == "project"]
     if receipts:
-        last = max(receipts, key=audit.chronological_key)
+        last = max(receipts, key=lambda e: (audit.chronological_key(e), e["id"]))
         lines.append(f"\nlast project report: {last['at']} (receipt {last['id']})")
     if (Path(outdir) / "pdfs").exists():
         import pdf_downloads
@@ -2180,7 +2213,11 @@ def history_entries(outdir, p, raw):
     rows.extend(e for key, e in forms.items() if key not in known)
 
     def acquisition(action, key, ident, source, at, evidence, supersedes=None):
-        rows.append({"id": key, "at": at or None, "action": action, "target": ident,
+        local = source.get("recorded_local") or source.get("ingested")
+        if action == "search":
+            local = local or source.get("started") or _stamp_to_date(ident)
+        rows.append({"id": key, "at": at or None, "recorded_local": local, "recording_zone": audit.clock_zone(local or at),
+                     "action": action, "target": ident,
                      "who": source.get("who") or None, "reason": source.get("reason") or None,
                      "before": None, "after": ident, "supersedes": supersedes, "evidence": evidence})
 
@@ -2193,15 +2230,17 @@ def history_entries(outdir, p, raw):
                 continue
             prior = src.get("supersedes")
             acquisition("import", "manual/" + folder.name, folder.name, src,
-                        src.get("recorded_at") or src.get("ingested"), "manual/" + folder.name + "/source.json",
+                        src.get("recorded_at") or src.get("recorded_local") or src.get("ingested"), "manual/" + folder.name + "/source.json",
                         "manual/" + prior if prior else None)
     for folder in sorted((outdir / "runs").glob("*")):
         if folder.is_dir() and not folder.name.startswith("."):
             meta = read_evidence(folder / "meta.json")
             state = read_evidence(folder / "state.json")
             if meta or state or (folder / "counts.json").exists():
-                acquisition("search", "runs/" + folder.name, folder.name, {**state, **meta},
-                            meta.get("recorded_at") or meta.get("started") or state.get("started"),
+                fallback = _stamp_to_date(folder.name)
+                at = (meta.get("recorded_at") or state.get("started") or meta.get("recorded_local")
+                      or meta.get("started") or (fallback if audit.parse_clock(fallback) else None))
+                acquisition("search", "runs/" + folder.name, folder.name, {**state, **meta}, at,
                             {"archive": "runs/" + folder.name, "status": state.get("status"),
                              "retry_of": meta.get("retry_of", state.get("retry_of")),
                              "search_id": meta.get("search_id", state.get("search_id")),
@@ -2390,7 +2429,10 @@ def _dispatch(args, outdir: Path, log: logging.Logger, *, editing=False) -> int:
             print(json.dumps(rows, indent=2, ensure_ascii=False))
         else:
             for e in rows:
-                print(f"{e['id']}  {e['at'] or 'time unknown'}  {e['who'] or 'actor unknown'}  "
+                stamp = e["at"] or "time unknown"
+                if e["at"] and audit.clock_zone(e["at"]) == "timezone unknown":
+                    stamp += " (timezone unknown, cross-zone order uncertain)"
+                print(f"{e['id']}  {stamp}  {e['who'] or 'actor unknown'}  "
                       f"{e['action']} {e['target']}  {json.dumps(e['after'], ensure_ascii=False)}  "
                       f"({e['reason'] or 'reason unknown'})"
                       + (f"  supersedes {e['supersedes']}" if e.get("supersedes") else "")
