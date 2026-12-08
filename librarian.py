@@ -2848,14 +2848,16 @@ def _recover_run(outdir, args, project):
     if not RUN_ID.fullmatch(ident) or not _valid_stamp(ident[:15]):
         raise ValueError("expected a run ID in this project's runs directory")
     run = outdir / "runs" / ident
-    if any(p.is_symlink() for p in (run, run.parent, run / "writer.lock", run / "state.json")):
-        raise ValueError("linked run directory or writer lock")
+    if any(p.is_symlink() for p in (run, run.parent, run / "state.json", run / "writer.lock", run / "all_records.lock")):
+        raise ValueError("linked run directory, state or lock")
     who, reason = _operator(args)
     initial = _recovery_json(run / "state.json", dict)
     if (initial.get("status") == "running" and "writer_protocol" not in initial
             and not (args.confirm_stopped and who and reason)):
         raise ValueError("Stop the legacy worker and attest with --confirm-stopped --who NAME --reason TEXT")
-    with _history_lock(run / "writer", blocking=False):
+    # Older OA writers hold only the combined-records lock. Keep both locks
+    # through publication so no projection can change after validation.
+    with _history_lock(run / "writer", blocking=False), _history_lock(run / "all_records.json", blocking=False):
         state = _recovery_json(run / "state.json", dict)
         if state.get("run_id") != ident:
             raise ValueError("state identity disagrees with archive directory")

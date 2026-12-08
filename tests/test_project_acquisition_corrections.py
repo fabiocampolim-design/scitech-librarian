@@ -6,8 +6,10 @@ import os
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -20,6 +22,10 @@ import wos_manual
 
 def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def archive_bytes(run):
+    return {p.relative_to(run).as_posix(): p.read_bytes() for p in run.rglob("*") if p.is_file()}
 
 
 def cross(rows=None, total=2, token=None):
@@ -302,9 +308,9 @@ class Corrections(unittest.TestCase):
                 with patch.object(lib, "_json", side_effect=AssertionError("offline recovery")):
                     code, msg = self.cli(args)
                     self.assertEqual(code, 0, msg)
-                    evidence = {p: p.read_bytes() for p in run.rglob("*") if p.is_file()}
+                    evidence = archive_bytes(run)
                     self.assertEqual(self.cli(args)[0], 0)
-                    self.assertEqual(evidence, {p: p.read_bytes() for p in evidence})
+                    self.assertEqual(evidence, archive_bytes(run))
                 data = report.load_run(run)
                 call = data["meta"]["acquisition"]["A"]["crossref"]
                 persisted = point not in ("_safe_response", "page_persist")
@@ -353,6 +359,9 @@ class Corrections(unittest.TestCase):
         page = run / "pages/A_crossref/000001.json"
         saved = {k: v for k, v in read(page).items() if k in ("block", "backend", "page", "reported_hits", "response")}
         page.write_text(json.dumps(saved))
+        # Operational sidecars can survive an older recovery attempt.
+        self.assertTrue((run / "writer.lock").is_file())
+        (run / "all_records.lock").touch()
         args = ["--outdir", self.root, "--recover-run", run.name]
         for extra in ([], ["--confirm-stopped"], ["--confirm-stopped", "--who", "Researcher"]):
             code, msg = self.cli(args + extra)
@@ -453,14 +462,24 @@ class Corrections(unittest.TestCase):
             before = path.read_bytes()
             path.write_text(json.dumps(invalid))
             with self.subTest(file=file):
+                invalid_archive = archive_bytes(run)
                 self.assertEqual(self.recover(run)[0], 1)
                 self.assertFalse(history.exists())
                 self.assertEqual(read(path), invalid)
+                self.assertEqual(archive_bytes(run), {"all_records.lock": b""} | invalid_archive)
             path.write_bytes(before)
-        before = {p: p.read_bytes() for p in run.rglob("*") if p.is_file()}
+        before = archive_bytes(run)
+        publish = lib._publish_or_report
+        def publish_while_locked(path):
+            for name in ("writer", "all_records.json"):
+                with self.assertRaisesRegex(ValueError, "active writer"):
+                    with lib._history_lock(path / name, blocking=False):
+                        pass
+            return publish(path)
+        with patch.object(lib, "_publish_or_report", publish_while_locked):
+            self.assertEqual(self.recover(run)[0], 0)
         self.assertEqual(self.recover(run)[0], 0)
-        self.assertEqual(self.recover(run)[0], 0)
-        self.assertEqual(before, {p: p.read_bytes() for p in run.rglob("*") if p.is_file()})
+        self.assertEqual(before, archive_bytes(run))
         self.assertEqual([r["count"] for r in lib.read_history(history)], ["2"])
 
     def test_legacy_counts_only_validates_saved_sample_and_keeps_bodyless_success(self):
@@ -853,6 +872,78 @@ class Corrections(unittest.TestCase):
         self.assertEqual(code, 0, msg)
         self.assertIs(read(run / "all_records.json")[0]["is_oa"], False)
         self.assertEqual(read(run / "meta.json")["who"], "Searcher")
+
+    def test_legacy_oa_writer_excludes_recovery_through_first_publication(self):
+        with patch.object(lib, "_json", return_value=cross()), patch.object(lib, "_publish_or_report", side_effect=KeyboardInterrupt):
+            self.assertEqual(self.search(self.root, "--who", "Searcher")[0], 130)
+        run, = (self.root / "runs").iterdir()
+        for name in ("state.json", "meta.json"):
+            path = run / name
+            data = read(path)
+            for key in ("writer_protocol", "last_started"):
+                data.pop(key)
+            path.write_text(json.dumps(data))
+        (run / "writer.lock").unlink()
+        history = self.root / "counts_history.csv"
+        ready, write_retained, halfway, finish = (Event() for _ in range(4))
+        save = project.audit.versioned_write
+        publish = lib._publish_or_report
+
+        def staged_write(outdir, path, *args, **kwargs):
+            if path.name == "all_records.json":
+                halfway.set()
+                self.assertTrue(finish.wait(5))
+            else:
+                ready.set()
+                self.assertTrue(write_retained.wait(5))
+            return save(outdir, path, *args, **kwargs)
+
+        def publish_after_retained_write(path):
+            # Reproduce the former gap between successful validation and publication.
+            write_retained.set()
+            self.assertTrue(halfway.wait(5))
+            self.assertIs(read(path / "records/A_crossref.json")[0]["is_oa"], False)
+            self.assertNotIn("is_oa", read(path / "all_records.json")[0])
+            return publish(path)
+
+        with patch.dict(os.environ, UNPAYWALL_EMAIL="test@example.invalid"), patch.object(
+                lib, "unpaywall", return_value={"is_oa": False}), patch.object(project.audit, "versioned_write", staged_write), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(project.oa_pass, self.root, [run.name], who="Librarian", reason="Find accessible copies")
+            try:
+                self.assertTrue(ready.wait(5))
+                before = archive_bytes(run)
+                self.assertNotIn("writer.lock", before)
+                self.assertEqual(before["all_records.lock"], b"")
+                with patch.object(lib, "_publish_or_report", publish_after_retained_write):
+                    code, msg = self.recover(run)
+                self.assertEqual((code, history.exists()), (1, False), msg)
+                self.assertIn("active writer", msg)
+                self.assertEqual(archive_bytes(run), before | {"writer.lock": b""})
+                write_retained.set()
+                self.assertTrue(halfway.wait(5))
+                partial = archive_bytes(run)
+                code, msg = self.recover(run)
+                self.assertEqual(code, 1, msg)
+                self.assertIn("active writer", msg)
+                self.assertFalse(history.exists())
+                self.assertEqual(archive_bytes(run), partial)
+            finally:
+                write_retained.set()
+                finish.set()
+            worker.result(timeout=5)
+
+        before = archive_bytes(run)
+        for _ in range(2):
+            code, msg = self.recover(run)
+            self.assertEqual(code, 0, msg)
+            self.assertEqual(archive_bytes(run), before)
+        self.assertEqual([r["count"] for r in lib.read_history(history)], ["2"])
+        data = report.load_run(run)
+        self.assertEqual((data["meta"]["acquisition"]["A"]["crossref"]["retrieved"], len(data["unique"])), (2, 1))
+        self.assertIs(read(run / "all_records.json")[0]["is_oa"], False)
+        self.assertEqual(data["meta"]["who"], "Searcher")
+        self.assertNotIn("writer_protocol", data["meta"])
 
     def test_recovery_refuses_partly_applied_posthoc_oa(self):
         with patch.object(lib, "_json", return_value=cross()), patch.object(lib, "_publish_or_report", side_effect=KeyboardInterrupt):
