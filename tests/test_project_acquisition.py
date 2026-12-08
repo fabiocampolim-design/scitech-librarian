@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import librarian
 import project
+import report
 
 
 def read(path):
@@ -62,6 +63,144 @@ class AcquisitionTests(unittest.TestCase):
             finally:
                 project.close_logging(librarian.logging.getLogger("librarian"))
 
+    def test_exploratory_search_preserves_evidence_outside_formal_totals(self):
+        args = self.args.copy()
+        args[args.index("--limit") + 1] = "1"
+        for purpose, hits, title in ((["--exploratory"], 42, "Pilot paper"), ([], 35, "Formal paper")):
+            self.queries.write_text(json.dumps({"A": {"groups": [[title]]}}))
+            reply = {"response": {"numFound": hits, "docs": [{"title": [title]}]}}
+            status, console = self.search([reply], args + purpose)
+            self.assertEqual(status, 0, console)
+        archives = list((self.out / "runs").iterdir())
+        pilot, = [p for p in archives if read(p / "meta.json").get("exploratory")]
+        self.assertEqual(read(pilot / "counts.json")["A"]["ads"], 42)
+        self.assertEqual(read(pilot / "all_records.json")[0]["title"], "Pilot paper")
+        self.assertEqual(read(pilot / "pages/A_ads/000001.json")["reported_hits"], 42)
+        self.assertEqual({int(r["count"]) for r in librarian.read_history(self.out / "counts_history.csv")}, {35, 42})
+        self.assertIn("exploratory", report.render_md(*report.build(report.load_run(pilot))).lower())
+        self.assertIn("exploratory", project.status(self.out).lower())
+        data = report.load_project(self.out)
+        flow = report.prisma_numbers(data, report.stats(data))
+        self.assertEqual((flow["identified"], flow["retrieved"], flow["to_screen"]), (35, 1, 1))
+        self.assertEqual([r["title"] for r in data["unique"]], ["Formal paper"])
+        self.assertIn(pilot.name, report.render_md(*report.build(data)))
+
+    def test_retry_preserves_partial_archives_and_links_each_attempt_to_its_parent(self):
+        def run_attempt(replies, *extra):
+            before = set((self.out / "runs").glob("*"))
+            status, console = self.search(replies, self.args + list(extra))
+            created, = set((self.out / "runs").iterdir()) - before
+            return status, console, created
+
+        first_page = {"response": {"numFound": 3, "docs": [
+            {"bibcode": "A1", "title": ["First"], "pub": "Physics"}]}}
+        # An interruption on page one still produces a finalized partial archive.
+        status, console, root = run_attempt([KeyboardInterrupt()], "--exploratory")
+        self.assertEqual(status, 130, console)
+        original = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+        status, console, second = run_attempt([first_page], "--retry-of", root.name)
+        self.assertEqual(status, 1, console)
+        status, console, third = run_attempt([{"response": {"numFound": 1, "docs": [
+            {"bibcode": "A1", "title": ["First"]}]}}], "--retry-of", second.name)
+        self.assertEqual(status, 0, console)
+        self.assertEqual({p: p.read_bytes() for p in root.rglob("*") if p.is_file()}, original)
+        for run, parent in ((root, None), (second, root.name), (third, second.name)):
+            meta = read(run / "meta.json")
+            self.assertEqual((meta.get("retry_of"), meta.get("search_id")), (parent, root.name))
+            self.assertTrue(meta["exploratory"])
+        for run in (second, third):
+            paper, = read(run / "records/A_ads.json")
+            self.assertEqual((paper["member"], paper["provider_record_id"]), (run.name, "A1"))
+        status, console = self.search([], self.args + ["--retry-of", third.name])
+        self.assertEqual(status, 2, console)
+        self.assertEqual(len(list((self.out / "runs").iterdir())), 3)
+
+    def test_incompatible_or_unverifiable_retry_stops_before_creating_archive(self):
+        status, console = self.search([KeyboardInterrupt()])
+        self.assertEqual(status, 130, console)
+        root, = (self.out / "runs").iterdir()
+        args = self.args + ["--retry-of", root.name]
+        def rejected(argv):
+            status, console = self.search([], argv)
+            self.assertEqual(status, 2, console)
+            self.assertEqual(list(root.parent.iterdir()), [root])
+        for extra in (["--counts-only"], ["--keep-junk"], ["--limit", "1"], ["--backends", "core"],
+                      ["--exploratory"], ["--retry-of", "../" + root.name], ["--selftest"]):
+            with self.subTest(extra=extra):
+                rejected(args + extra)
+        # Existing finalized archives may predate the linkage fields.
+        meta = read(root / "meta.json")
+        meta.pop("search_id", None)
+        (root / "meta.json").write_text(json.dumps(meta))
+        for path, replacement in (
+                ("state.json", {"status": "running"}), ("queries.json", {"A": {"ads": "different"}}),
+                ("backends.json", {"ads": {}}), ("meta.json", dict(meta, retry_of=root.name)),
+                ("meta.json", dict(meta, search_id="unrelated")), ("meta.json", dict(meta, run_id="wrong")),
+                ("meta.json", dict(meta, archive_version=999)), ("meta.json", dict(meta, junk_count=-1))):
+            with self.subTest(path=path, replacement=replacement):
+                source = root / path
+                before = source.read_bytes()
+                source.write_text(json.dumps(replacement))
+                rejected(args)
+                source.write_bytes(before)
+        status, console = self.search([{"response": {"numFound": 0, "docs": []}}], args)
+        self.assertEqual(status, 0, console)
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlinks")
+    def test_retry_only_reads_evidence_inside_its_project_archive(self):
+        status, console = self.search([KeyboardInterrupt()])
+        self.assertEqual(status, 130, console)
+        root, = (self.out / "runs").iterdir()
+        args = self.args + ["--retry-of", root.name]
+        with tempfile.TemporaryDirectory() as elsewhere:
+            moved = Path(elsewhere) / root.name
+            root.rename(moved)
+            root.symlink_to(moved, target_is_directory=True)
+            self.assertEqual(self.search([], args)[0], 2)
+            root.unlink()
+            moved.rename(root)
+            local = root / "meta.json"
+            external = Path(elsewhere) / local.name
+            local.rename(external)
+            local.symlink_to(external)
+            self.assertEqual(self.search([], args)[0], 2)
+        self.assertEqual(list(root.parent.iterdir()), [root])
+
+    def test_provider_record_identity_uses_publication_identifiers_only(self):
+        docs = [{"title": ["Work"], "bibcode": "2024A0001", "pub": "Physics", "issn": ["1234-5678"]},
+                {"title": ["Unknown ID"], "pub": "Physics", "issn": ["1234-5678"]},
+                {"title": ["Redacted ID"], "bibcode": "synthetic/secret"},
+                {"title": ["Data"], "pub": "Zenodo", "bibcode": "2025B0002"}]
+        status, console = self.search([{"response": {"numFound": 4, "docs": docs}}])
+        self.assertEqual(status, 0, console)
+        run, = (self.out / "runs").iterdir()
+        kept = read(run / "records/A_ads.json")
+        self.assertEqual([r.get("provider_record_id") for r in kept], ["2024A0001", None, None])
+        self.assertEqual(read(run / "junk.json")[0].get("provider_record_id"), "2025B0002")
+
+    def test_arxiv_identity_across_versions_is_limited_to_article_urls(self):
+        ids = ["http://arxiv.org/abs/2201.00001v2", "https://arxiv.org/abs/hep-th/9901001v1",
+               "https://arxiv.org/abs/help", "https://example.org/abs/2201.00001", ""]
+        entries = "".join(f"<entry><title>A paper</title><id>{url}</id></entry>" for url in ids)
+        xml = (f'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:o="http://a9.com/-/spec/opensearch/1.1/">'
+               f'<o:totalResults>5</o:totalResults>{entries}</feed>').encode()
+        with patch.object(librarian, "_get", return_value=xml), patch.object(librarian.time, "sleep"):
+            _, records = librarian.bk_arxiv("fixture", 5)
+        self.assertEqual([r.get("provider_record_id") for r in records],
+                         ["2201.00001", "hep-th/9901001", None, None, None])
+
+    def test_linked_retry_works_with_only_the_standalone_search_script(self):
+        with patch.dict(sys.modules, {"project": None}):
+            status, output = self.search([KeyboardInterrupt()])
+            self.assertEqual(status, 130, output)
+            parent, = (self.out / "runs").iterdir()
+            args = self.args + ["--retry-of", parent.name]
+            status, output = self.search([{"response": {"numFound": 0, "docs": []}}], args)
+            self.assertEqual(status, 0, output)
+        child, = set(parent.parent.iterdir()) - {parent}
+        meta = read(child / "meta.json")
+        self.assertEqual((meta["run_id"], meta["retry_of"], meta["search_id"]), (child.name, parent.name, parent.name))
+
     def test_ads_requests_and_saves_publication_and_issn(self):
         def offline(url, headers):
             fields = parse_qs(urlsplit(url).query)["fl"][0].split(",")
@@ -73,6 +212,141 @@ class AcquisitionTests(unittest.TestCase):
         run, = (self.out / "runs").iterdir()
         paper, = read(run / "all_records.json")
         self.assertEqual((paper["journal"], paper["issn"]), ("Journal of Physics", "1234-567X"))
+
+    def test_provider_credentials_are_redacted_before_records_and_exports_are_written(self):
+        docs = [{"title": ["Charge bearer in ε-oxygen: synthetic/secret"],
+                 "abstract": "Observation synthetic%2fsecret under pressure.",
+                 "author": ["Researcher, Ana", "synthetic/secret"], "pub": "Journal of Physics",
+                 "doi": ["10.5555/oxygen"], "year": "2024", "citation_count": 0},
+                {"title": ["Filtered synthetic/secret"], "pub": "Zenodo"}]
+        status, console = self.search([{"response": {"numFound": 2, "docs": docs}}])
+        self.assertEqual(status, 0, console)
+        run, = (self.out / "runs").iterdir()
+        for path in ("records/A_ads.json", "all_records.json"):
+            row, = read(run / path)
+            self.assertEqual(row["title"], "Charge bearer in ε-oxygen: [redacted]")
+            self.assertEqual(row["abstract"], "Observation [redacted] under pressure.")
+            self.assertEqual(row["authors"], ["Researcher, Ana", "[redacted]"])
+            self.assertEqual((row["doi"], row["year"], row["cited_by"]), ("10.5555/oxygen", "2024", 0))
+        self.assertEqual(read(run / "junk.json")[0]["title"], "Filtered [redacted]")
+        for path in ("ris/A_ads.ris", "all_records.ris", "all_records.bib", "all_records.csv",
+                     "all_records.csl.json", "pages/A_ads/000001.json"):
+            with self.subTest(path=path):
+                saved = (run / path).read_text(encoding="utf-8")
+                self.assertIn("[redacted]", saved)
+                self.assertNotIn("synthetic/secret", saved)
+                self.assertNotIn("synthetic%2fsecret", saved.lower())
+
+    def test_openalex_abstract_words_are_private_in_checkpoints_and_exports(self):
+        args = ["openalex" if arg == "ads" else arg for arg in self.args]
+        work = {"display_name": "Reference", "abstract_inverted_index": {
+            "Pressure": [0], "fixture-private-token": [1, 3], "[redacted]": [2]}}
+        with patch.dict(os.environ, OPENALEX_API_KEY="fixture-private-token"):
+            status, console = self.search([{"meta": {"count": 1}, "results": [work]}], args)
+        self.assertEqual(status, 0, console)
+        run, = (self.out / "runs").iterdir()
+        page = read(run / "pages/A_openalex/000001.json")
+        words = page["response"]["results"][0]["abstract_inverted_index"]
+        self.assertNotIn("fixture-private-token", words)
+        self.assertEqual(sorted(i for positions in words.values() for i in positions), [0, 1, 2, 3])
+        self.assertEqual(read(run / "all_records.json")[0]["abstract"], "Pressure [redacted] [redacted] [redacted]")
+
+    def test_redaction_markers_do_not_identify_papers_or_request_open_access(self):
+        docs = [{"title": [f"Paper {value}"], "author": ["Example, A"], "year": "2024",
+                 "doi": [f"10.5555/{value}"]} for value in ("synthetic/secret", "synthetic%2Fsecret")]
+        with patch.object(librarian, "CONTACT", "test@example.invalid"):
+            status, console = self.search([{"response": {"numFound": 2, "docs": docs}}], self.args + ["--pdfs"])
+        self.assertEqual(status, 0, console)
+        run, = (self.out / "runs").iterdir()
+        self.assertEqual(read(run / "oa.json")["dois"], 0)
+        self.assertEqual([r["doi"] for r in read(run / "all_records.json")], ["", ""])
+        self.assertEqual(len(report.load_project(self.out)["unique"]), 2)
+
+    def test_inspire_keeps_doi_less_papers_with_different_later_authors_distinct(self):
+        shared = [f"Author, A{i}" for i in range(12)]
+        bylines = [shared + ["Costa, Ana"], shared + ["Silva, Rui"]]
+        hits = [{"id": i, "metadata": {"titles": [{"title": "Shared title"}],
+                                      "earliest_date": "2024-06-15",
+                                      "authors": [{"full_name": name} for name in authors]}}
+                for i, authors in enumerate(bylines, 1)]
+        args = ["inspire" if arg == "ads" else arg for arg in self.args]
+        status, console = self.search([{"hits": {"total": 2, "hits": hits}}], args)
+        self.assertEqual(status, 0, console)
+        run, = (self.out / "runs").iterdir()
+        for data in (report.load_run(run), report.load_project(self.out)):
+            stats = report.stats(data)
+            self.assertEqual((stats["n_identified"], stats["n_retrieved"], stats["n_unique"]), (2, 2, 2))
+            self.assertCountEqual([paper["authors"] for paper in data["unique"]], bylines)
+
+    def test_zero_hit_response_keeps_rows_and_finalizes_partial(self):
+        reply = {"response": {"numFound": 0, "docs": [
+            {"title": ["Retained"], "pub": "Physics"}, {"title": ["Filtered"], "pub": "Zenodo"}]}}
+        status, console = self.search([reply])
+        self.assertEqual(status, 1, console)
+        run, = (self.out / "runs").iterdir()
+        self.assertEqual(read(run / "state.json")["status"], "partial")
+        self.assertEqual(read(run / "counts.json")["A"]["ads"], 0)
+        self.assertEqual(read(run / "all_records.json")[0]["title"], "Retained")
+        self.assertEqual(read(run / "junk.json")[0]["title"], "Filtered")
+        page, = (run / "pages").rglob("*.json")
+        self.assertEqual(read(page)["response"], reply)
+        error = read(run / "errors.json")["A"]["ads"]
+        self.assertEqual((error["kind"], error["page"], error["retrieved"]), ("count_mismatch", 1, 2))
+        self.assertIn("0 hits", error["message"])
+        call = read(run / "meta.json")["acquisition"]["A"]["ads"]
+        self.assertEqual((call["reported_hits"], call["retrieved"], call["stop_reason"]), (0, 2, "incomplete"))
+        for args in ([str(run)], ["--project"]):
+            dest = self.out / "report"
+            proc = subprocess.run([sys.executable, str(ROOT / "report.py"), *args, "--outdir", str(self.out),
+                                   "--out", str(dest)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("0 hits", (dest / "report.md").read_text(encoding="utf-8"))
+
+    def test_count_probe_preserves_contradictory_sample_without_importing_it(self):
+        reply = {"response": {"numFound": 0, "docs": [{"title": ["Sample"]}]}}
+        status, console = self.search([reply], self.args + ["--counts-only"])
+        self.assertEqual(status, 1, console)
+        run, = (self.out / "runs").iterdir()
+        self.assertEqual(read(run / "state.json")["status"], "partial")
+        self.assertEqual(read(run / "all_records.json"), [])
+        page, = (run / "pages").rglob("*.json")
+        self.assertEqual(read(page)["response"], reply)
+        self.assertEqual(read(run / "errors.json")["A"]["ads"]["retrieved"], 0)
+
+    def test_empty_scopus_result_marker_is_not_a_returned_record(self):
+        args = [("scopus" if arg == "ads" else arg) for arg in self.args]
+        empty = {"search-results": {"opensearch:totalResults": "0",
+                                    "entry": [{"error": "Result set was empty"}]}}
+        with patch.dict(os.environ, SCOPUS_API_KEY="offline"):
+            for extra in ([], ["--counts-only"]):
+                status, console = self.search([empty], args + extra)
+                self.assertEqual(status, 0, console)
+        for run in (self.out / "runs").iterdir():
+            self.assertEqual(read(run / "state.json")["status"], "complete")
+            self.assertEqual(read(run / "counts.json")["A"]["scopus"], 0)
+            self.assertEqual(read(run / "all_records.json"), [])
+
+    def test_blank_row_number_matches_raw_scopus_page_with_a_marker(self):
+        reply = {"search-results": {"opensearch:totalResults": "2",
+                                    "entry": [{"error": "Result set was empty"}, {}, {"dc:title": "Valid"}]}}
+        args = ["scopus" if arg == "ads" else arg for arg in self.args]
+        with patch.dict(os.environ, SCOPUS_API_KEY="offline"):
+            status, console = self.search([reply], args)
+        self.assertEqual(status, 1, console)
+        run, = (self.out / "runs").iterdir()
+        self.assertIn("row 2: no bibliographic fields", read(run / "errors.json")["A"]["scopus"]["message"])
+        self.assertEqual([r["title"] for r in read(run / "all_records.json")], ["Valid"])
+
+    def test_disputed_zero_is_not_evidence_of_an_outage_or_empty_query(self):
+        counts = {"A": {"ads": 0, "scopus": 0, "wos": 3}, "B": {"ads": 9, "scopus": 9, "wos": 3}}
+        errors = {"A": {"ads": {"kind": "count_mismatch", "retrieved": 1}}}
+        backends = ["ads", "scopus", "wos"]
+        findings = librarian.diagnose(counts, errors, backends, ["A", "B"])
+        self.assertNotIn("vocabulary", [f["kind"] for f in findings])
+        history = [{"timestamp": "20260101T000000", "block": "A", "backend": "ads", "count": "4"}]
+        findings = librarian.diagnose(counts, errors, backends, ["A"], history=history,
+                                      stamp="20260201T000000")
+        self.assertNotIn("regression", [f["kind"] for f in findings])
 
     def test_second_page_failure_keeps_hits_and_records_and_redacts_credentials(self):
         status, console = self.search([ads_page(), librarian.BackendError(
@@ -123,6 +397,24 @@ class AcquisitionTests(unittest.TestCase):
         self.assertIn(cache.name, console)
         self.assertTrue((self.out / "counts_history.csv").is_file())
 
+    def test_open_access_enrichment_keeps_private_contact_out_of_new_records(self):
+        contact = "private+test@example.invalid"
+        link = "https://example.invalid/paper?email=private%2Btest%40example.invalid&lang=en"
+        ids = ["10.5555/cached", "10.5555/new"]
+        page = {"response": {"numFound": 2, "docs": [{"title": [doi], "doi": [doi]} for doi in ids]}}
+        cache = self.out / "unpaywall_cache.json"
+        project.write_json(cache, {ids[0]: {"is_oa": True, "oa_url": link}})
+        reply = {"is_oa": True, "best_oa_location": {"url": link, "url_for_pdf": "https://example.invalid/pdf"}}
+        with patch.object(librarian, "CONTACT", contact):
+            status, console = self.search([page, reply], self.args + ["--pdfs"])
+        self.assertEqual(status, 0, console)
+        run, = (self.out / "runs").iterdir()
+        expected = "https://example.invalid/paper?email=[redacted]&lang=en"
+        self.assertEqual(read(cache)[ids[1]]["oa_url"], expected)
+        for path in ("records/A_ads.json", "all_records.json"):
+            self.assertEqual([row["oa_url"] for row in read(run / path)], [expected, expected])
+        self.assertEqual(read(cache)[ids[1]]["oa_pdf"], "https://example.invalid/pdf")
+
     def test_interrupt_reading_oa_cache_still_finalizes_the_search(self):
         page = {"response": {"numFound": 1, "docs": [{"title": ["Example"], "doi": ["10.5555/one"]}]}}
         with patch.object(librarian, "CONTACT", "researcher@example.org"), \
@@ -155,7 +447,7 @@ def offline(req, **kw):
         os._exit(23)
     docs = [{'title': ['Paper '+str(i)], 'bibcode': 'p'+str(i)} for i in range(200)]
     return io.BytesIO(json.dumps({'response':{'numFound':350,'docs':docs}}).encode())
-urllib.request.urlopen = offline
+urllib.request.OpenerDirector.open = lambda self, *a, **kw: offline(*a, **kw)
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name='__main__')
 """
@@ -172,6 +464,10 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         page, = (run / "pages").rglob("*.json")
         self.assertEqual(read(page)["response"]["response"]["docs"][-1]["bibcode"], "p199")
         self.assertFalse((self.out / "counts_history.csv").exists())
+        status, console = self.search([], self.args + ["--retry-of", run.name])
+        self.assertEqual(status, 2, console)
+        self.assertIn("finalized partial", console)
+        self.assertEqual(list(run.parent.iterdir()), [run])
 
     def test_missing_total_including_integer_field_preserves_record_and_unknown(self):
         self.args[self.args.index("ads")] = "scopus"
@@ -337,6 +633,111 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         self.assertEqual(read(page)["response"]["response"]["docs"][-1]["title"], ["Third"])
         self.assertEqual(read(run / "errors.json")["A"]["ads"]["page"], 1)
 
+    def test_negative_citations_keep_the_paper_and_finish_paging(self):
+        first = ads_page(total=201)
+        first["response"]["docs"][0].update(citation_count=-1, doi=["10.1234/unknown"])
+        second = {"response": {"numFound": 201, "docs": [{"title": ["Last paper"], "citation_count": "0"}]}}
+        status, console = self.search([first, second])
+        self.assertEqual(status, 1, console)
+        run, = (self.out / "runs").iterdir()
+        self.assertEqual(read(run / "state.json")["status"], "partial")
+        self.assertEqual(read(run / "counts.json")["A"]["ads"], 201)
+        self.assertEqual(read(run / "pages/A_ads/000001.json")["response"], first)
+        rows = read(run / "records/A_ads.json")
+        self.assertEqual(len(rows), 201)
+        self.assertIsNone(rows[0]["cited_by"])
+        self.assertEqual(rows[0]["reported_cited_by"], -1)
+        self.assertIsNone(rows[1]["cited_by"])  # A missing count does not establish zero.
+        self.assertEqual(rows[-1]["cited_by"], 0)
+        self.assertIn("negative citation", console.lower())
+        for args in ([str(run)], ["--project"]):
+            dest = self.out / ("run-report" if args == [str(run)] else "project-report")
+            proc = subprocess.run([sys.executable, str(ROOT / "report.py"), *args, "--outdir", str(self.out),
+                                   "--out", str(dest), "--level", "full"], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            contents = (dest / "report.md").read_text(encoding="utf-8")
+            self.assertIn("negative citation", contents.lower())
+            self.assertIn("Citation count unknown.", contents)
+            self.assertIn("Cited by 0.", contents)
+        for data in (report.load_run(run), report.load_project(self.out)):
+            stats = report.stats(data)
+            self.assertEqual((stats["n_identified"], stats["n_retrieved"], stats["n_unique"]), (201, 201, 201))
+            report.apply_filters(data, min_citations=0)
+            self.assertNotIn("Paper 0", [r["title"] for r in data["unique"]])
+            self.assertIn("Last paper", [r["title"] for r in data["unique"]])
+            self.assertIn("negative citation", " ".join(report.diagnostics(data)).lower())
+        csv_counts = {r["title"]: r["cited_by"] for r in project.parse_csv(
+            (run / "all_records.csv").read_text(encoding="utf-8"))}
+        self.assertIsNone(csv_counts["Paper 0"])
+        self.assertEqual(csv_counts["Last paper"], 0)
+
+    def test_blank_rows_are_flagged_while_sparse_references_survive(self):
+        docs = [{}, {"doi": ["10.5555/sparse"]}, {"citation_count": 12},
+                {"title": ["  "], "bibcode": "  ", "author": ["  "]}, {"bibcode": "real-id"}]
+        reply = {"response": {"numFound": 5, "docs": docs}}
+        status, console = self.search([reply])
+        self.assertEqual(status, 1, console)
+        run, = (self.out / "runs").iterdir()
+        self.assertEqual(read(run / "state.json")["status"], "partial")
+        self.assertEqual(read(run / "counts.json")["A"]["ads"], 5)
+        page, = (run / "pages").rglob("*.json")
+        self.assertEqual(read(page)["response"], reply)
+        error = read(run / "errors.json")["A"]["ads"]
+        self.assertEqual((error["page"], error["retrieved"]), (1, 2))
+        for number in (1, 3, 4):
+            self.assertIn(f"row {number}: no bibliographic fields", error["message"])
+        rows = read(run / "records/A_ads.json")
+        self.assertEqual(rows[0]["doi"], "10.5555/sparse")
+        self.assertEqual(rows[1]["url"], "https://ui.adsabs.harvard.edu/abs/real-id")
+        self.assertEqual(len(read(run / "all_records.json")), 2)
+        self.assertEqual((run / "all_records.ris").read_text(encoding="utf-8").count("TY  -"), 2)
+        for data in (report.load_run(run), report.load_project(self.out)):
+            stats = report.stats(data)
+            self.assertEqual((stats["n_identified"], stats["n_retrieved"], stats["n_unique"]), (5, 2, 2))
+        for args in ([str(run)], ["--project"]):
+            dest = self.out / ("project-report" if args == ["--project"] else "run-report")
+            proc = subprocess.run([sys.executable, str(ROOT / "report.py"), *args, "--outdir", str(self.out),
+                                   "--out", str(dest)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("row 1: no bibliographic fields", (dest / "report.md").read_text(encoding="utf-8"))
+
+    def test_only_blank_row_does_not_become_a_unique_reference(self):
+        reply = {"response": {"numFound": 1, "docs": [{}]}}
+        status, console = self.search([reply])
+        self.assertEqual(status, 1, console)
+        run, = (self.out / "runs").iterdir()
+        self.assertEqual(read(run / "all_records.json"), [])
+        self.assertEqual(read(run / "meta.json")["record_files"], {})
+        self.assertEqual(read(run / "errors.json")["A"]["ads"]["retrieved"], 0)
+        page, = (run / "pages").rglob("*.json")
+        self.assertEqual(read(page)["response"], reply)
+
+    def test_arxiv_default_venue_is_not_evidence_of_a_reference(self):
+        feed = b'''<feed xmlns="http://www.w3.org/2005/Atom" xmlns:o="http://a9.com/-/spec/opensearch/1.1/">
+          <o:totalResults>2</o:totalResults><entry/><entry><id>https://example.org/one</id></entry></feed>'''
+        with patch.object(librarian, "_get", return_value=feed), patch.object(librarian.time, "sleep"):
+            page = next(librarian.bk_arxiv.pages("fixture", 2))
+        self.assertIn("row 1: no bibliographic fields", page.error)
+        self.assertEqual(page.response, feed.decode())
+        row, = page.rows
+        self.assertEqual((row["url"], row["journal"]), ("https://example.org/one", "arXiv preprint"))
+
+    def test_provider_field_mappings_require_real_metadata_before_defaults(self):
+        def parse(name, item):
+            return librarian._json_record(item, librarian.DEFAULT_BACKENDS[name]["parse"]["fields"])
+
+        for backend, item in (("ads", {"bibcode": [None]}), ("inspire", {}),
+                              ("crossref", {"author": [{"given": None, "family": None}]})):
+            with self.subTest(backend=backend), self.assertRaisesRegex(ValueError, "no bibliographic fields"):
+                parse(backend, item)
+        self.assertEqual(parse("ads", {"issn": ["", "1234-567X"]})["issn"], "1234-567X")
+        self.assertEqual(parse("inspire", {"id": 10})["journal"], "INSPIRE record")
+        fields = {"title": "title", "url": {"template": "https://example.org", "vars": {"id": "id"}}}
+        with self.assertRaisesRegex(ValueError, "no bibliographic fields"):
+            librarian._json_record({"id": 10}, fields)
+        self.assertEqual(librarian._json_record({"title": "Study", "id": 10}, fields)["url"],
+                         "https://example.org")
+
     def test_scopus_and_wos_request_sizes_and_coverage(self):
         for backend, env, first, second in (("scopus", "SCOPUS_API_KEY", 25, 30),
                                              ("wos", "WOS_STARTER_KEY", 50, 55)):
@@ -361,6 +762,78 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                 self.assertEqual(len(rows["search-results"]["entry"] if backend == "scopus" else rows["hits"]), first)
                 records = read(run / "records" / f"A_{backend}.json")
                 self.assertEqual([r["title"] for r in records], [f"Paper {i}" for i in range(second)])
+
+    def test_repeated_scopus_page_is_archived_without_counting_it_again(self):
+        rows = [{"dc:title": f"Paper {i}", "prism:doi": f"10.1234/{i}"} for i in range(25)]
+        replies = [{"search-results": {"opensearch:totalResults": "50", "entry": rows,
+                                       "opensearch:startIndex": str(offset)}} for offset in (0, 25)]
+        args = ["scopus" if arg == "ads" else arg for arg in self.args]
+        with patch.dict(os.environ, SCOPUS_API_KEY="offline"):
+            status, console = self.search(replies, args)
+        self.assertEqual(status, 1, console)
+        run, = (self.out / "runs").iterdir()
+        self.assertEqual(read(run / "state.json")["status"], "partial")
+        pages = [read(f) for f in sorted((run / "pages/A_scopus").glob("*.json"))]
+        self.assertEqual([p["response"] for p in pages], replies)
+        self.assertEqual(pages[1]["repeat_of"], 1)
+        error = read(run / "errors.json")["A"]["scopus"]
+        self.assertEqual((error["kind"], error["page"], error["retrieved"]), ("repeated_page", 2, 25))
+        call = read(run / "meta.json")["acquisition"]["A"]["scopus"]
+        self.assertEqual((call["reported_hits"], call["retrieved"], call["stop_reason"]), (50, 25, "repeated_page"))
+        for data in (report.load_run(run), report.load_project(self.out)):
+            stats = report.stats(data)
+            self.assertEqual((stats["n_identified"], stats["n_retrieved"], stats["n_unique"]), (50, 25, 25))
+            self.assertIn("page 1", " ".join(report.diagnostics(data)).lower())
+        for arguments, folder in (([str(run)], "single"), (["--project"], "project")):
+            dest = self.out / folder
+            proc = subprocess.run([sys.executable, str(ROOT / "report.py"), *arguments, "--outdir", str(self.out),
+                                   "--out", str(dest)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report_text = (dest / "report.md").read_text(encoding="utf-8")
+            self.assertIn("| Total | 50 | 50 | 25 | 25 |", report_text)
+            self.assertNotIn("exclude them with", report_text)
+
+    def test_replay_uses_whole_provider_entries_before_the_local_limit(self):
+        def response(records, cursor):
+            return {"meta": {"count": 6, "next_cursor": cursor}, "results": records}
+        # The provider's unmapped field distinguishes two genuinely different pages.
+        first = [{"display_name": title, "source_field": 1} for title in ("Shared", "Other")]
+        second = [dict(row, source_field=2) for row in first]
+        pages = [response(first, "next"), response(second, "last"), response(first, "end")]
+        with patch.dict(os.environ, OPENALEX_API_KEY="offline"), patch.object(librarian.time, "sleep"), \
+                patch.object(librarian, "_json", side_effect=pages):
+            checked = list(librarian.BACKENDS["openalex"][0].pages("stars", 5))
+        self.assertEqual([len(p.rows) for p in checked], [2, 2, 0])
+        self.assertEqual(checked[-1].repeat_of, 1)
+        self.assertEqual(checked[-1].response, pages[-1])
+        with patch.dict(os.environ, OPENALEX_API_KEY="offline"), patch.object(librarian.time, "sleep"), \
+                patch.object(librarian, "_json", side_effect=pages), self.assertRaises(librarian.BackendError) as err:
+            librarian.bk_openalex("stars", 5)
+        self.assertEqual(err.exception.kind, "repeated_page")
+
+    def test_overlapping_pages_and_independent_blocks_keep_all_occurrences(self):
+        self.queries.write_text(json.dumps({n: {"groups": [[n]]} for n in ("A", "B")}), encoding="utf-8")
+        shared = {"display_name": "Shared", "doi": "10.1234/shared"}
+        first = {"meta": {"count": 4, "next_cursor": "next"}, "results": [shared, shared]}
+        second = {"meta": {"count": 4}, "results": [shared, {"display_name": "Other", "doi": "10.1234/other"}]}
+        with patch.dict(os.environ, OPENALEX_API_KEY="offline"):
+            status, console = self.search([first, second, first, second],
+                                         ["openalex" if arg == "ads" else arg for arg in self.args])
+        self.assertEqual(status, 0, console)
+        run, = (self.out / "runs").iterdir()
+        stats = report.stats(report.load_run(run))
+        self.assertEqual((stats["n_identified"], stats["n_retrieved"], stats["n_unique"]), (8, 8, 2))
+
+    def test_arxiv_repeated_entries_stop_even_if_feed_metadata_changes(self):
+        def feed(start):
+            return (f'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:o="http://a9.com/-/spec/opensearch/1.1/">'
+                    f'<o:totalResults>4</o:totalResults><o:startIndex>{start}</o:startIndex>'
+                    '<entry><id>paper-id</id></entry></feed>').encode()
+        with patch.object(librarian, "_get", side_effect=[feed(0), feed(1)]), patch.object(librarian.time, "sleep"):
+            pages = list(librarian.bk_arxiv.pages("stars", 4))
+        self.assertEqual([len(p.rows) for p in pages], [1, 0])
+        self.assertEqual(pages[1].response, feed(1).decode())
+        self.assertEqual(pages[1].failure().kind, "repeated_page")
 
     def test_arxiv_paces_consecutive_blocks_and_retains_missing_count(self):
         self.queries.write_text(json.dumps({n: {"groups": [[n]]} for n in ("A", "B")}), encoding="utf-8")
@@ -388,7 +861,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         url = "https://example.invalid/?api_key=synthetic%2Fsecret"
         payload = io.BytesIO(b"invalid credential: synthetic/secret, header-token echoed")
         failure = HTTPError(url, 401, "Unauthorized", {}, payload)
-        with patch.object(librarian.urllib.request, "urlopen", side_effect=failure), self.assertRaises(librarian.BackendError) as err:
+        with patch.object(librarian, "_open_http", side_effect=failure), self.assertRaises(librarian.BackendError) as err:
             librarian._get(url, {"X-ApiKey": "header-token"})
         self.assertEqual((err.exception.code, err.exception.kind), (401, "auth"))
         self.assertNotIn("synthetic", str(err.exception))

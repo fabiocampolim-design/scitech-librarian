@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 0f90854bd3822458 -->
+<!-- source-digest: 7086ecb3cd992e91 -->
 
 [English](README.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · **Deutsch** · [Français](README.fr.md)
 
@@ -12,10 +12,12 @@ Sie benötigen Python ab Version 3.9. Dieses Beispiel ruft für den Suchblock zu
 ```sh
 git clone https://github.com/fabiocampolim-design/scitech-librarian
 cd scitech-librarian
-python project.py init --name "Solar cell review"
+python project.py init --name "Solar cell review" --who Reviewer --reason "Protocol setup"
 python librarian.py --queries queries.example.json --blocks PSC --backends arxiv --limit 5
 python report.py --project --format html
 ```
+
+Ersetzen Sie `Reviewer` und die Beispielbegründung durch den tatsächlichen Namen und Grund. Der Name kann auch in `LIBRARIAN_ACTOR` stehen.
 
 Öffnen Sie den HTML-Bericht im Verzeichnis, das der letzte Befehl ausgibt. Unter `lit/runs/` liegen für jeden Lauf die Suchanfragen, Trefferzahlen und abgerufenen Datensätze. Öffnen Sie `all_records.ris` in Ihrer Literaturverwaltung.
 
@@ -69,6 +71,6 @@ Nutzungsbedingungen und Zitierhinweise finden Sie unten. Für die Datensätze ge
 
 Die Software wird ohne Gewähr bereitgestellt. Die Abschnitte 7 und 8 der Apache-Lizenz beschränken die Haftung für Schäden, soweit gesetzlich zulässig und schriftlich nichts anderes vereinbart wurde.
 
-Das Projekt ist unabhängig und mit keinem der folgenden Anbieter verbunden — OpenAlex, NASA ADS, arXiv, INSPIRE-HEP, Elsevier (Scopus), Clarivate (Web of Science), Semantic Scholar, Crossref, CORE, Unpaywall, SCImago.
+Das Projekt ist unabhängig und mit keinem der folgenden Anbieter verbunden — OpenAlex, NASA ADS, arXiv, INSPIRE-HEP, Elsevier (Scopus), Clarivate (Web of Science), Semantic Scholar, Crossref, CORE, Unpaywall, SCImago, IEEE.
 
 [![CI](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml/badge.svg)](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml)

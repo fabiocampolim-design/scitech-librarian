@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 0f90854bd3822458 -->
+<!-- source-digest: 7086ecb3cd992e91 -->
 
 [English](README.md) · [Português (Brasil)](README.pt-BR.md) · **Español** · [Deutsch](README.de.md) · [Français](README.fr.md)
 
@@ -12,10 +12,12 @@ Usa Python 3.9 o posterior. Este ejemplo recupera hasta cinco registros de arXiv
 ```sh
 git clone https://github.com/fabiocampolim-design/scitech-librarian
 cd scitech-librarian
-python project.py init --name "Solar cell review"
+python project.py init --name "Solar cell review" --who Reviewer --reason "Protocol setup"
 python librarian.py --queries queries.example.json --blocks PSC --backends arxiv --limit 5
 python report.py --project --format html
 ```
+
+Sustituye `Reviewer` y el motivo del ejemplo por el nombre de quien decidió y el motivo real. También puedes configurar `LIBRARIAN_ACTOR`.
 
 Abre el informe HTML en el directorio indicado por el último comando. Cada búsqueda guarda en `lit/runs/` sus consultas, recuentos y registros recuperados. Abre `all_records.ris` en tu gestor bibliográfico.
 
@@ -69,6 +71,6 @@ Consulta las condiciones de uso y los datos para citar el software. Cada base es
 
 El software se proporciona tal cual, sin garantías. Las secciones 7 y 8 de la licencia Apache limitan la responsabilidad por daños, salvo obligación legal o acuerdo escrito.
 
-Este proyecto es independiente y carece de afiliación con los siguientes proveedores — OpenAlex, NASA ADS, arXiv, INSPIRE-HEP, Elsevier (Scopus), Clarivate (Web of Science), Semantic Scholar, Crossref, CORE, Unpaywall, SCImago.
+Este proyecto es independiente y carece de afiliación con los siguientes proveedores — OpenAlex, NASA ADS, arXiv, INSPIRE-HEP, Elsevier (Scopus), Clarivate (Web of Science), Semantic Scholar, Crossref, CORE, Unpaywall, SCImago, IEEE.
 
 [![CI](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml/badge.svg)](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml)

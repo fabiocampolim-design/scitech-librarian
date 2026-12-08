@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Offline checks for project evidence, record identity and manual database exports."""
 import concurrent.futures
+import csv
 import json
 import os
 import subprocess
@@ -28,6 +29,8 @@ class ReadinessDataTests(unittest.TestCase):
         return path
 
     def cli(self, script, *args):
+        if script == "project.py" and args[0] in ("init", "label", "exclude"):
+            args = (*args, "--who", "Test reviewer", "--reason", "Review fixture")
         return subprocess.run([sys.executable, str(ROOT / script), *args, "--outdir", str(self.root)],
                               cwd=self.root, capture_output=True, text=True)
 
@@ -220,6 +223,127 @@ class ReadinessDataTests(unittest.TestCase):
         self.assertEqual(self.cli("wos_manual.py", "ingest").returncode, 0)
         sources = [m["source"] for m in project.members(self.root) if m["source"]["block"] == "B"]
         self.assertEqual(len({s["search_id"] for s in sources}), 2)
+
+    def test_wos_combined_exports_keep_distinct_batches_and_deduplicate_papers(self):
+        base = self.root / "manual_wos"
+        self.write(base / "counts.json", {"A": {"reported_hits": 7, "search_id": "session-A"}})
+        ris = base / "ris/A.ris"
+        ris.parent.mkdir()
+        originals = []
+        for titles in (("First", "Shared"), ("Shared", "Second"), ("Shared", "Second")):
+            ris.write_text("".join(f"TY  - JOUR\nTI  - {title}\nDO  - 10.1234/{title}\nER  -\n"
+                                   for title in titles), encoding="utf-8")
+            originals.append(ris.read_bytes())
+            result = self.cli("wos_manual.py", "ingest")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("4 retrieved records, 3 unique", result.stdout)
+        self.assertEqual([r["title"] for r in json.loads((base / "A_wos.json").read_text())],
+                         ["First", "Shared", "Shared", "Second"])
+        combined = json.loads((base / "all_wos.json").read_text())
+        with (base / "all_wos.csv").open(newline="", encoding="utf-8") as stream:
+            self.assertEqual([r["title"] for r in csv.DictReader(stream)], ["First", "Shared", "Second"])
+        self.assertEqual([r["title"] for r in combined], ["First", "Shared", "Second"])
+        batch1, batch2 = project.members(self.root)
+        self.assertEqual(batch1["source"]["search_id"], batch2["source"]["search_id"])
+        self.assertEqual(combined[1]["found_by"], ["wos_manual@" + m["id"] for m in (batch1, batch2)])
+        self.assertEqual([(m["path"] / m["source"]["inputs"][0]["path"]).read_bytes() for m in (batch1, batch2)],
+                         originals[:2])
+        snapshots = {f: f.read_bytes() for f in base.glob("*_wos.*")}
+        (batch1["path"] / batch1["source"]["inputs"][0]["path"]).write_bytes(b"damaged original")
+        failed = self.cli("wos_manual.py", "ingest")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("SHA-256", failed.stderr + failed.stdout)
+        self.assertEqual(snapshots, {f: f.read_bytes() for f in base.glob("*_wos.*")})
+
+    def test_wos_selected_ingest_refreshes_full_exports_from_included_archives(self):
+        base = self.root / "manual_wos"
+        self.write(base / "counts.json", {b: {"reported_hits": 5, "search_id": b} for b in ("A", "B")})
+        ris = base / "ris"
+        ris.mkdir()
+        def batch(block, title):
+            (ris / f"{block}.ris").write_text(f"TY  - JOUR\nTI  - {title}\nER  -\n", encoding="utf-8")
+        def summary():
+            return [r["title"] for r in json.loads((base / "all_wos.json").read_text())]
+        batch("A", "First")
+        batch("B", "Independent")
+        result = self.cli("wos_manual.py", "ingest")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        batch("A", "Second")
+        batch("B", "Pending")
+        selected = self.cli("wos_manual.py", "ingest", "--search-id", "A")
+        self.assertEqual(selected.returncode, 0, selected.stderr)
+        self.assertCountEqual(summary(), ["First", "Second", "Independent"])
+        archived = project.members(self.root)
+        self.assertEqual(len(archived), 3)
+        # The same filename is free to move on once the batch has been archived.
+        for path in ris.glob("*.ris"):
+            path.unlink()
+        (base / "counts.json").unlink()
+        excluded, = [m for m in archived if m["source"]["block"] == "B"]
+        self.assertEqual(self.cli("project.py", "exclude", excluded["id"]).returncode, 0)
+        refreshed = self.cli("wos_manual.py", "ingest")
+        self.assertEqual(refreshed.returncode, 0, refreshed.stderr)
+        self.assertCountEqual(summary(), ["First", "Second"])
+        self.assertEqual(json.loads((base / "B_wos.json").read_text()), [])
+
+    def test_wos_legacy_named_archive_and_same_ris_count_once(self):
+        base = self.root / "manual_wos"
+        self.write(base / "counts.json", {"A": 5})
+        old = self.root / "manual/wos-A"
+        ris = "TY  - JOUR\nTI  - Historical\nER  -\n"
+        row, = project.parse_ris(ris)
+        self.write(old / "records.json", [dict(row, block="A", backend="manual:wos-A", cited_by=0)])
+        self.write(old / "source.json", {"name": "wos-A", "kind": "ris", "block": "A", "n_records": 1,
+                   "ingested": "2025-04-01 08:00:00", "files": ["A.ris"], "method": "database",
+                   "origin": "Web of Science Core Collection, web UI export", "note": "manual UI run via wos_manual.py"})
+        (base / "ris").mkdir()
+        for path in (old / "A.ris", base / "ris/A.ris"):
+            path.write_text(ris, encoding="utf-8")
+        result = self.cli("wos_manual.py", "ingest")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 retrieved records, 1 unique", result.stdout)
+        _, observation = project.members(self.root)
+        self.assertEqual(observation["source"]["search_id"], "wos-A")
+
+    def test_wos_archive_only_rebuild_retains_sparse_legacy_records(self):
+        old = self.root / "manual/wos-A"
+        self.write(old / "records.json", [{"title": "Historical", "block": "A"}])
+        self.write(old / "source.json", {"name": "wos-A", "block": "A", "n_records": 1, "method": "database",
+                   "origin": "Web of Science Core Collection, web UI export", "note": "manual UI run via wos_manual.py"})
+        result = self.cli("wos_manual.py", "ingest")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with (self.root / "manual_wos/all_wos.csv").open(newline="", encoding="utf-8") as stream:
+            ref, = csv.DictReader(stream)
+        self.assertEqual((ref["title"], ref["doi"], ref["cited_by"]), ("Historical", "", ""))
+
+    def test_wos_exports_use_explicit_search_links_and_preserve_independent_retrievals(self):
+        base = self.root / "manual_wos"
+        self.write(base / "counts.json", {b: {"reported_hits": 1, "search_id": b} for b in ("A", "B")})
+        ris = base / "ris"
+        ris.mkdir()
+        for block in ("A", "B"):
+            (ris / f"{block}.ris").write_text("TY  - JOUR\nTI  - Same\nDO  - 10.1234/same\nER  -\n")
+        self.assertEqual(self.cli("wos_manual.py", "ingest").returncode, 0)
+        first = next(m for m in project.members(self.root) if m["source"]["block"] == "A")
+        project.ingest(self.root, [ris / "A.ris"], "Repeated file", same_search_as=first["id"])
+        other = self.root / "other.ris"
+        other.write_text("TY  - JOUR\nTI  - Unrelated\nER  -\n")
+        project.ingest(self.root, [other], "WoS", block="A", method="database")
+        result = self.cli("wos_manual.py", "ingest")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("2 retrieved records, 1 unique", result.stdout)
+        ref, = json.loads((base / "all_wos.json").read_text())
+        self.assertCountEqual(ref["blocks"], ["A", "B"])
+        # A linked correction replaces the excluded occurrence in the derived outputs.
+        correction = self.root / "fixed.ris"
+        correction.write_text("TY  - JOUR\nTI  - Corrected\nER  -\n")
+        project.ingest(self.root, [correction], who="Reviewer", reason="Correct the Web of Science export", supersedes=first["id"])
+        for m in project.members(self.root):
+            if m["id"] == first["id"] or m["source"]["display_name"] == "Repeated file":
+                self.assertEqual(self.cli("project.py", "exclude", m["id"]).returncode, 0)
+        refreshed = self.cli("wos_manual.py", "ingest")
+        self.assertEqual(refreshed.returncode, 0, refreshed.stderr)
+        self.assertEqual([r["title"] for r in json.loads((base / "A_wos.json").read_text())], ["Corrected"])
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@ SciTech Librarian is a set of Python scripts around a research directory. The re
 
 ## Identity and history
 
+An automated run stores its `exploratory` designation in `meta.json`. A manual export stores it in `source.json` and linked batches inherit it. An absent designation means formal. Project reports omit exploratory members from identification, retrieval and screening totals. An exploratory record still establishes when the project first saw a paper.
+
 Each automated run exclusively reserves a directory named with its local start timestamp and a UUIDv4. The full name identifies the run in records, reports and history. A legacy timestamp is still a valid archive ID.
 
 Librarian publishes counts after saving the run evidence. A project-local OS lock serializes writers while a temporary CSV replaces the history file atomically. Retrying publication reads the saved archive. Comparison requires a strictly earlier start and comparable counts. [Approved archive design](superpowers/specs/2026-11-30-run-archive-identity-design.md)
@@ -23,7 +25,11 @@ A project update looks up the earliest archived occurrence of each reference bef
 
 Python 3.9+ and its standard library provide the runtime. Optional PDF tools and platform-specific clipboard commands support rendering and manual searches. External requests go through the configured APIs. Review custom backend endpoints before using credentials with them. Data redistribution depends on the source. [Dependency and licence inventory](THIRD_PARTY.md) · [Platform notes](platforms.md)
 
-The maintainer has deferred the full decision history and linked search retries. [Scope and acceptance examples](MAINTENANCE_BASELINE.md#approved-work-parked-for-a-later-release)
+Explicit retries preserve a parent attempt ID and the original search ID. Project reports match retrievals within one search, block and provider using provider work IDs or corroborating bibliographic evidence. Contradictory reported hit counts stay visible and unresolved.
+
+Project settings and their decision events are saved together under a project lock. Each event records the actor, reason, date, prior value and correction link. Manual imports, search archives and Web of Science sessions supply their own acquisition evidence. Content-addressed files under `audit/blobs/` preserve versions of enrichment data and report evidence. A report receipt freezes its decision state, population, inputs and rendered output. Direct edits to an old form have unknown authorship unless independently documented. [Scope and acceptance examples](MAINTENANCE_BASELINE.md#implemented-requirements-in-the-local-checkout)
+
+Python callers use `project.load_project(directory)` and `project.save_project(directory, settings, who=name, reason=text)` for settings changes. A stale writer must reload after another reviewer saves a decision. The CLI uses the same project lock to save decisions and settings atomically.
 
 ## Design history and credit
 

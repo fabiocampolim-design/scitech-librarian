@@ -8,7 +8,7 @@ directory, with a PRISMA 2020 flow.
     python report.py lit/runs/20260815T095908                 # one run: simple, markdown
     python report.py --latest --level full --format html pdf  # newest run
     python report.py --project                                # everything in lit/, merged
-    python report.py --project --since 2026-06-01 --diff      # what the searches since June added
+    python report.py --project --since 2026-06-01 --diff      # records first seen in the project since June 1
     python report.py --project --backends ads scopus --min-metric 3 --metric openalex_2yr
     python report.py --project --records colleague.ris --sources all --format pdf
 
@@ -36,7 +36,7 @@ layout) -- the option never fails, the quality just degrades.
 
 Filters (both modes; member filters apply to --project only)
 ------------------------------------------------------------
-  --since DATE --until DATE   members (runs / manual sources) by search date
+  --since DATE --until DATE   inclusive range by run start date or manual import date
   --latest                    only the most recent member (project) / newest run
   --diff                      only records first seen inside the window
   --year-from Y --year-to Y   publication year
@@ -72,7 +72,19 @@ from collections import Counter, defaultdict
 from itertools import chain
 from pathlib import Path
 
+if __name__ == "__main__":
+    # Resolve companions from this installation, never from the working directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import i18n as _i18n
+try:
+    import review_decisions as _review
+except ImportError:
+    _review = None
+try:
+    import report_archive as _archive
+except ImportError:
+    _archive = None
 try:
     import project as _project
     import journals as _journals
@@ -139,11 +151,16 @@ PRISMA_TEMPLATE = {
 
 def _json(path: Path, default, required=False):
     if _project:
-        return _project.read_json(path, default, required=required)
+        return _project.read_json(path, default, required=required, provider_records=isinstance(default, list))
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(value, type(default)):
             raise ValueError(f"expected {type(default).__name__}")
+        if isinstance(default, list):   # Standalone reader for automatic run records.
+            for row in value:
+                cited = row.get("cited_by")
+                if type(cited) is int and cited < 0:
+                    row.update(reported_cited_by=cited, cited_by=None)
         return value
     except FileNotFoundError:
         if not required:
@@ -161,7 +178,7 @@ def _validate_meta(run, meta):
     for key in ("run_id", "started", "stamp"):
         if key in meta and not isinstance(meta[key], str):
             raise ValueError(f"{path}: invalid {key}")
-    for key in ("counts_only", "keep_junk", "pdfs", "interrupted"):
+    for key in ("counts_only", "keep_junk", "pdfs", "interrupted", "checked_repeated_pages", "exploratory"):
         if key in meta and not isinstance(meta[key], bool):
             raise ValueError(f"{path}: invalid {key}")
     if "limit" in meta and (type(meta["limit"]) is not int or meta["limit"] < 0):
@@ -223,8 +240,14 @@ def _run_oa(run, meta):
     return data
 
 
-def _screening(path):
+def _screening(path, *, project=False):
     form = _json(path, {})
+    members = form.get("members")
+    if project and members is not None:
+        if (not isinstance(members, list)
+                or not all(isinstance(m, str) and re.fullmatch(r"(?:runs|manual)/[^./][^/]*", m) for m in members)
+                or len(set(members)) != len(members)):
+            raise ValueError(f"{path}: members must be a list of distinct runs/<id> or manual/<id> entries")
     for key, default in PRISMA_TEMPLATE.items():
         value = form.get(key)
         if value is None:
@@ -247,11 +270,33 @@ def _int(v) -> int | None:
         return None
 
 
-def _screening_evidence(d):
+def _screening_sources(d):
+    name = Path(d["prisma_file"]).name
+    history = (d.get("project") or {}).get("history", ())
+    if any(e["action"] in ("screen-title", "screen-fulltext", "aggregate", "reconcile", "study")
+           for e in history):
+        return name + ", project.json"
+    return name
+
+
+def _screening_evidence(d, s=None):
     """Keep supplied figures intact on disk and flag contradictory stages in the draft."""
     observed = {} if d.get("screening_scoped") else d["prisma"]
     usable, conflicts = dict(observed), []
-    for field, bound in (("records_excluded", "records_screened"),
+    if d.get("project", {}) and d["project"].get("_history_error"):
+        return {}, []
+    if _review and d.get("project"):
+        if s is None:
+            s = stats(d)
+        usable, conflicts = _review.screening_evidence(d, s, observed)
+    if not usable:
+        return usable, conflicts
+    if s is None:
+        s = stats(d)
+    bounds = dict(usable, database_records_available=s["db_unique"])
+    for field, bound in (("records_screened", "database_records_available"),
+                         ("records_excluded", "records_screened"),
+                         ("records_excluded", "database_records_available"),
                          ("reports_not_retrieved", "reports_sought"),
                          ("reports_assessed", "reports_sought"),
                          ("other_not_retrieved", "other_sought"),
@@ -259,9 +304,9 @@ def _screening_evidence(d):
                          ("excluded_reasons", "reports_assessed"),
                          ("other_excluded_reasons", "other_assessed"),
                          ("studies_included", "reports_included")):
-        supplied = observed.get(field)
+        supplied = usable.get(field)
         value = sum(supplied.values()) if isinstance(supplied, dict) else supplied
-        maximum = observed.get(bound)
+        maximum = bounds.get(bound)
         if value is not None and maximum is not None and value > maximum:
             conflicts.append(f"{field}={value} > {bound}={maximum}")
             usable.pop(field, None)
@@ -272,6 +317,19 @@ def _screening_evidence(d):
                 conflicts.append(f"{assessed}={usable[assessed]} + {missing}={usable[missing]} "
                                  f"> {sought}={usable[sought]}")
                 usable.pop(assessed)
+    # Included reports combine both routes. A missing assessment on an active
+    # or unreadable route cannot be treated as zero.
+    assessments = []
+    if s["db_backends"] or s["db_unique"] is None:
+        assessments.append("reports_assessed")
+    if s["other_by"] or s["n_other"] is None:
+        assessments.append("other_assessed")
+    included = usable.get("reports_included")
+    if included is not None and assessments and all(usable.get(k) is not None for k in assessments):
+        if included > sum(usable[k] for k in assessments):
+            limit = " + ".join(f"{k}={usable[k]}" for k in assessments)
+            conflicts.append(f"reports_included={included} > {limit}")
+            usable.pop("reports_included")
     return usable, conflicts
 
 
@@ -296,6 +354,49 @@ def _history(outdir: Path) -> list | None:
     except (OSError, ValueError, csv.Error) as e:
         print(f"Historical comparisons unavailable for {path}: {e}", file=sys.stderr)
         return None
+
+
+def _archived_references(rows, omitted, replay_ids=()):
+    """Separate clearly blank normalized rows in older archives from sparse references."""
+    kept = []
+    for row in rows:
+        if row.get("occurrence_id") in replay_ids:
+            continue
+        if (any(str(row.get(k) or "").strip() for k in ("title", "doi", "year", "journal", "url", "abstract", "issn"))
+                or any(a.strip() for a in row.get("authors") or [])):
+            kept.append(row)
+        else:
+            omitted[row.get("block", ""), row.get("backend", "")] += 1
+    return kept
+
+
+def _check_archived_records(counts, errors, records, omitted, replays):
+    """Flag contradictory and empty older rows before applying block aliases."""
+    def add_issue(block, backend, kind, message):
+        error = errors.setdefault(block, {}).setdefault(backend, {})
+        error.setdefault("kind", kind)
+        error["message"] = " ".join(filter(None, [error.get("message"), message]))
+
+    zeros = {(block, backend) for block, calls in counts.items() for backend, hits in calls.items()
+             if hits == 0 and errors.get(block, {}).get(backend, {}).get("kind") != "count_mismatch"}
+    if zeros:
+        received = Counter((r.get("block"), r.get("backend")) for r in records)
+        received.update(omitted)
+        for block, backend in sorted(zeros):
+            rows = received[block, backend]
+            if rows:
+                add_issue(block, backend, "count_mismatch",
+                          f"Provider reported 0 hits despite archived retrievals (n = {rows}).")
+    for (block, backend), n in omitted.items():
+        add_issue(block, backend, "malformed", f"Archived rows with no bibliographic fields omitted (n = {n}).")
+    for (block, backend), message in replays.items():
+        add_issue(block, backend, "repeated_page", message)
+
+
+def _archived_replays(run, meta, records, junk):
+    if hasattr(_lib, "archived_replays"):
+        return _lib.archived_replays(run, meta, records, junk)
+    return set(), {}
 
 
 def load_run(run: Path) -> dict:
@@ -325,12 +426,23 @@ def load_run(run: Path) -> dict:
             raw.setdefault(f"{r['block']}_{r['backend']}", []).append(r)
         if uniq and not raw:
             raise ValueError(f"{run / 'records'}: missing raw records for the archived bibliography")
-        uniq = _project.merge(chain.from_iterable(raw.values()))
     else:
         for f in sorted((run / "records").glob("*.json")):
             raw[f.stem] = _json(f, [])
+            for row in raw[f.stem]:
+                row.setdefault("block", f.stem.rsplit("_", 1)[0])
+                row.setdefault("backend", f.stem.rsplit("_", 1)[-1])
         if raw and not (run / "all_records.json").exists():
             raise ValueError(f"{run}: missing all_records.json")
+    omitted = Counter()
+    replay_ids, replays = _archived_replays(run, meta, chain.from_iterable(raw.values()), junk)
+    raw = {stem: _archived_references(rows, omitted, replay_ids) for stem, rows in raw.items()}
+    junk = _archived_references(junk, omitted, replay_ids)
+    uniq = (_project.merge(chain.from_iterable(raw.values())) if _project
+            else _archived_references(uniq, Counter(), replay_ids))
+    _check_archived_records(counts, errors, chain(chain.from_iterable(raw.values()), junk), omitted, replays)
+    if replays:
+        state["status"] = "partial"
     log = (run / "run.log").read_text(encoding="utf-8", errors="replace") \
         if (run / "run.log").exists() else ""
     outdir = run.parent.parent
@@ -358,15 +470,14 @@ def load_run(run: Path) -> dict:
 def _import_batches(member, records):
     """Scope byte-identical exports to the same acquisition."""
     search_id = member.get("source", {}).get("search_id") or member["id"]
-    if "_records" not in member:
-        inputs = _project.manual_inputs(member)
-        if inputs and sum(item["n_records"] for item in inputs) == len(records):
-            batches, offset = [], 0
-            for item in inputs:
-                end = offset + item["n_records"]
-                batches.append(((search_id, item["sha256"], item["kind"]), records[offset:end]))
-                offset = end
-            return batches
+    inputs = member.get("verified_inputs", [])
+    if inputs and sum(item["n_records"] for item in inputs) == len(records):
+        batches, offset = [], 0
+        for item in inputs:
+            end = offset + item["n_records"]
+            batches.append(((search_id, item["sha256"], item["kind"]), records[offset:end]))
+            offset = end
+        return batches
     # Legacy files without corroborating evidence remain independent.
     return [(None, records)]
 
@@ -389,11 +500,33 @@ def _add_manual_rows(member, seen, raw, backends=None, blocks=None):
     return by_block
 
 
+def _import_count_issues(members):
+    """Compare observations and exported rows only within their linked search."""
+    observations, exports = defaultdict(dict), defaultdict(dict)
+    for member in members:
+        if member["kind"] == "manual" and member.get("method") == "database":
+            source = member["source"]
+            hits = source.get("reported_hits")
+            search = source.get("search_id") or member["id"]
+            if hits is not None:
+                observations[search][member["id"]] = hits
+            rows = source.get("n_records", member.get("n_records"))
+            if rows:
+                exports[search][member["id"]] = rows
+    issues = {}
+    for search, counts in observations.items():
+        conflict = len(set(counts.values())) > 1
+        rows = exports.get(search) if 0 in counts.values() else None
+        if conflict or rows:
+            issues[search] = {"counts": counts, "conflict": conflict, "rows": rows}
+    return issues
+
+
 def _manual_selection(d, backends=None, blocks=None):
     """Re-credit repeated exports and operator counts within the selected view."""
     raw = d["raw"]
     counts = {n: dict(c) for n, c in d["automated_counts"].items()}
-    seen, searches = set(), {}
+    seen, searches, issues = set(), {}, {}
     for m in d["members"]:
         if m["kind"] != "manual" or "manifest" in m.get("damage", {}):
             continue
@@ -411,21 +544,18 @@ def _manual_selection(d, backends=None, blocks=None):
         block = d["project"]["block_aliases"].get(block, block)
         if backends and backend not in backends:
             continue
+        search = src.get("search_id") or m["id"]
+        value = src.get("reported_hits")
+        issue = d["search_count_issues"].get(search)
         if blocks and block not in blocks:
             # Records may carry their own block labels inside a larger export.
             m["identified_by_block"] = dict.fromkeys(by_block)
-            continue
-        search = src.get("search_id") or m["id"]
-        value = src.get("reported_hits")
-        if search in searches:
-            previous = searches[search][2]
-            if value is None:
-                continue
-            if previous is not None and value != previous:
-                raise ValueError(f"{m['path'] / 'source.json'}: inconsistent reported_hits for {search}")
-            if previous is not None:
-                continue
-        searches[search] = (m, block, value)
+        elif issue and issue["conflict"]:
+            m["identified_by_block"][block] = None
+        elif search not in searches or (searches[search][2] is None and value is not None):
+            searches[search] = (m, block, value)
+        if issue and (not blocks or block in blocks or by_block):
+            issues[search] = issue
 
     for m, block, value in searches.values():
         m["identified_by_block"][block] = value
@@ -441,6 +571,7 @@ def _manual_selection(d, backends=None, blocks=None):
                 manual_known[block][backend] += value
             totals[backend] = None if value is None or previous is None else previous + value
     d["manual_known_counts"] = manual_known
+    d["visible_count_issues"] = issues
     d["counts"] = counts
 
 
@@ -460,24 +591,143 @@ def _extra_members(files, reserved=()):
             suffix += 1
             ident = f"{path.stem} ({suffix})"
         used.add(ident)
-        recs = _project.parse_records(path)
+        content, kind, recs = _project._parse_input(path, "auto")
         _project.tag_occurrences(recs, ident + "/" + str(path))
         for r in recs:
             r.update(block=r.get("block") or "MANUAL", backend="manual:" + ident,
                      member=ident, member_date=date)
         yield {"id": ident, "kind": "manual", "path": path, "date": date,
                "label": "given on the command line (not stored)", "method": "other",
-               "source": {"origin": str(path), "method": "other"}, "_records": recs}
+               "source": {"origin": str(path), "method": "other"}, "_records": recs,
+               "_input_bytes": content, "_input_kind": kind}
 
 
 def _project_unique(records, provenance):
     """Merge the selected copies, then attach their archived discovery evidence."""
-    unique = _project.merge(records)
+    unique = _project.merge(records, record_key=_key)
     for r in unique:
-        evidence = provenance[_project.rec_key(r)]
+        evidence = provenance[_key(r)]
         r["found_by"] = list(evidence["found_by"])
         r["first_seen"] = evidence["first_seen"]
     return unique
+
+
+def _retry_families(archive):
+    """Accept a link only when the child and each archived ancestor describe the same search."""
+    roots = {}
+    for m in archive:
+        if m["kind"] != "run":
+            continue
+        meta = m["meta"]
+        ident = m["id"]
+        if "retry_of" not in meta and meta.get("search_id", ident) == ident:
+            continue
+        try:
+            run = m["path"]
+            files = ("meta.json", "state.json", "backends.json", "queries.json")
+            if run.is_symlink() or any((run / name).is_symlink() for name in files):
+                raise ValueError("linked archive evidence")
+            if (not _lib or not hasattr(_lib, "retry_lineage") or not meta.get("retry_of")
+                    or meta.get("run_id") != ident or meta.get("archive_version") != 2):
+                raise ValueError("invalid or unsupported retry metadata")
+            _validate_meta(run, meta)
+            queries = _run_map(run, "queries", True)
+            definitions = _json(run / "backends.json", {}, required=True)
+            if (set(meta.get("blocks", ())) != set(queries) or not queries or not definitions
+                    or set(meta.get("backends", ())) != set(definitions)
+                    or any(set(calls) != set(definitions) for calls in queries.values())):
+                raise ValueError("inconsistent block or provider selection")
+            root, pilot = _lib.retry_lineage(run.parent, meta["retry_of"], queries=queries,
+                                            definitions=definitions, settings=_lib.retry_settings(meta))
+            if root != meta.get("search_id") or pilot != m.get("exploratory", False):
+                raise ValueError("inconsistent search ID or exploratory designation")
+            roots[ident] = roots[root] = root
+            m["retry_root"] = root
+        except (ValueError, OSError) as error:
+            m["retry_error"] = str(error)
+    if roots:
+        # Wall-clock timestamps only resolve seconds. Within a tie a verified
+        # child necessarily follows its parent, whatever their random UUIDs.
+        parents = {m["id"]: m["meta"]["retry_of"] for m in archive if m.get("retry_root")}
+        def retry_depth(member):
+            ident = member["id"]
+            depth = 0
+            while member["kind"] == "run" and ident in parents:
+                ident = parents[ident]
+                depth += 1
+            return depth
+        archive.sort(key=lambda m: (m["date"], retry_depth(m)))
+    return roots
+
+
+def _link_attempt_rows(calls):
+    """Give corroborated copies in different attempts a shared retrieval identity.
+
+    The ordinal is within one identified provider record in one attempt. It keeps
+    genuine duplicate rows without relying on result positions across attempts.
+    """
+    conflicts = {}
+    for call, observations in calls.items():
+        native_ids, dois = defaultdict(set), defaultdict(set)
+        entries = []
+        for row, member in observations:
+            native = row.get("provider_record_id")
+            if not isinstance(native, str) or "[redacted]" in native.casefold():
+                native = ""
+            native = native.strip()
+            key = _project.rec_key(row)
+            reliable = key and not key.startswith("occurrence:") and "[redacted]" not in key
+            if native and reliable:
+                native_ids[key].add(native)
+                if row.get("doi"):
+                    dois[native].add(key)
+            entries.append((row, member, native, key, reliable))
+        ranks, slots = Counter(), defaultdict(list)
+        for row, member, native, key, reliable in entries:
+            candidates = native_ids.get(key, ())
+            if not native and reliable and len(candidates) == 1:
+                native = next(iter(candidates))
+            if native and len(dois[native]) > 1:
+                conflicts[call, native] = sorted(dois[native])
+                # A reused provider ID cannot resolve which distinct work a
+                # DOI-less copy describes. Keep such occurrences independent.
+                if not row.get("doi") or not reliable:
+                    continue
+                identity = ("native+doi", native, key)
+            elif native:
+                identity = ("native", native)
+            elif reliable and not candidates:
+                identity = ("reference", key)
+            else:
+                continue
+            index = (member["id"], identity)
+            slot = (call, identity, ranks[index])
+            ranks[index] += 1
+            slots[slot].append((row, key))
+        for slot, copies in slots.items():
+            if len(copies) < 2:
+                continue
+            # Prefer a DOI, then a corroborated byline, then the first occurrence.
+            canonical = min((key for _, key in copies),
+                            key=lambda k: (k.startswith("occurrence:"), k.startswith("bibliography:")))
+            for row, _ in copies:
+                row["_retry_slot"] = slot
+                row["_retry_reference"] = canonical
+    return conflicts
+
+
+def _note_discovery(provenance, row, member, order, duplicate_map):
+    key = _key(row)
+    if key in duplicate_map:
+        key = row["_review_reference"] = duplicate_map[key]
+    if not key:
+        return
+    evidence = provenance.setdefault(key, {"found_by": {}})
+    if "first_order" not in evidence or order < evidence["first_order"]:
+        evidence.update(first_order=order, first_seen=member["date"], first_member=(member["kind"], member["id"]))
+    tags = row.get("found_by") or [f"{row.get('backend', '?')}@{member['id']}"]
+    for tag in tags:
+        evidence["found_by"][tag] = min(order, evidence["found_by"].get(tag, order))
 
 
 def _draft_read(member, section, read, fallback, *args, **kwargs):
@@ -502,26 +752,96 @@ def _missing_records(member, blocks=None, backends=None):
                                  for block, backend in pairs))
 
 
+def _member_population(m, aliases):
+    unreadable_stems = []
+    replays = {}
+    if "_records" in m:
+        recs = m["_records"]
+    else:
+        problems = []
+        recs = _draft_read(m, "records", _project.member_records, [], m,
+                           aliases if m["kind"] == "manual" else None, problems=problems)
+        if problems:
+            issues = m.setdefault("damage", {}).setdefault("records", [])
+            whole_member = bool(issues)
+            issues.extend(dict.fromkeys(msg for msg, _ in problems))
+            if not whole_member:
+                unreadable_stems = [stem for _, stem in problems]
+    dropped = (_draft_read(m, "junk", _run_junk, [], m["path"], m["meta"])
+               if m["kind"] == "run" else [])
+    omitted = Counter()
+    if m["kind"] == "run":
+        replay_ids, replays = _archived_replays(m["path"], m["meta"], recs, dropped)
+        recs = _archived_references(recs, omitted, replay_ids)
+        dropped = _archived_references(dropped, omitted, replay_ids)
+    for r in chain(recs, dropped):
+        r.pop("_retry_slot", None)
+        r.pop("_retry_reference", None)
+        r.pop("_review_reference", None)
+    return recs, dropped, omitted, replays, unreadable_stems
+
+
+def _retry_review_context(archive, retry_roots, project):
+    """Resolve linked identities against the archive before applying a member filter."""
+    attempt_rows = defaultdict(list)
+    aliases = project["block_aliases"]
+    populations = {}
+    for m in archive:
+        if m["kind"] == "run" and m["id"] in retry_roots:
+            population = _member_population(m, aliases)
+            populations[m["path"]] = population
+            for row in chain(population[0], population[1]):
+                call = (retry_roots[m["id"]], row.get("block"), row.get("backend"))
+                attempt_rows[call].append((row, m))
+    identity_conflicts = _link_attempt_rows(attempt_rows)
+    review_rows = [row for rows in attempt_rows.values() for row, _ in rows]
+    old_keys = {_project.rec_key(row) for row in review_rows
+                if row.get("_retry_reference") and row["_retry_reference"] != _project.rec_key(row)}
+    if old_keys:
+        # A byline enriched in a retry may already describe a different native
+        # record elsewhere in the project, even outside the report's member filter.
+        for m in archive:
+            if m["path"] in populations or m.get("damage", {}).get("manifest"):
+                continue
+            population = _member_population(m, aliases)
+            populations[m["path"]] = population
+            review_rows.extend(row for row in chain(population[0], population[1])
+                               if row.get("provider_record_id") or _project.rec_key(row) in old_keys)
+    duplicate_map, retry_aliases, ambiguous_keys = _review.retry_review_map(project, review_rows) if _review else ({}, {}, {})
+    retry_record_keys = {row["occurrence_id"]: row["_retry_reference"] for row in review_rows
+                         if row.get("_retry_reference") and row["_retry_reference"] != _project.rec_key(row)}
+    context = {"review_mapping": duplicate_map, "retry_aliases": retry_aliases,
+               "ambiguous_retry_keys": ambiguous_keys, "retry_record_keys": retry_record_keys}
+    return populations, identity_conflicts, context
+
+
 def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = False,
-                 sources: str = "all", extra_records: list | None = None) -> dict:
+                 sources: str = "all", extra_records: list | None = None, *, member_refs=None) -> dict:
     """Merge every member of a research directory into the same shape
     load_run() returns, plus project/members provenance."""
     if not _project:
         raise RuntimeError("project.py is needed for --project")
     outdir = Path(outdir)
-    p = _project.load_project(outdir)
+    p = _project.load_project(outdir, allow_damaged_history=True)
     # An exclusion or narrower report view changes retrievals, but an archived
     # occurrence still establishes when the project first encountered a paper.
     archive = _project.members(outdir, dict(p, exclude=[]), draft=True)
     if until:
         archive = [m for m in archive if m["date"][:10] <= until]
+    retry_roots = _retry_families(archive)
     ms = [m for m in archive if m["id"] not in p["exclude"]]
+    included = [m for m in ms if not m.get("exploratory")]
     if sources != "all":
         ms = [m for m in ms if m["kind"] == ("run" if sources == "auto" else "manual")]
     if since:
         ms = [m for m in ms if m["date"][:10] >= since or (not m["date"] and m.get("damage"))]
+    exploratory = [m["path"].relative_to(outdir).as_posix() for m in ms if m.get("exploratory")]
+    ms = [m for m in ms if not m.get("exploratory")]
     if latest and ms:
         ms = [m for m in ms[:-1] if not m["date"] and m.get("damage")] + ms[-1:]
+    if member_refs is not None:
+        wanted = set(member_refs)
+        ms = [m for m in ms if m["path"].relative_to(outdir).as_posix() in wanted]
     for extra in _extra_members(extra_records, (m["id"] for m in archive)):
         date = extra["date"]
         if (since and date[:10] < since) or (until and date[:10] > until):
@@ -531,42 +851,37 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
     aliases = p["block_aliases"]
     raw, junk, counts, queries, blocks = {}, [], defaultdict(dict), {}, {}
     failed_calls, known_counts = [], defaultdict(Counter)
+    observations = defaultdict(dict)
+    earlier_hits = defaultdict(dict)
+    formal_paths = {m["path"] for m in included}
+    retry_conflicts = {}
+    order = {m["path"]: index for index, m in enumerate(archive)}
     backends, cfg = [], {}
     limit, keep_junk, pdfs = 0, False, False
     selected_paths = {m["path"] for m in ms}
     provenance = {}
+    populations, identity_conflicts, review_context = _retry_review_context(archive, retry_roots, p)
+    duplicate_map = review_context["review_mapping"]
     for m in archive:
-        unreadable_stems = []
         if m.get("damage", {}).get("manifest"):
             # Its scope or finalization cannot be verified. The file diagnostic
             # and member identity still belong in a draft.
             m.update(counts={}, batches=[])
             continue
-        if "_records" in m:
-            recs = m["_records"]
+        if m["path"] in populations:
+            recs, dropped, omitted, replays, unreadable_stems = populations.pop(m["path"])
         else:
-            problems = []
-            recs = _draft_read(m, "records", _project.member_records, [], m, aliases, problems=problems)
-            if problems:
-                issues = m.setdefault("damage", {}).setdefault("records", [])
-                whole_member = bool(issues)
-                issues.extend(dict.fromkeys(msg for msg, _ in problems))
-                if not whole_member:
-                    unreadable_stems = [stem for _, stem in problems]
-        dropped = (_draft_read(m, "junk", _run_junk, [], m["path"], m["meta"])
-                   if m["kind"] == "run" else [])
-        for r in chain(recs, dropped):
-            key = _project.rec_key(r)
-            if not key:
-                continue
-            evidence = provenance.get(key)
-            if evidence is None:
-                evidence = {"first_seen": m["date"], "first_member": (m["kind"], m["id"]),
-                            "found_by": {}}
-                provenance[key] = evidence
-            tags = r.get("found_by") or [f"{r.get('backend', '?')}@{m['id']}"]
-            evidence["found_by"].update(dict.fromkeys(tags))
+            recs, dropped, omitted, replays, unreadable_stems = _member_population(m, aliases)
+        for row in chain(recs, dropped):
+            _note_discovery(provenance, row, m, order[m["path"]], duplicate_map)
+        m["n_records"] = len(recs)
         if m["path"] not in selected_paths:
+            if m["kind"] == "run" and m["id"] in retry_roots and m["path"] in formal_paths:
+                run_counts = _draft_read(m, "counts", _run_map, {}, m["path"], "counts",
+                                         m["meta"].get("archive_version") == 2)
+                for original, calls in run_counts.items():
+                    for backend, hits in calls.items():
+                        earlier_hits[retry_roots[m["id"]], original, backend][m["id"]] = _int(hits)
             continue
         if m["kind"] == "manual":
             backend = _manual_backend(m)
@@ -579,9 +894,6 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
                 name = m["source"].get("block") or "MANUAL"
                 blocks.setdefault(aliases.get(name, name), {})
             continue
-        m["n_records"] = len(recs)
-        for r in recs:
-            raw.setdefault(f"{m['id']}/{r.get('block', '')}_{r.get('backend', '')}", []).append(r)
         meta = m.get("meta", {})
         try:
             _validate_meta(m["path"], meta)
@@ -614,7 +926,11 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
             else:
                 m["damaged_pairs"] = affected
         run_errors = _draft_read(m, "errors", _run_map, {}, m["path"], "errors", modern)
-        m["state"] = _json(m["path"] / "state.json", {}).get("status")
+        _check_archived_records(run_counts, run_errors, chain(recs, dropped), omitted, replays)
+        for r in recs:
+            r["block"] = aliases.get(r["block"], r["block"])
+            raw.setdefault(f"{m['id']}/{r['block']}_{r.get('backend', '')}", []).append(r)
+        m["state"] = "partial" if replays else _json(m["path"] / "state.json", {}).get("status")
         m["oa"] = _draft_read(m, "oa", _run_oa, {}, m["path"], meta)
         declared = meta.get("backends") or sorted({b for c in run_counts.values() for b in c})
         for b in declared:                 # pre-3.1 runs have no meta.json: infer from counts
@@ -629,11 +945,11 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
                 e = run_errors.get(original, {}).get(b)
                 if _int(v) is None or e is not None:
                     failed_calls.append((m["id"], n, b, e or {}))
-                if _int(v) is not None:
-                    known_counts[n][b] += v
-                for totals in (counts[n], m["counts"].setdefault(n, {})):
-                    previous = totals.get(b, 0)
-                    totals[b] = "ERR" if _int(v) is None or previous == "ERR" else previous + v
+                search = retry_roots.get(m["id"], m["id"])
+                observations[search, original, b][m["id"]] = _int(v)
+                totals = m["counts"].setdefault(n, {})
+                previous = totals.get(b, 0)
+                totals[b] = "ERR" if _int(v) is None or previous == "ERR" else previous + v
         m["queries"] = _draft_read(m, "queries", _run_map, {}, m["path"], "queries", modern)
         for n, q in m["queries"].items():
             queries[aliases.get(n, n)] = q          # latest run wins (members are sorted)
@@ -643,6 +959,21 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
             r["member"] = m["id"]
             r["block"] = aliases.get(r.get("block"), r.get("block"))
             junk.append(r)
+    for evidence in provenance.values():
+        evidence["found_by"] = dict.fromkeys(sorted(evidence["found_by"], key=evidence["found_by"].get))
+        del evidence["first_order"]
+    for (search, original, b), values in observations.items():
+        n = aliases.get(original, original)
+        historical = {**earlier_hits.get((search, original, b), {}), **values}
+        if len({v for v in historical.values() if v is not None}) > 1:
+            retry_conflicts[search, original, b] = historical
+            value = None
+        else:
+            value = next((v for v in values.values() if v is not None), None)
+        if value is not None:
+            known_counts[n][b] += value
+        previous = counts[n].get(b, 0)
+        counts[n][b] = "ERR" if value is None or previous == "ERR" else previous + value
     # An unread earlier record can invalidate a discovery date, even if the
     # member is excluded. A verified occurrence predating the damage stays known.
     identity_fields = {"records", "junk", "manifest"}
@@ -668,8 +999,8 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
     meta = {"version": VERSION, "stamp": "project", "blocks": block_names, "backends": backends,
             "started": (f"{min(dates)} to {max(dates)}" if dates else "n/a"),
             "limit": limit, "counts_only": bool(modes) and all(co is True for co, _ in modes),
-            "mixed_modes": len(modes) > 1, "manual_only": all(m["kind"] == "manual" for m in ms),
-            "unknown_mode": any({"manifest", "configuration"}.intersection(m.get("damage", {}))
+            "mixed_modes": len(modes) > 1, "manual_only": bool(ms) and all(m["kind"] == "manual" for m in ms),
+            "unknown_mode": not ms or any({"manifest", "configuration"}.intersection(m.get("damage", {}))
                                 for m in ms if m["kind"] == "run"),
             "keep_junk": keep_junk, "pdfs": pdfs,
             "interrupted": False, "backend_config": cfg, "query_file": "per run",
@@ -678,27 +1009,47 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
     for member, block, backend, error in failed_calls:
         errors[block][backend] = dict(error, member=member)
     project_files = {"id": p["name"]}
-    screening = _draft_read(project_files, "screening", _screening, {}, outdir / "screening.json")
+    screening = _draft_read(project_files, "screening", _screening, {}, outdir / "screening.json", project=True)
+    screening_members = None if any("_records" in m for m in ms) else sorted(
+        m["path"].relative_to(outdir).as_posix() for m in ms)
+    if "members" in screening:
+        confirmed = screening["members"]
+        screening_scoped = confirmed is None or sorted(confirmed) != screening_members
+    else:
+        # Older forms describe the unrestricted project and carry no evidence of a narrower selection.
+        screening_scoped = bool(since or until or latest or sources != "all" or extra_records or p["exclude"]
+                                or exploratory or (member_refs is not None and len(ms) != len(included)))
     journals = _draft_read(project_files, "metrics", _journals.load_store, {}, outdir) if _journals else {}
     if project_files.get("damage"):
         damaged.append(project_files)
     data = {"run": outdir, "stamp": p["name"], "meta": meta, "automated_counts": dict(counts),
             "failed_calls": failed_calls, "known_counts": known_counts, "errors": dict(errors),
+            "retry_conflicts": retry_conflicts, "retry_identity_conflicts": identity_conflicts,
             "queries": queries, "blocks": blocks, "block_names": block_names,
             "backends": backends, "raw": raw, "junk": junk,
             "prisma": screening, "log": "",
             "history": _history(outdir), "project": p, "members": ms,
-            "provenance": provenance, "screening_scoped": bool(since or until or latest or sources != "all"
-                                                                 or extra_records or p["exclude"]),
+            "exploratory_members": exploratory,
+            **review_context,
+            "provenance": provenance, "screening_scoped": screening_scoped, "screening_members": screening_members,
             "journals": journals, "metric_errors": project_files.get("damage", {}).get("metrics", []),
             "prisma_file": outdir / "screening.json", "outdir": outdir,
             "filters": {k: v for k, v in (("since", since), ("until", until),
                                           ("latest", latest), ("sources", sources)) if v}}
     data["damaged_members"] = damaged
+    # A display filter cannot reconcile a discrepancy about the same search.
+    data["search_count_issues"] = _import_count_issues(included)
     data["incomplete_records"] = any(_missing_records(m) or "junk" in m.get("damage", {}) for m in ms)
     data["incomplete_counts"] = any({"counts", "manifest"}.intersection(m.get("damage", {})) for m in ms)
     _manual_selection(data)
     data["unique"] = _project_unique(chain.from_iterable(raw.values()), provenance)
+    if since or until or latest or sources != "all" or extra_records or member_refs is not None:
+        # Compute context against the formal project population, including records
+        # outside this report's window, only when a screening tally could exist.
+        data["project_exclusions"] = None
+        if screening.get("records_excluded") is not None or p.get("history"):
+            full = load_project(outdir)
+            data["project_exclusions"] = _screening_evidence(full)[0].get("records_excluded")
     return data
 
 
@@ -709,7 +1060,9 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
 def _report_defaults(d: dict) -> dict:
     proj = d.get("project")
     if proj is None and _project and d.get("outdir"):
-        proj = _project.load_project(Path(d["outdir"]))
+        if "project_settings" not in d:
+            d["project_settings"] = _project.load_project(Path(d["outdir"]), allow_damaged_history=True)
+        proj = d["project_settings"]
     return (proj or {}).get("defaults") or {}
 
 
@@ -717,12 +1070,52 @@ def _report_metric(d: dict, metric: str | None) -> str:
     return metric or d["filters"].get("metric") or _report_defaults(d).get("metric") or "openalex_2yr"
 
 
+def _journal_index(d):
+    if "_jidx" not in d:
+        d["_jidx"] = _journals.report_index(d.get("journals") or {}, d["unique"])
+    return d["_jidx"]
+
+
 def _metric_of(d: dict, r: dict, metric: str):
     if not d.get("journals") or not _journals:
         return None, None
-    if "_jidx" not in d:
-        d["_jidx"] = _journals.alias_index(d["journals"])
-    return _journals.metric_value(_journals.lookup(d["journals"], r, d["_jidx"]), metric)
+    return _journals.metric_value(_journals.lookup(d["journals"], r, _journal_index(d)), metric)
+
+
+def _venue_groups(d):
+    """Count unique papers by venue and keep each count with its metric entry."""
+    counts = Counter()
+    details = {}
+    store = d.get("journals") or {}
+    idx = _journal_index(d) if _journals else None
+    for record in d["unique"]:
+        name = (record.get("journal") or "").strip()
+        issn = (record.get("issn") or "").strip()
+        if _journals:
+            issn = _journals.norm_issn(issn)
+        if not (name or issn):
+            continue
+        entry = _journals.lookup(store, record, idx) if _journals else None
+        if entry:
+            key = id(entry)
+            name = entry.get("name") or name
+            if entry.get("issn"):
+                issn = entry["issn"][0]
+        else:
+            key = ("issn", issn) if issn else ("name", name.casefold())
+        counts[key] += 1
+        if key not in details or (issn and not details[key][1]):
+            details[key] = (name or issn, issn, entry)
+
+    normalize = _journals.norm_name if _journals else str.casefold
+    names = Counter(normalize(name) for name, _, _ in details.values())
+    rows = []
+    for key, count in counts.most_common():
+        name, issn, entry = details[key]
+        if issn and names[normalize(name)] > 1:
+            name = f"{name} (ISSN {issn})"
+        rows.append((name, count, entry))
+    return rows
 
 
 def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=None,
@@ -731,6 +1124,12 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
     """Restrict d['unique'] and d['raw'] in place; records the filters used."""
     f = d["filters"]
     project = bool(d.get("project"))
+    if _journals:
+        # A filter must not make a previously ambiguous title look unambiguous.
+        _journal_index(d)
+    if min_citations is not None:
+        # A threshold can hide every affected record. Keep the source warning visible.
+        _negative_citations(d)
     if min_metric is not None:
         if d.get("metric_errors"):
             raise ValueError("; ".join(d["metric_errors"]))
@@ -747,7 +1146,7 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
             return False
         if year_to and (y is None or y > year_to):
             return False
-        if min_citations and (r.get("cited_by") or 0) < min_citations:
+        if min_citations is not None and (r.get("cited_by") is None or r["cited_by"] < min_citations):
             return False
         if oa_only and not r.get("is_oa"):
             return False
@@ -766,8 +1165,12 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
     narrowed = bool(backends or blocks or year_from or year_to or min_citations is not None
                     or oa_only or min_metric is not None or diff)
     if narrowed:
+        if project and "project_exclusions" not in d:
+            d["project_exclusions"] = _screening_evidence(d)[0].get("records_excluded")
         d.pop("_findings", None)
         d["screening_scoped"] = True
+        if project:
+            d["screening_members"] = None
     if backends or blocks:
         if project:
             d["record_selection"] = (blocks, backends)
@@ -807,7 +1210,7 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
                                (not until or r["first_seen"][:10] <= until))]
             else:
                 first = _first_in_selection(d)
-                d["unique"] = [r for r in d["unique"] if _project.rec_key(r) in first]
+                d["unique"] = [r for r in d["unique"] if _key(r) in first]
     d["raw"] = {k: v for k, v in d["raw"].items() if v}
     if backends:
         d["backends"] = [b for b in d["backends"] if b in backends]
@@ -817,7 +1220,7 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
         f["blocks"] = " ".join(blocks)
     for k, v in (("year_from", year_from), ("year_to", year_to), ("min_citations", min_citations),
                  ("oa_only", oa_only), ("diff", diff)):
-        if v:
+        if v or (k == "min_citations" and v is not None):
             f[k] = v
     return d
 
@@ -828,7 +1231,7 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
 
 def _key(r: dict):
     if _project:
-        return _project.rec_key(r)
+        return r.get("_review_reference") or r.get("_retry_reference") or _project.rec_key(r)
     return (r.get("doi") or "").lower() or r.get("occurrence_id") or id(r)
 
 
@@ -840,7 +1243,7 @@ def _first_in_selection(d):
     """Selected records that can be credited to the project member that first found them."""
     first = {}
     for r in chain.from_iterable(d["raw"].values()):
-        key = _project.rec_key(r)
+        key = _key(r)
         member = _occurrence_member(r)
         if key and d["provenance"][key]["first_member"] == member:
             first[key] = member
@@ -881,6 +1284,19 @@ def _acquisitions(d):
                         yield member["id"], block, backend, call
 
 
+def _retrieval_rows(d):
+    """Credit each matched row once among the selected attempts, preferring a retained copy."""
+    seen = set()
+    for rows, retained in ((chain.from_iterable(d["raw"].values()), True), (d["junk"], False)):
+        for record in rows:
+            slot = record.get("_retry_slot") if d.get("project") else None
+            if slot is not None:
+                if slot in seen:
+                    continue
+                seen.add(slot)
+            yield record, retained
+
+
 def stats(d: dict) -> dict:
     """Numbers every section and the PRISMA flow draw from."""
     counts, backends, blocks = d["counts"], d["backends"], d["block_names"]
@@ -889,15 +1305,27 @@ def stats(d: dict) -> dict:
     errors = [(n, b) for _, n, b, _ in _failed_calls(d)]
     retrieved = {b: 0 for b in backends}
     retrieved_block = defaultdict(int)
-    for stem, recs in d["raw"].items():
-        for r in recs:
-            b = r.get("backend") or stem.rsplit("_", 1)[-1]
+    junk_by, junk_pair, junk_venues = Counter(), Counter(), Counter()
+    other_members = {("manual", m["id"]) for m in d.get("members", [])
+                     if m["kind"] == "manual" and m.get("method") != "database"}
+    db_keys, other_keys = set(), set()
+    db_count = other_count = 0
+    for r, retained in _retrieval_rows(d):
+        b, n = r.get("backend", "?"), r.get("block", "?")
+        retrieved_block[n] += 1
+        if retained:
             retrieved[b] = retrieved.get(b, 0) + 1
-            retrieved_block[r.get("block") or stem.rsplit("_", 1)[0]] += 1
-    for r in d["junk"]:
-        retrieved_block[r.get("block", "?")] += 1
-    junk_by = Counter(r.get("backend", "?") for r in d["junk"])
-    junk_pair = Counter((r.get("block", "?"), r.get("backend", "?")) for r in d["junk"])
+            if _occurrence_member(r) in other_members:
+                other_keys.add(_key(r))
+                other_count += 1
+            else:
+                db_keys.add(_key(r))
+                db_count += 1
+        else:
+            junk_by[b] += 1
+            junk_pair[n, b] += 1
+            junk_venues[(r.get("journal") or "?").split("(")[0].strip()] += 1
+    n_junk = sum(junk_by.values())
     n_fetched = sum(retrieved.values())
     uniq = d["unique"]
     n_unique = len(d.get("retrieved_unique", uniq))
@@ -910,7 +1338,7 @@ def stats(d: dict) -> dict:
         if len(bs) == 1:
             exclusive[next(iter(bs))] += 1
     years = Counter(r.get("year") for r in uniq if r.get("year"))
-    journals = Counter(r.get("journal") for r in uniq if r.get("journal"))
+    venues = _venue_groups(d)
     authors = Counter(a for r in uniq for a in (r.get("authors") or []))
     oa = [r for r in uniq if "is_oa" in r]
     n_oa = sum(1 for r in oa if r.get("is_oa"))
@@ -944,28 +1372,18 @@ def stats(d: dict) -> dict:
                 db_identified[b] -= n
             manual_other.add(b)
     db_backends = [b for b in backends if b not in manual_other or b in manual_db]
-    other_members = {("manual", m["id"]) for m in d.get("members", [])
-                     if m["kind"] == "manual" and m.get("method") != "database"}
-    db_keys, other_keys = set(), set()
-    db_count = other_count = 0
-    for record in chain.from_iterable(d["raw"].values()):
-        if _occurrence_member(record) in other_members:
-            other_keys.add(_key(record))
-            other_count += 1
-        else:
-            db_keys.add(_key(record))
-            db_count += 1
-    result = {"n_retrieved": n_fetched + len(d["junk"]), "identified": identified, "db_identified": db_identified,
+    result = {"n_retrieved": n_fetched + n_junk, "identified": identified, "db_identified": db_identified,
             "db_duplicates": db_count - len(db_keys), "db_unique": len(db_keys),
             "other_duplicates": other_count - len(other_keys), "cross_route": len(other_keys & db_keys),
             "other_only": len(other_keys - db_keys),
             "n_identified": _hit_sum(db_identified[b] for b in db_backends),
             "db_backends": db_backends, "other_by": other_by, "n_other": sum(other_by.values()),
             "retrieved": retrieved, "retrieved_block": dict(retrieved_block),
-            "n_fetched": n_fetched, "junk_by": junk_by, "n_junk": len(d["junk"]),
+            "n_fetched": n_fetched, "junk_by": junk_by, "junk_venues": junk_venues, "n_junk": n_junk,
             "n_unique": n_unique, "n_dupes": max(n_fetched - n_unique, 0),
             "errors": errors, "found_by": found_by, "exclusive": exclusive,
-            "years": years, "journals": journals, "authors": authors,
+            "years": years, "journals": Counter({name: count for name, count, _ in venues}),
+            "venues": venues, "authors": authors,
             "oa_checked": len(oa), "n_oa": n_oa, "capped": capped, "acquisitions": acquisitions}
     # The record and per-source lists describe verified evidence. A complete
     # population total requires evidence from every selected member of that route.
@@ -986,11 +1404,15 @@ def stats(d: dict) -> dict:
             result["other_duplicates"] = result["n_other"] = None
             if m["method"] in other_by:
                 other_by[m["method"]] = None
+    if (d.get("project") or {}).get("_history_error"):
+        for field in ("n_unique", "n_dupes", "db_duplicates", "db_unique", "other_duplicates",
+                      "cross_route", "other_only"):
+            result[field] = None
     return result
 
 
 def prisma_numbers(d: dict, s: dict) -> dict:
-    p, _ = _screening_evidence(d)
+    p, _ = _screening_evidence(d, s)
     g = lambda k: _int(p.get(k))  # noqa: E731
     return {
         "identified_by": {b: s["db_identified"][b] for b in s["db_backends"]},
@@ -1021,12 +1443,13 @@ def suggest(d: dict, s: dict, lang: str = "en") -> list[str]:
     _ = _i18n.translator(lang)
     out = []
     counts, blocks, backends, meta = d["counts"], d["block_names"], d["backends"], d["meta"]
-    if s["errors"]:
-        bad = sorted({b for _, b in s["errors"]})
+    failed = [b for _, _, b, e in _failed_calls(d) if e.get("kind") not in ("count_mismatch", "repeated_page")]
+    if failed:
+        bad = sorted(set(failed))
         out.append(_("{n} backend call(s) failed ({bad}); Diagnostics above says why for each. "
                      "Rerun those with `--backends {flags}` or exclude them with `--skip` so the "
                      "counts table is complete.",
-                     n=len(s["errors"]), bad=", ".join(bad), flags=" ".join(bad)))
+                     n=len(failed), bad=", ".join(bad), flags=" ".join(bad)))
     for n in blocks:
         vals = {b: _int(v) for b, v in counts.get(n, {}).items()
                 if _int(v) is not None and not b.startswith("manual:")}
@@ -1079,7 +1502,8 @@ def suggest(d: dict, s: dict, lang: str = "en") -> list[str]:
     if d["unique"] and not s["oa_checked"] and not meta.get("pdfs"):
         out.append(_("Open-access status was not looked up; rerun with `--pdfs` (optionally "
                      "`--pdf-blocks`) to collect legal OA PDF links via Unpaywall."))
-    if d["unique"] and not d.get("screening_scoped") and d["prisma"].get("records_screened") is None:
+    if (d["unique"] and not d.get("screening_scoped")
+            and _screening_evidence(d, s)[0].get("records_screened") is None):
         out.append(_("The PRISMA flow's manual stages are empty: fill in {file} (screened / "
                      "excluded / assessed / included) and rerun report.py to complete the "
                      "diagram.", file=Path(d["prisma_file"]).name))
@@ -1090,6 +1514,8 @@ def suggest(d: dict, s: dict, lang: str = "en") -> list[str]:
     dup = []
     for i, a in enumerate(runs):
         for b in runs[i + 1:]:
+            if a.get("retry_root", a["id"]) == b.get("retry_root", b["id"]):
+                continue
             same = [n for n in a["queries"] if n in b["queries"] and a["queries"][n] == b["queries"][n]]
             if same and len(same) == len(a["queries"]):
                 dup.append((a["id"], b["id"]))
@@ -1153,14 +1579,69 @@ def _vocab_blocks(d: dict) -> set:
     return {f["block"] for f in _findings(d) if f["kind"] == "vocabulary"}
 
 
-def diagnostics(d: dict, lang: str = "en") -> list[str]:
+def _negative_citations(d):
+    if "negative_citations" not in d:
+        rows = chain(chain.from_iterable(d.get("raw", {}).values()), d.get("junk", []))
+        d["negative_citations"] = Counter((r.get("member") or d["stamp"], r.get("block"), r.get("backend"))
+                                          for r in rows if "reported_cited_by" in r)
+    return d["negative_citations"]
+
+
+def _citation_calls(member):
+    # A draft can retain a damaged member's manifest for inspection. Its summary
+    # is usable only after both parsed rows and the protected original verify.
+    if any(key in member.get("damage", {}) for key in ("manifest", "records")):
+        return []
+    return member.get("source", {}).get("citation_search", {}).get("calls", [])
+
+
+def diagnostics(d: dict, lang: str = "en", *, s=None) -> list[str]:
     """Show search, archive and matching diagnostics in the report language."""
     _ = _i18n.translator(lang)
     findings = _findings(d)
     out = []
-    for conflict in _screening_evidence(d)[1]:
+    if (d.get("project") or {}).get("_history_error"):
+        out.append(d["project"]["_history_error"])
+    for m in d.get("members", []):
+        if m.get("retry_error"):
+            out.append(_("Invalid retry link for {member}. Its attempt is counted separately. {reason}",
+                         member=m["id"], reason=m["retry_error"]))
+        for call in _citation_calls(m):
+            for error in call["errors"]:
+                out.append(f"{m['id']} / {call['provider']} / {call['seed']} / {call['direction']}: {error}")
+    for (search, block, backend), values in d.get("retry_conflicts", {}).items():
+        if d["project"]["block_aliases"].get(block, block) in d["block_names"] and backend in d["backends"]:
+            observed = ", ".join(f"{m}={_.num(v)}" for m, v in values.items())
+            out.append(_("Retry attempts disagree on reported hits for {search} / {block} / {backend} "
+                         "({observations}). The search hit count is unknown.",
+                         search=search, block=block, backend=backend, observations=observed))
+    selected_searches = {m.get("retry_root", m["id"]) for m in d.get("members", ()) if m["kind"] == "run"}
+    if d.get("ambiguous_retry_keys"):
+        selected = {_project.rec_key(row) for rows in d["raw"].values() for row in rows}
+        for key, matches in sorted(d["ambiguous_retry_keys"].items()):
+            if key in selected or selected.intersection(matches):
+                out.append(_("Retry evidence links {key} to multiple possible references ({matches}). "
+                             "Review decisions for this key require verification.", key=key, matches=", ".join(matches)))
+    for ((search, block, backend), native), dois in d.get("retry_identity_conflicts", {}).items():
+        if (search in selected_searches and backend in d["backends"]
+                and d["project"]["block_aliases"].get(block, block) in d["block_names"]):
+            out.append(_("Search {search} / {block} / {backend} returned provider ID {native} with "
+                         "different DOIs ({dois}). Distinct works are retained.",
+                         search=search, block=block, backend=backend, native=native, dois=", ".join(dois)))
+    for search, issue in d.get("visible_count_issues", {}).items():
+        counts = issue["counts"]
+        if issue["conflict"]:
+            observations = ", ".join(f"{member}={_.num(hits)}" for member, hits in counts.items())
+            out.append(_("Imports disagree on the hit count for search {search} ({observations}). "
+                         "This draft leaves the affected totals unknown.", search=search, observations=observations))
+        if issue["rows"]:
+            zeros = ", ".join(member for member, hits in counts.items() if hits == 0)
+            rows = ", ".join(f"{member}={_.num(n)}" for member, n in issue["rows"].items())
+            out.append(_("Search {search} has 0 hits recorded in {zeros}. Exported rows by import ({rows}). "
+                         "Check the database count and export.", search=search, zeros=zeros, rows=rows))
+    for conflict in _screening_evidence(d, s)[1]:
         out.append(_("Provisional screening figure in {file}: {conflict}.",
-                     file=Path(d["prisma_file"]).name, conflict=conflict))
+                     file=_screening_sources(d), conflict=conflict))
     for f in findings:
         if f["kind"] == "backend_failed":
             scope = (_("every call was") if f["all_failed"]
@@ -1195,6 +1676,14 @@ def diagnostics(d: dict, lang: str = "en") -> list[str]:
         if d.get("project") or error:
             reason = error.get("message") or error.get("kind") or _("Incomplete")
             out.append(f"{member} / {n} / {b}: {reason}")
+    for (member, block, backend), n in _negative_citations(d).items():
+        if block in d["block_names"] and backend in d["backends"]:
+            out.append(f"{member} / {block} / {backend}: " +
+                       _("{n} records had negative citation counts. These observations are shown as unknown.", n=n))
+    unverified = [m["id"] for m in d.get("members", []) if m.get("unverified_import")]
+    if unverified:
+        out.append(_("Older imports with no verifiable copy of the parsed records: {ids}.",
+                     ids=", ".join(unverified)))
     for m in d.get("damaged_members", []):
         for messages in m["damage"].values():
             out.extend(f"{m['id']} / {message}" for message in messages)
@@ -1292,7 +1781,7 @@ def _rec_rows(d, recs, full=False, metric=None):
         au = r.get("authors") or []
         au_s = "; ".join(au) if full else "; ".join(au[:3]) + (" et al." if len(au) > 3 else "")
         row = [r.get("title", ""), au_s, r.get("year", ""), r.get("journal", ""),
-               str(r.get("cited_by", 0)), _doi_cell(r)]
+               str(r["cited_by"]) if r.get("cited_by") is not None else "--", _doi_cell(r)]
         if metric:
             v, y = _metric_of(d, r, metric)
             row.append(f"{v:g} ({y})" if v is not None else "")
@@ -1321,6 +1810,7 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
     s = stats(d)
     meta, blocks, backends = d["meta"], d["block_names"], d["backends"]
     proj = d.get("project")
+    history_damaged = bool(proj and proj.get("_history_error"))
     metric = _report_metric(d, metric)
     have_metrics = bool(d.get("journals"))
     oa_status = _("status saved in references") if s["oa_checked"] else _("not run")
@@ -1337,6 +1827,11 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                      version=meta.get("version", VERSION), level=level,
                      what=_("research directory") if proj else _("run directory"),
                      dir=Path(d["run"]).name)))
+    if meta.get("exploratory"):
+        N.append(("p", _("Exploratory search. Project PRISMA totals omit this run.")))
+    if d.get("exploratory_members"):
+        N.append(("p", _("Exploratory searches omitted from project PRISMA totals: {members}.",
+                         members=", ".join(d["exploratory_members"]))))
     mode = _("counts only (no records fetched)") if meta.get("counts_only") \
         else _("full fetch, up to {limit} records per block and backend",
                limit=meta.get("limit") or _("n/a"))
@@ -1368,6 +1863,21 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
         if d.get("state"):
             rows.append([_("Run status"), _("Partial") if d["state"] == "partial" else _("Complete")])
     N.append(("table", [_("Item"), _("Value")], rows))
+    citation_rows = []
+    for member in d.get("members", []):
+        for call in _citation_calls(member):
+            citation_rows.append([member["id"], call["seed"], call["provider"], call["direction"],
+                                  _.num(call["reported_hits"]), _.num(call["received"]),
+                                  _.num(call["retrieved"]), call["stop"],
+                                  _("Partial") if call["status"] == "partial" else _("Complete")])
+    if citation_rows:
+        N.append(("h", 2, _("Citation searching")))
+        N.append(("p", _("Citation searches follow indexed links from explicit seed DOIs for one generation. "
+                         "Received rows include unusable and repeated responses; retrieved records retain "
+                         "repeat finds across seeds, directions and providers. Unknown reported totals are --. "
+                         "These records belong to the citation-searching route, outside database hit totals.")))
+        N.append(("table", [_("Source"), _("Seed DOI"), _("Backend"), _("Direction"), _("Reported hits"),
+                            _("Received rows"), _("Retrieved"), _("Stop reason"), _("Run status")], citation_rows))
     if s["acquisitions"] and (lvl > 0 or s["capped"] or meta.get("mixed_modes")):
         N.append(("table", [_("Source"), _("Block"), _("Backend"), _("Effective limit"),
                             _("Ordering"), _("Stop reason")],
@@ -1378,7 +1888,7 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
     # --- 1b. diagnostics ------------------------------------------------------
     # Before anything a reader might scroll past: a zero produced by an expired
     # key or a wrong synonym must never be read as a result (3.6.0).
-    diag = diagnostics(d, lang)
+    diag = diagnostics(d, lang, s=s)
     if diag:
         N.append(("h", 2, _("Diagnostics")))
         N.append(("p", _("Review these archive diagnostics before interpreting the results.")))
@@ -1389,6 +1899,9 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
         N.append(("h", 2, _("Sources")))
         N.append(("p", _("Every search that feeds this report, oldest first. 'New here' counts "
                          "unique records that no earlier source had found -- what each search added.")))
+        if any(m.get("retry_root") for m in d["members"]):
+            N.append(("p", _("Each attempt shows the records it retrieved. Project totals count matching "
+                             "retrievals and agreeing hit counts once per search, block and provider.")))
         first = Counter(_first_in_selection(d).values())
         uncertified = {_occurrence_member(r) for rows in d["raw"].values() for r in rows
                        if d["provenance"][_key(r)].get("earliest_verified") == r.get("member_date")}
@@ -1399,6 +1912,9 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
             desc = (m.get("meta", {}).get("query_file", "") if m["kind"] == "run"
                     else m.get("source", {}).get("origin", ""))
             label = m.get("label") or desc
+            if m.get("retry_root"):
+                retry = _("Retry of {parent} (search {search})", parent=m["meta"]["retry_of"], search=m["retry_root"])
+                label = f"{label} — {retry}" if label else retry
             source_name = m.get("source", {}).get("name")
             if source_name and source_name != m["id"] and source_name != label:
                 label = f"{source_name} ({label})" if label else source_name
@@ -1409,8 +1925,8 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
             missing = _missing_records(m, *d.get("record_selection", (None, None))) or "junk" in m.get("damage", {})
             retained = (_("Incomplete ({n} known)", n=_.num(retrieved_by_member[member]))
                         if missing else str(retrieved_by_member[member]))
-            rows.append([m["id"], m["kind"], m["date"][:16], m.get("method", ""),
-                         retained, "--" if missing or member in uncertified else str(first[member]), label])
+            new_here = "--" if missing or history_damaged or member in uncertified else str(first[member])
+            rows.append([m["id"], m["kind"], m["date"][:16], m.get("method", ""), retained, new_here, label])
         N.append(("table", [_("Source"), _("Kind"), _("Date"), _("Method"), _("Records"),
                             _("New here"), _("Label / origin")], rows))
 
@@ -1474,12 +1990,14 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
         if block_incomplete:
             retrieved = _("Incomplete ({n} known)", n=retrieved)
             unique = _("Incomplete ({n} known)", n=unique)
+        if history_damaged:
+            unique = "--"
         if d.get("incomplete_counts"):
             cells = [_("Incomplete ({n} known)", n=cell) if cell.isdigit() else cell for cell in cells]
             ident = None
         rows.append([n] + cells + [_.num(ident), retrieved, unique])
         if update:
-            rows[-1].append("--" if block_incomplete or uncertain[n] else str(new_block[n]))
+            rows[-1].append("--" if history_damaged or block_incomplete or uncertain[n] else str(new_block[n]))
     totals = [_.num(s["identified"][bk]) for bk in backends]
     total_hits = _hit_sum(s["identified"].values())
     if d.get("incomplete_counts"):
@@ -1488,7 +2006,7 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                 "--" if s["n_retrieved"] is None else str(s["n_retrieved"]),
                 "--" if s["n_unique"] is None else str(s["n_unique"])])
     if update:
-        rows[-1].append("--" if d.get("incomplete_records") or uncertain else str(len(d["unique"])))
+        rows[-1].append("--" if history_damaged or d.get("incomplete_records") or uncertain else str(len(d["unique"])))
     N.append(("table", hdr, rows))
     N.append(("p", _("Identified counts depend on database coverage and query syntax{proj}. Retrieved counts "
                      "downloaded or ingested records before the venue filter. Unique counts the retained "
@@ -1497,9 +2015,10 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
     if update:
         N.append(("p", _("The reference list shows project discoveries in this update. "
                          "Retrieval and PRISMA totals cover all selected records.")))
-    if s["errors"]:
+    failed = [(n, b) for _, n, b, e in _failed_calls(d) if e.get("kind") != "repeated_page"]
+    if failed:
         N.append(("p", _("Failed calls: {calls}.",
-                         calls=", ".join(f"{n}/{b}" for n, b in s["errors"]))))
+                         calls=", ".join(f"{n}/{b}" for n, b in failed))))
 
     # --- 5. timeline (project) ------------------------------------------------
     if proj:
@@ -1571,12 +2090,14 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
     frows += [[_("Studies included"), man(pn["studies_included"])],
               [_("Reports of included studies"), man(pn["reports_included"])]]
     N.append(("table", [_("Stage"), "n"], frows))
-    if d.get("screening_scoped"):
+    if d.get("project_exclusions") is not None:
+        N.append(("table", [_("Project context"), "n"],
+                  [[_("Project-wide records excluded"), man(d["project_exclusions"])]]))
+    if d.get("screening_scoped") and pn["screened"] is None and pn["excluded"] is None:
         N.append(("p", _("Screening totals for this selection have not been recorded.")))
-    N.append(("p", _("Automation stages are computed from the data; '--' marks manual stages not "
-                     "yet recorded in {file}. Note that 'identified' counts hits reported by each "
-                     "database while 'retrieved' is what was downloaded within `--limit`, so the "
-                     "two differ on large blocks.", file=Path(d["prisma_file"]).name)))
+    N.append(("p", _("Manual figures come from {file}. '--' marks an unknown or provisional count. "
+                     "Identified counts are database-reported hits. Retrieved counts include records "
+                     "downloaded up to `--limit` and records imported manually.", file=_screening_sources(d))))
 
     N.append(("h", 3, _("PRISMA-S search-reporting checklist")))
     N.append(("table", [_("Item"), _("Requirement"), _("This search")], _prisma_s_rows(d, s, lang)))
@@ -1601,8 +2122,9 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                 for r in sel:
                     N.append(("h", 4, r.get("title", "")))
                     au = "; ".join(r.get("authors") or []) or _("(no authors)")
-                    line = f"{au}. {r.get('journal', '')} ({r.get('year', '')}). " \
-                           + _("Cited by {k}.", k=r.get("cited_by", 0))
+                    cited = r.get("cited_by")
+                    line = f"{au}. {r.get('journal', '')} ({r.get('year', '')}). " + (
+                        _("Cited by {k}.", k=_.num(cited)) if cited is not None else _("Citation count unknown."))
                     found = r.get("found_by") or sorted(s["found_by"].get(_key(r), {r.get('backend', '?')}))
                     line += _(" Found by: {who}.", who=", ".join(found))
                     if proj and r.get("first_seen"):
@@ -1638,13 +2160,13 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
         if ys:
             N.append(("h", 3, _("Publication year")))
             N.append(("table", [_("Year"), _("Records")], [[y, str(k)] for y, k in ys]))
-        if s["journals"]:
+        if s["venues"]:
             N.append(("h", 3, _("Top venues")))
             rows = []
-            for j, k in s["journals"].most_common(15):
+            for j, k, entry in s["venues"][:15]:
                 row = [j, str(k)]
                 if have_metrics:
-                    v, y = _metric_of(d, {"journal": j}, metric)
+                    v, y = _journals.metric_value(entry, metric)
                     row.append(f"{v:g} ({y})" if v is not None else "")
                 rows.append(row)
             N.append(("table", [_("Venue"), _("Records")] + ([_journals.METRICS.get(metric, metric)]
@@ -1659,11 +2181,10 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                              pct=f"{100 * s['n_oa'] / s['oa_checked']:.0f}")))
         if have_metrics:
             N.extend(_metrics_section(d, s, metric, lang))
-        if d["junk"]:
+        if s["junk_venues"]:
             N.append(("h", 2, _("Filtered non-curated venues")))
-            vc = Counter((r.get("journal") or "?").split("(")[0].strip() for r in d["junk"])
             N.append(("table", [_("Venue"), _("Records removed")],
-                      [[v, str(k)] for v, k in vc.most_common(20)]))
+                      [[v, str(k)] for v, k in s["junk_venues"].most_common(20)]))
     if lvl >= 1 and d["history"] and not proj:
         N.append(("h", 2, _("Count history")))
         N.append(("p", _("Per-block totals across archived runs (counts_history.csv); "
@@ -1750,19 +2271,16 @@ def _metrics_section(d, s, metric, lang: str = "en") -> list:
                      "year (the API serves only current values); the evolution table shows every "
                      "year on file for venues that appear in this record set.",
                      label=label, metric=metric, dir=Path(d["outdir"]).name)))
-    idx = d.setdefault("_jidx", _journals.alias_index(d["journals"]))
-    seen, rows, evo = set(), [], []
-    for j, k in s["journals"].most_common():
-        e = _journals.lookup(d["journals"], {"journal": j}, idx)
-        if not e or id(e) in seen:
+    rows, evo = [], []
+    for name, count, e in s["venues"]:
+        if not e:
             continue
-        seen.add(id(e))
         v, y = _journals.metric_value(e, metric)
         if v is not None:
-            rows.append((v, [e["name"], str(k), f"{v:g}", y, *_journals.quartile_values(e, metric, y)]))
+            rows.append((v, [name, str(count), f"{v:g}", y, *_journals.quartile_values(e, metric, y)]))
         series = e.get("metrics", {}).get(metric) or {}
         if len(series) >= 2:
-            evo.append([e["name"]] + [f"{series[yy]:g}" for yy in sorted(series)] +
+            evo.append([name] + [f"{series[yy]:g}" for yy in sorted(series)] +
                        [", ".join(sorted(series))])
     rows.sort(key=lambda x: -x[0])
     if rows:
@@ -1894,7 +2412,8 @@ def default_lang(d: dict) -> str:
 
 def write_reports(run: Path | None = None, level: str = "simple", formats=("md",),
                   basename: str = "report", quiet: bool = False, d: dict | None = None,
-                  out_dir: Path | None = None, lang: str | None = None, **build_kw) -> dict:
+                  out_dir: Path | None = None, lang: str | None = None,
+                  who=None, reason=None, arguments=None, **build_kw) -> dict:
     """Render one run (or a prepared data dict) at one level into every
     requested format. -> {format: path}. Writes the PRISMA template if absent.
     `lang` (en, pt-BR, es, de, fr) translates the report scaffolding; None
@@ -1906,18 +2425,49 @@ def write_reports(run: Path | None = None, level: str = "simple", formats=("md",
             raise ValueError(f"unknown format {f!r}; choose from {FORMATS}")
     if d is None:
         d = load_run(Path(run))
+    if _archive:
+        _archive.valid_basename(basename)
     lang = _i18n.normalize(lang) if lang else default_lang(d)
     pj = Path(d["prisma_file"])
     if not pj.exists():
         pj.parent.mkdir(parents=True, exist_ok=True)
         try:
             with pj.open("x", encoding="utf-8") as form:
-                json.dump(PRISMA_TEMPLATE, form, indent=2)
+                template = PRISMA_TEMPLATE
+                if d.get("project"):
+                    template = {"members": d.get("screening_members"), **template}
+                    template["_comment"] += " Check members against your screening log before entering totals."
+                json.dump(template, form, indent=2)
         except FileExistsError:
             pass
     out_dir = Path(out_dir) if out_dir else Path(d["run"])
     out_dir.mkdir(parents=True, exist_ok=True)
     title, nodes = build(d, level, lang=lang, **build_kw)
+    # Rendering in a private directory gives concurrent named reports their own
+    # PDF intermediates and preserves exactly the bytes this invocation published.
+    with tempfile.TemporaryDirectory(dir=out_dir, prefix=".rendering-") as tmp:
+        staged = _render_outputs(Path(tmp), title, nodes, basename, formats, quiet, lang)
+        if _archive and d.get("outdir"):
+            who, reason = _archive.audit.identity(argparse.Namespace(who=who, reason=reason))
+            options = dict(build_kw, level=level, lang=lang, basename=basename, formats=formats)
+            flow = next(node[1] for node in nodes if node[0] == "prisma")
+            s = stats(d)
+            population = {k: s[k] for k in ("n_identified", "n_retrieved", "n_unique", "n_dupes", "n_junk",
+                                             "identified", "retrieved", "retrieved_block", "other_by", "errors")}
+            receipt = _archive.publish(d, {"title": title, "nodes": nodes}, population, flow, options,
+                                       staged, who, reason, arguments)
+        else:
+            receipt = None
+        written = {fmt: path.replace(out_dir / path.name) for fmt, path in staged.items()}
+    if not quiet:
+        for f, p in written.items():
+            print(f"    report ({level}): {p}")
+        if receipt:
+            print(f"    report receipt: {receipt}")
+    return written
+
+
+def _render_outputs(out_dir, title, nodes, basename, formats, quiet, lang):
     written = {}
     need = set(formats)
     if "pdf" in need:
@@ -1962,9 +2512,6 @@ def write_reports(run: Path | None = None, level: str = "simple", formats=("md",
         if not quiet:
             print(f"    pdf via {how}" + ("  (install TeX Live or pandoc for a typeset PDF)"
                                           if how == "builtin" else ""))
-    if not quiet:
-        for f, p in written.items():
-            print(f"    report ({level}): {p}")
     return written
 
 
@@ -1975,6 +2522,7 @@ def main() -> int:
     ap.add_argument("--version", action="version", version=f"scitech-librarian {VERSION}")
     ap.add_argument("--project", action="store_true",
                     help="merge every run and manual source in the research directory")
+    ap.add_argument("--replay", metavar="RECEIPT_ID", help="restore the exact archived report outputs offline")
     ap.add_argument("--latest", action="store_true",
                     help="newest run (single mode) / most recent member only (--project)")
     ap.add_argument("--level", choices=LEVELS, default=None,
@@ -1989,8 +2537,10 @@ def main() -> int:
     ap.add_argument("--out", default=None,
                     help="output directory (default: the run dir, or <outdir>/reports/<stamp>-<level>)")
     g = ap.add_argument_group("filters")
-    g.add_argument("--since", default="", metavar="YYYY-MM-DD", help="members searched on/after")
-    g.add_argument("--until", default="", metavar="YYYY-MM-DD", help="members searched on/before")
+    g.add_argument("--since", default="", metavar="YYYY-MM-DD",
+                   help="include runs started or manual imports recorded on or after this date (--project)")
+    g.add_argument("--until", default="", metavar="YYYY-MM-DD",
+                   help="include runs started or manual imports recorded on or before this date (--project)")
     g.add_argument("--diff", action="store_true",
                    help="only records first seen inside the --since/--until window")
     g.add_argument("--year-from", type=int, default=None, help="publication year >=")
@@ -2012,6 +2562,8 @@ def main() -> int:
     if _project:
         _project.add_common_args(ap)
     else:
+        ap.add_argument("--who")
+        ap.add_argument("--reason")
         ap.add_argument("--outdir", default=None)
         ap.add_argument("--quiet", "-q", action="store_true")
         ap.add_argument("--verbose", "-v", action="store_true")
@@ -2029,6 +2581,16 @@ def main() -> int:
 
 
 def _dispatch(args, outdir, log, ap):
+    if args.replay:
+        if not _archive:
+            raise ValueError("report_archive.py is required to replay a receipt")
+        if args.project or args.run or args.latest:
+            raise ValueError("--replay selects a saved report")
+        dest = Path(args.out) if args.out else outdir / "reports" / ("replay-" + args.replay)
+        _archive.replay(outdir, args.replay, dest)
+        if not args.quiet:
+            print(f"Restored report {args.replay} to {dest}")
+        return 0
     if args.project:
         d = load_project(outdir, args.since, args.until, args.latest, args.sources, args.records)
         stamp = time.strftime("%Y%m%dT%H%M%S")
@@ -2088,7 +2650,7 @@ def _dispatch(args, outdir, log, ap):
         out_dir = Path(tempfile.mkdtemp(prefix=f"{stamp}-{level}-", dir=reports))
     written = write_reports(None, level, formats, args.basename, quiet=args.quiet, d=d,
                             out_dir=out_dir, lang=lang, top=args.top, sort=args.sort,
-                            metric=args.metric)
+                            metric=args.metric, who=args.who, reason=args.reason, arguments=vars(args))
     if log:
         for f, p in written.items():
             log.debug("wrote %s", p)

@@ -31,7 +31,7 @@ GitHub Actions `actions/checkout` and `actions/setup-python` (MIT).
 
 ## Bibliographic data sources
 
-The nine backends in `librarian.py` and the open-access service. All are
+The ten backends in `librarian.py` and the open-access service. All are
 called through their **documented public APIs**; no interface is scraped.
 
 | Backend id | Source | Terms, as the provider states them | Redistribution |
@@ -45,6 +45,7 @@ called through their **documented public APIs**; no interface is scraped.
 | `ads` | [NASA ADS](https://ui.adsabs.harvard.edu) | [ADS terms of use](https://ui.adsabs.harvard.edu/help/terms/); an API token is personal to you | No bulk redistribution |
 | `scopus` | [Scopus](https://dev.elsevier.com) (Elsevier) | [Elsevier API service agreement](https://dev.elsevier.com/api_service_agreement.html); access is entitled through your institution | **No** — not outside your institution |
 | `wos` | [Web of Science](https://developer.clarivate.com/apis/wos-starter) (Clarivate) | [Clarivate API terms](https://developer.clarivate.com/); Starter API, restricted grammar | **No** |
+| `ieee` | [IEEE Xplore](https://developer.ieee.org/) | [IEEE API terms](https://developer.ieee.org/API_Terms_of_Use2), checked 2026-12-05; approved key and permitted use required; quotas are account-specific | Restricted by the API licence; no public bulk redistribution |
 | (`--pdfs`) | [Unpaywall](https://unpaywall.org) | Data released as [CC0](https://unpaywall.org/faq) by OurResearch; requires an e-mail address in every call | Yes |
 
 Consequences the tool acts on:
@@ -52,7 +53,7 @@ Consequences the tool acts on:
 - `samples/` ships one real run against **OpenAlex, arXiv and INSPIRE-HEP
   only**, because those three publish their metadata under CC0 and can
   therefore be redistributed in this repository. Reports built on Scopus,
-  ADS, Web of Science or Semantic Scholar are for you, not for a public repo.
+  ADS, Web of Science, IEEE Xplore or Semantic Scholar are for you, not for a public repo.
 - The repository ignores directories matching `lit*/` or `manual_wos/`, root-level
   RIS and BibTeX exports, and files matching `JCR_*.csv` or `scimagojr*.csv`.
   If you use a different research directory inside a Git checkout, add its path
@@ -86,7 +87,7 @@ Consequences the tool acts on:
 
 Scopus and Web of Science are trademarks of Elsevier B.V. and Clarivate plc
 respectively; OpenAlex, CORE, Semantic Scholar, INSPIRE-HEP, arXiv, NASA ADS,
-Unpaywall and SCImago are the marks of their owners. They are named here to
+Unpaywall, IEEE Xplore and SCImago are the marks of their owners. They are named here to
 say which service the tool talks to. This project is not affiliated with,
 endorsed by or sponsored by any of them — see the non-affiliation note in
 `README.md` and `NOTICE`.

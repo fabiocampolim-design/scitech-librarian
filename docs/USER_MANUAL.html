@@ -7,7 +7,6 @@
   <meta name="dcterms.date" content="2026-09-07" />
   <title>scitech-librarian — User Manual</title>
   <style>
-
 code{white-space: pre-wrap;}
 span.smallcaps{font-variant: small-caps;}
 div.columns{display: flex; gap: min(4vw, 1.5em);}
@@ -126,8 +125,12 @@ research directory per project. The examples use the default,
 and edit the copy. Set provider credentials in your environment or the
 optional <code>.env</code> file next to the scripts. Environment
 variables take precedence. <code>--list</code> shows configured sources.
-<code>--selftest</code> sends live requests.</p>
-<div class="sourceCode" id="cb1"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py init <span class="at">--name</span> <span class="st">&quot;Solar cell review&quot;</span></span>
+<code>--selftest</code> sends live requests. Replace
+<code>Reviewer</code> and the example reason with the actual decision
+maker and rationale. You can set <code>LIBRARIAN_ACTOR</code> in your
+environment.</p>
+<p>For separate software and research folders, follow the <a href="CLI_AND_AGENT_QUICKSTART.md">CLI and agent quickstart</a>.</p>
+<div class="sourceCode" id="cb1"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py init <span class="at">--name</span> <span class="st">&quot;Solar cell review&quot;</span> <span class="at">--who</span> Reviewer <span class="at">--reason</span> <span class="st">&quot;Protocol setup&quot;</span></span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--list</span></span></code></pre></div>
 <h1 id="define-and-run-a-search">2. Define and run a search</h1>
 <p>Give each block an ID, a title and groups of search terms. Librarian
@@ -141,32 +144,30 @@ run the two commands below.</p>
 <span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;groups&quot;</span><span class="fu">:</span> <span class="ot">[[</span><span class="st">&quot;solar cell&quot;</span><span class="ot">,</span> <span class="st">&quot;photovoltaic&quot;</span><span class="ot">],</span> <span class="ot">[</span><span class="st">&quot;moisture&quot;</span><span class="ot">,</span> <span class="st">&quot;humidity&quot;</span><span class="ot">]]</span></span>
 <span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a>  <span class="fu">}</span></span>
 <span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a><span class="fu">}</span></span></code></pre></div>
-<p>Select sources explicitly. A counts-only run helps check vocabulary
-and coverage. Remove <code>--counts-only</code> to retrieve records.
-<code>--limit</code> caps retrieval per block and provider in the order
-the provider returns results. A small count alone cannot establish a
-research gap.</p>
-<div class="sourceCode" id="cb3"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--queries</span> queries.json <span class="at">--blocks</span> SOLAR <span class="at">--backends</span> arxiv <span class="at">--counts-only</span></span>
-<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--queries</span> queries.json <span class="at">--blocks</span> SOLAR <span class="at">--backends</span> arxiv <span class="at">--limit</span> 50</span></code></pre></div>
+<p>Mark a vocabulary trial with <code>--exploratory</code> to archive it
+outside formal totals. Add <code>--counts-only</code> to skip retrieval.
+<code>--limit</code> caps records per block and provider in provider
+order. A low count alone cannot establish a research gap.</p>
+<div class="sourceCode" id="cb3"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--queries</span> queries.json <span class="at">--blocks</span> SOLAR <span class="at">--backends</span> arxiv <span class="dt">\</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">--counts-only</span> <span class="at">--exploratory</span></span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--queries</span> queries.json <span class="at">--blocks</span> SOLAR <span class="at">--backends</span> arxiv <span class="at">--limit</span> 50</span></code></pre></div>
 <h1 id="find-the-evidence">3. Find the evidence</h1>
-<p>Open the run directory printed on completion. Use
-<code>queries.json</code> for the strings sent, <code>counts.json</code>
-for reported hits and <code>errors.json</code> for failed calls.
-<code>records/</code> contains retrieved records that passed the venue
-filter. <code>junk.json</code> holds removed records when present. Open
-<code>all_records.ris</code> in Zotero, Mendeley or EndNote. Check
-<code>state.json</code> before using a run. A partial run keeps the
-pages received. Inspect <code>errors.json</code> for retrieval failures
-and <code>oa.json</code> for unresolved Unpaywall lookups when
-requested.</p>
-<p><code>meta.json</code> records a timestamp-plus-UUID run ID. The full
-folder name identifies the run even after moving the project. Older
-timestamp-only archives still work. In <code>counts_history.csv</code>,
-<code>timestamp</code> records the start time and <code>run_id</code>
-distinguishes simultaneous searches.</p>
-<p>If writing history fails, correct the reported problem. Replace
-<code>RUN_DIR</code> below with the archive path. The command reads
-saved counts offline and can be repeated.</p>
+<p>In the printed run folder, check <code>state.json</code> and
+<code>errors.json</code>. Partial runs keep received pages. Read
+<code>queries.json</code> for search strings, <code>counts.json</code>
+for reported hits and <code>oa.json</code> for Unpaywall results when
+requested. Kept records are in <code>records/</code>, venue removals in
+<code>junk.json</code>. Open <code>all_records.ris</code> in your
+reference manager.</p>
+<p><code>meta.json</code> stores the run ID (timestamp plus UUID), also
+the folder name. Older timestamp-only IDs still work. In
+<code>counts_history.csv</code>, <code>timestamp</code> is the start
+time and <code>run_id</code> distinguishes simultaneous runs. To retry a
+partial search, repeat its command with <code>--retry-of RUN_ID</code>.
+Both attempts stay archived. A record returned by both counts once in
+that search.</p>
+<p>If history publication fails, correct the error and replay saved
+counts offline. Replace <code>RUN_DIR</code> with the archive path.</p>
 <div class="sourceCode" id="cb4"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--publish-history</span> RUN_DIR</span></code></pre></div>
 <h1 id="add-an-external-source">4. Add an external source</h1>
 <p>Export RIS, BibTeX, CSV or JSON from your reference manager.
@@ -178,8 +179,10 @@ and keeps its original files, even if you reuse a name. Use
 <p>For another export from the same search, pass
 <code>--same-search-as ID</code>. Identical files in that search count
 once toward retrieval. To record a correction, use
-<code>--supersedes ID --who NAME</code>. Both originals remain in the
-archive.</p>
+<code>--supersedes ID --who NAME --reason TEXT</code>. Both originals
+remain in the archive.</p>
+<p>Supported publication types, bibliography fields and interchange
+limits are described in the <a href="BIBLIOGRAPHY_METADATA.md">bibliography guide</a>.</p>
 <div class="sourceCode" id="cb5"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py ingest references.ris <span class="at">--name</span> references-01 <span class="at">--method</span> citation</span>
 <span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py status</span></code></pre></div>
 <p>For a database that reported 37 hits, record the count and search
@@ -187,10 +190,16 @@ date when importing the rows you exported. The report shows the observed
 hits and the number of records actually imported separately.</p>
 <div class="sourceCode" id="cb6"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py ingest wos.ris <span class="at">--method</span> database <span class="dt">\</span></span>
 <span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">--reported-hits</span> 37 <span class="at">--search-date</span> 2026-11-30</span></code></pre></div>
-<p>For Web of Science, the <code>wos</code> backend uses an entitled
-Starter API key. For a manual search, <code>wos_manual.py prep</code>
-prepares queries, <code>walk</code> guides entry in the interface and
-<code>ingest</code> imports the exported RIS.</p>
+<p>For Web of Science, use an entitled Starter API key or the manual
+helper. Run <code>wos_manual.py prep</code>, then <code>walk</code> and
+<code>ingest</code>. For a pilot, use <code>walk --exploratory</code> or
+mark a direct export with <code>project.py ingest --exploratory</code>.
+Linked batches inherit the designation.</p>
+<p>To follow cited references or citing papers, use
+<code>project.py snowball</code> with explicitly selected seed DOIs,
+providers, direction and a limit. It follows one generation and archives
+a citation import. <a href="CITATION_SEARCH.md">Citation-search
+workflow</a></p>
 <h1 id="report-and-update">5. Report and update</h1>
 <p>Use <code>--latest</code> for the newest automated run. Use
 <code>--project</code> to combine included runs and manual sources.
@@ -205,14 +214,43 @@ appearance.</p>
 <div class="sourceCode" id="cb7"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--latest</span> <span class="at">--level</span> simple <span class="at">--format</span> md</span>
 <span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
 <span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
-<p>Enter observed screening totals in <code>prisma.json</code> for a run
-or <code>screening.json</code> for the project. Regenerate the
-unfiltered report for that population. Filtered reports leave screening
-stages unknown.</p>
-<p>Use <code>project.py oa</code> with <code>CONTACT_EMAIL</code> for
-open-access links. Use <code>journals.py fetch</code> for venue metrics
-or import licensed JCR data. Keep the provider and year with any value
-you cite.</p>
+<p>Record observed counts with
+<code>project.py aggregate FIELD N --who NAME --reason TEXT</code>. By
+default they cover all included formal archives. Use
+<code>--members</code> to name a specific population. Legacy forms
+remain readable: <code>prisma.json</code> for a run and
+<code>screening.json</code> for a project. Check the form’s
+<code>members</code> list against the screening log. A filtered
+population needs its own evidence.</p>
+<p>For individual decisions, list keys with
+<code>project.py records</code>. Use
+<code>screen KEY title include</code> or
+<code>screen KEY fulltext exclude</code> with the reviewer and reason.
+Agents need a recorded grant from <code>authorize NAME</code> and use
+<code>--agent</code>. Correct a decision by repeating its command. Use
+<code>history</code> to trace the original and correction,
+<code>reconcile</code> for conflicting totals and
+<code>link-study</code> for publications from one study. Restore a cited
+report with <code>report.py --replay ID --out DIR</code>.</p>
+<p>Optional <code>project.py suggest-screening</code> and
+<code>project.py sample-screening</code> save researcher-authored rule
+suggestions and reproducible review samples. Reviewers record actual
+decisions separately. <a href="SCREENING_ASSISTANCE.md">Screening
+assistance</a></p>
+<p>Use <code>project.py oa</code> with <code>UNPAYWALL_EMAIL</code> for
+open-access links. <code>CONTACT_EMAIL</code> remains a fallback when
+<code>UNPAYWALL_EMAIL</code> is unset; an explicitly empty
+<code>UNPAYWALL_EMAIL</code> prevents lookup. <a href="PROVIDER_CONTACTS.md">Provider contact settings</a></p>
+<p>Use <code>project.py download-pdfs</code> to download saved positive
+OA PDF links within a selected scope and cap. Record full-text retrieval
+and screening decisions separately from download outcomes. <a href="PDF_DOWNLOADS.md">PDF downloads</a></p>
+<p>Use <code>project.py verify-dois</code> with explicitly selected
+providers for dated metadata and publication-status observations. DOI
+candidates require reviewer approval and do not replace saved records.
+<a href="DOI_VERIFICATION.md">DOI verification</a></p>
+<p>Use <code>journals.py fetch</code> for venue metrics or import
+licensed JCR data. Keep the provider and year with any value you
+cite.</p>
 <p><a href="../AGENTS.md">Command and file reference</a> · <a href="JCR_IMPORT.md">JCR import</a> · <a href="WALKTHROUGH.md">Worked
 example</a> · <a href="CODE_REVIEW_v3.6.1.md">Known limitations</a></p>
 </body>

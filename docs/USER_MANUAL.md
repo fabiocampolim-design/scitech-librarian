@@ -11,10 +11,12 @@ lang: "en"
 
 Run the scripts from the clone with Python 3.9 or newer. Keep one research directory per project. The examples use the default, `lit/`. For another location, pass the same `--outdir` to each command.
 
-Copy `queries.example.json` to `queries.json` and edit the copy. Set provider credentials in your environment or the optional `.env` file next to the scripts. Environment variables take precedence. `--list` shows configured sources. `--selftest` sends live requests.
+Copy `queries.example.json` to `queries.json` and edit the copy. Set provider credentials in your environment or the optional `.env` file next to the scripts. Environment variables take precedence. `--list` shows configured sources. `--selftest` sends live requests. Replace `Reviewer` and the example reason with the actual decision maker and rationale. You can set `LIBRARIAN_ACTOR` in your environment.
+
+For separate software and research folders, follow the [CLI and agent quickstart](CLI_AND_AGENT_QUICKSTART.md).
 
 ```sh
-python project.py init --name "Solar cell review"
+python project.py init --name "Solar cell review" --who Reviewer --reason "Protocol setup"
 python librarian.py --list
 ```
 
@@ -32,20 +34,21 @@ Save this example as `queries.json` to run the two commands below.
 }
 ```
 
-Select sources explicitly. A counts-only run helps check vocabulary and coverage. Remove `--counts-only` to retrieve records. `--limit` caps retrieval per block and provider in the order the provider returns results. A small count alone cannot establish a research gap.
+Mark a vocabulary trial with `--exploratory` to archive it outside formal totals. Add `--counts-only` to skip retrieval. `--limit` caps records per block and provider in provider order. A low count alone cannot establish a research gap.
 
 ```sh
-python librarian.py --queries queries.json --blocks SOLAR --backends arxiv --counts-only
+python librarian.py --queries queries.json --blocks SOLAR --backends arxiv \
+  --counts-only --exploratory
 python librarian.py --queries queries.json --blocks SOLAR --backends arxiv --limit 50
 ```
 
 # 3. Find the evidence
 
-Open the run directory printed on completion. Use `queries.json` for the strings sent, `counts.json` for reported hits and `errors.json` for failed calls. `records/` contains retrieved records that passed the venue filter. `junk.json` holds removed records when present. Open `all_records.ris` in Zotero, Mendeley or EndNote. Check `state.json` before using a run. A partial run keeps the pages received. Inspect `errors.json` for retrieval failures and `oa.json` for unresolved Unpaywall lookups when requested.
+In the printed run folder, check `state.json` and `errors.json`. Partial runs keep received pages. Read `queries.json` for search strings, `counts.json` for reported hits and `oa.json` for Unpaywall results when requested. Kept records are in `records/`, venue removals in `junk.json`. Open `all_records.ris` in your reference manager.
 
-`meta.json` records a timestamp-plus-UUID run ID. The full folder name identifies the run even after moving the project. Older timestamp-only archives still work. In `counts_history.csv`, `timestamp` records the start time and `run_id` distinguishes simultaneous searches.
+`meta.json` stores the run ID (timestamp plus UUID), also the folder name. Older timestamp-only IDs still work. In `counts_history.csv`, `timestamp` is the start time and `run_id` distinguishes simultaneous runs. To retry a partial search, repeat its command with `--retry-of RUN_ID`. Both attempts stay archived. A record returned by both counts once in that search.
 
-If writing history fails, correct the reported problem. Replace `RUN_DIR` below with the archive path. The command reads saved counts offline and can be repeated.
+If history publication fails, correct the error and replay saved counts offline. Replace `RUN_DIR` with the archive path.
 
 ```sh
 python librarian.py --publish-history RUN_DIR
@@ -55,7 +58,9 @@ python librarian.py --publish-history RUN_DIR
 
 Export RIS, BibTeX, CSV or JSON from your reference manager. `--name` labels the source. Each import has a permanent ID and keeps its original files, even if you reuse a name. Use `--method citation` for a reference list and `--method database` for a database export. Find the ID with `project.py status`.
 
-For another export from the same search, pass `--same-search-as ID`. Identical files in that search count once toward retrieval. To record a correction, use `--supersedes ID --who NAME`. Both originals remain in the archive.
+For another export from the same search, pass `--same-search-as ID`. Identical files in that search count once toward retrieval. To record a correction, use `--supersedes ID --who NAME --reason TEXT`. Both originals remain in the archive.
+
+Supported publication types, bibliography fields and interchange limits are described in the [bibliography guide](BIBLIOGRAPHY_METADATA.md).
 
 ```sh
 python project.py ingest references.ris --name references-01 --method citation
@@ -69,7 +74,9 @@ python project.py ingest wos.ris --method database \
   --reported-hits 37 --search-date 2026-11-30
 ```
 
-For Web of Science, the `wos` backend uses an entitled Starter API key. For a manual search, `wos_manual.py prep` prepares queries, `walk` guides entry in the interface and `ingest` imports the exported RIS.
+For Web of Science, use an entitled Starter API key or the manual helper. Run `wos_manual.py prep`, then `walk` and `ingest`. For a pilot, use `walk --exploratory` or mark a direct export with `project.py ingest --exploratory`. Linked batches inherit the designation.
+
+To follow cited references or citing papers, use `project.py snowball` with explicitly selected seed DOIs, providers, direction and a limit. It follows one generation and archives a citation import. [Citation-search workflow](CITATION_SEARCH.md)
 
 # 5. Report and update
 
@@ -83,8 +90,18 @@ python report.py --project --level intermediate --format html pdf
 python report.py --project --since 2026-02-01 --until 2026-02-28 --diff
 ```
 
-Enter observed screening totals in `prisma.json` for a run or `screening.json` for the project. Regenerate the unfiltered report for that population. Filtered reports leave screening stages unknown.
+Record observed counts with `project.py aggregate FIELD N --who NAME --reason TEXT`. By default they cover all included formal archives. Use `--members` to name a specific population. Legacy forms remain readable: `prisma.json` for a run and `screening.json` for a project. Check the form’s `members` list against the screening log. A filtered population needs its own evidence.
 
-Use `project.py oa` with `CONTACT_EMAIL` for open-access links. Use `journals.py fetch` for venue metrics or import licensed JCR data. Keep the provider and year with any value you cite.
+For individual decisions, list keys with `project.py records`. Use `screen KEY title include` or `screen KEY fulltext exclude` with the reviewer and reason. Agents need a recorded grant from `authorize NAME` and use `--agent`. Correct a decision by repeating its command. Use `history` to trace the original and correction, `reconcile` for conflicting totals and `link-study` for publications from one study. Restore a cited report with `report.py --replay ID --out DIR`.
+
+Optional `project.py suggest-screening` and `project.py sample-screening` save researcher-authored rule suggestions and reproducible review samples. Reviewers record actual decisions separately. [Screening assistance](SCREENING_ASSISTANCE.md)
+
+Use `project.py oa` with `UNPAYWALL_EMAIL` for open-access links. `CONTACT_EMAIL` remains a fallback when `UNPAYWALL_EMAIL` is unset; an explicitly empty `UNPAYWALL_EMAIL` prevents lookup. [Provider contact settings](PROVIDER_CONTACTS.md)
+
+Use `project.py download-pdfs` to download saved positive OA PDF links within a selected scope and cap. Record full-text retrieval and screening decisions separately from download outcomes. [PDF downloads](PDF_DOWNLOADS.md)
+
+Use `project.py verify-dois` with explicitly selected providers for dated metadata and publication-status observations. DOI candidates require reviewer approval and do not replace saved records. [DOI verification](DOI_VERIFICATION.md)
+
+Use `journals.py fetch` for venue metrics or import licensed JCR data. Keep the provider and year with any value you cite.
 
 [Command and file reference](../AGENTS.md) · [JCR import](JCR_IMPORT.md) · [Worked example](WALKTHROUGH.md) · [Known limitations](CODE_REVIEW_v3.6.1.md)

@@ -7,7 +7,6 @@
   <meta name="dcterms.date" content="2026-09-07" />
   <title>scitech-librarian — Manuel utilisateur</title>
   <style>
-
 code{white-space: pre-wrap;}
 span.smallcaps{font-variant: small-caps;}
 div.columns{display: flex; gap: min(4vw, 1.5em);}
@@ -128,8 +127,12 @@ identifiants dans l’environnement ou dans le fichier facultatif
 <code>.env</code> placé à côté des scripts. Les variables
 d’environnement sont prioritaires. <code>--list</code> affiche les
 sources configurées. <code>--selftest</code> envoie des requêtes
-réelles.</p>
-<div class="sourceCode" id="cb1"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py init <span class="at">--name</span> <span class="st">&quot;Solar cell review&quot;</span></span>
+réelles. Remplacez <code>Reviewer</code> et le motif de l’exemple par le
+nom de la personne et le motif réel. Le nom peut aussi être défini dans
+<code>LIBRARIAN_ACTOR</code>.</p>
+<p>Pour séparer l’installation des dossiers de recherche, suivez le <a href="CLI_AND_AGENT_QUICKSTART.md">guide de démarrage de la CLI et de
+l’agent</a>.</p>
+<div class="sourceCode" id="cb1"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py init <span class="at">--name</span> <span class="st">&quot;Solar cell review&quot;</span> <span class="at">--who</span> Reviewer <span class="at">--reason</span> <span class="st">&quot;Protocol setup&quot;</span></span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--list</span></span></code></pre></div>
 <h1 id="définir-et-lancer-la-recherche">2. Définir et lancer la
 recherche</h1>
@@ -145,35 +148,35 @@ ci-dessous.</p>
 <span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;groups&quot;</span><span class="fu">:</span> <span class="ot">[[</span><span class="st">&quot;solar cell&quot;</span><span class="ot">,</span> <span class="st">&quot;photovoltaic&quot;</span><span class="ot">],</span> <span class="ot">[</span><span class="st">&quot;moisture&quot;</span><span class="ot">,</span> <span class="st">&quot;humidity&quot;</span><span class="ot">]]</span></span>
 <span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a>  <span class="fu">}</span></span>
 <span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a><span class="fu">}</span></span></code></pre></div>
-<p>Choisissez explicitement les sources. Une recherche limitée aux
-décomptes aide à vérifier le vocabulaire et la couverture. Retirez
-<code>--counts-only</code> pour récupérer des notices.
-<code>--limit</code> plafonne la récupération par bloc et par
-fournisseur, dans l’ordre de livraison. Un faible nombre de résultats ne
-suffit pas à établir une lacune dans la littérature.</p>
-<div class="sourceCode" id="cb3"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--queries</span> queries.json <span class="at">--blocks</span> SOLAR <span class="at">--backends</span> arxiv <span class="at">--counts-only</span></span>
-<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--queries</span> queries.json <span class="at">--blocks</span> SOLAR <span class="at">--backends</span> arxiv <span class="at">--limit</span> 50</span></code></pre></div>
+<p>Utilisez <code>--exploratory</code> pour archiver un essai hors des
+totaux officiels. Ajoutez <code>--counts-only</code> pour un simple
+décompte. <code>--limit</code> plafonne les notices par bloc et par
+fournisseur, dans l’ordre de livraison. Peu de résultats ne suffisent
+pas à établir une lacune.</p>
+<div class="sourceCode" id="cb3"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--queries</span> queries.json <span class="at">--blocks</span> SOLAR <span class="at">--backends</span> arxiv <span class="dt">\</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">--counts-only</span> <span class="at">--exploratory</span></span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--queries</span> queries.json <span class="at">--blocks</span> SOLAR <span class="at">--backends</span> arxiv <span class="at">--limit</span> 50</span></code></pre></div>
 <h1 id="retrouver-les-éléments-de-preuve">3. Retrouver les éléments de
 preuve</h1>
-<p>Dans le dossier indiqué en fin de recherche,
-<code>queries.json</code> contient les requêtes envoyées,
-<code>counts.json</code> les résultats chiffrés et
-<code>errors.json</code> les erreurs. Les notices conservées figurent
-dans <code>records/</code>, celles écartées dans <code>junk.json</code>
-si ce fichier existe. Importez <code>all_records.ris</code> dans Zotero,
-Mendeley ou EndNote. Vérifiez <code>state.json</code> avant
-d’interpréter une recherche. Une recherche partielle conserve les pages
-reçues. Consultez <code>errors.json</code> pour les échecs de
-récupération et, si vous avez demandé Unpaywall, <code>oa.json</code>
-pour les DOI sans réponse concluante.</p>
-<p><code>meta.json</code> contient l’horodatage et l’UUID de la
-recherche. Le nom du dossier reste son identifiant après déplacement.
-Les anciennes archives restent lisibles. Dans
-<code>counts_history.csv</code>, <code>timestamp</code> indique le début
-et <code>run_id</code> distingue les recherches simultanées.</p>
-<p>En cas d’échec, corrigez l’erreur signalée puis remplacez
-<code>RUN_DIR</code> par le dossier de la recherche. Cette commande peut
-relire plusieurs fois les décomptes hors ligne.</p>
+<p>Dans le dossier indiqué, vérifiez <code>state.json</code> et
+<code>errors.json</code>. Une recherche partielle conserve les pages
+reçues. Consultez les requêtes dans <code>queries.json</code>, les
+décomptes annoncés dans <code>counts.json</code> et, le cas échéant, les
+réponses d’Unpaywall dans <code>oa.json</code>. Les notices retenues
+figurent dans <code>records/</code>, celles écartées selon leur source
+dans <code>junk.json</code>. Ouvrez <code>all_records.ris</code> dans
+votre logiciel bibliographique.</p>
+<p><code>meta.json</code> conserve l’identifiant de la recherche
+(horodatage et UUID), qui donne son nom au dossier. Les anciens
+identifiants restent valides. Dans <code>counts_history.csv</code>,
+<code>timestamp</code> indique le début et <code>run_id</code> distingue
+les recherches simultanées. Pour reprendre une recherche partielle,
+ajoutez <code>--retry-of RUN_ID</code> à la commande initiale. Les deux
+tentatives restent archivées. Une notice reçue deux fois compte une
+seule fois dans cette recherche.</p>
+<p>Si l’enregistrement de l’historique échoue, corrigez l’erreur et
+relisez les décomptes hors ligne. Remplacez <code>RUN_DIR</code> par le
+chemin du dossier.</p>
 <div class="sourceCode" id="cb4"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--publish-history</span> RUN_DIR</span></code></pre></div>
 <h1 id="ajouter-une-source-externe">4. Ajouter une source externe</h1>
 <p>Importez un fichier RIS, BibTeX, CSV ou JSON. Chaque import conserve
@@ -185,8 +188,10 @@ ses originaux sous un identifiant propre, même si le nom de source
 <p>Reliez les exports d’une même recherche avec
 <code>--same-search-as ID</code> pour compter une fois les fichiers
 identiques. Signalez une correction avec
-<code>--supersedes ID --who NAME</code>. Les deux originaux restent
-disponibles.</p>
+<code>--supersedes ID --who NAME --reason TEXT</code>. Les deux
+originaux restent disponibles.</p>
+<p>Les types de publication, champs bibliographiques et limites
+d’échange pris en charge sont décrits dans le <a href="BIBLIOGRAPHY_METADATA.md">guide bibliographique</a>.</p>
 <div class="sourceCode" id="cb5"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py ingest references.ris <span class="at">--name</span> references-01 <span class="at">--method</span> citation</span>
 <span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py status</span></code></pre></div>
 <p>Si la base a indiqué 37 résultats, consignez ce total et la date de
@@ -194,34 +199,72 @@ recherche lors de l’import des notices exportées. Le rapport distingue
 le total observé du nombre de notices importées.</p>
 <div class="sourceCode" id="cb6"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py ingest wos.ris <span class="at">--method</span> database <span class="dt">\</span></span>
 <span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">--reported-hits</span> 37 <span class="at">--search-date</span> 2026-11-30</span></code></pre></div>
-<p>Pour Web of Science, <code>wos</code> utilise une clé autorisée de
-l’API Starter. En recherche manuelle, <code>wos_manual.py prep</code>
-prépare les requêtes, <code>walk</code> guide la saisie dans l’interface
-et <code>ingest</code> importe le RIS exporté.</p>
+<p>Pour Web of Science, utilisez une clé autorisée de l’API Starter ou
+la procédure manuelle avec <code>wos_manual.py prep</code>,
+<code>walk</code> et <code>ingest</code>. Pour un essai, utilisez
+<code>walk --exploratory</code> ou marquez l’export avec
+<code>project.py ingest --exploratory</code>. Les lots associés héritent
+de ce statut.</p>
+<p>Pour suivre les références citées ou les articles citants, utilisez
+<code>project.py snowball</code> avec des DOI de départ, des
+fournisseurs, un sens et une limite choisis explicitement. La commande
+suit une seule génération et archive un import par citations. <a href="CITATION_SEARCH.md">Procédure de recherche par citations</a></p>
 <h1 id="produire-et-actualiser-le-rapport">5. Produire et actualiser le
 rapport</h1>
-<p>Utilisez <code>--latest</code> pour la dernière recherche automatisée
-et <code>--project</code> pour regrouper les recherches et les sources
-manuelles retenues. Les niveaux sont <code>simple</code>,
-<code>intermediate</code> et <code>full</code>. Les formats disponibles
-sont Markdown, HTML, texte, LaTeX et PDF. <code>--lang</code> fixe la
-langue du rapport. Les notices et les requêtes conservent leur texte
-original.</p>
+<p><code>--latest</code> choisit la dernière recherche automatisée ;
+<code>--project</code> regroupe les recherches et sources manuelles
+retenues. Niveaux : <code>simple</code>, <code>intermediate</code>,
+<code>full</code>. Formats : Markdown, HTML, texte, LaTeX, PDF.
+<code>--lang</code> fixe la langue du rapport ; notices et requêtes
+gardent leur texte original.</p>
 <p>La mise à jour de février liste les références apparues ce mois-là
 pour la première fois dans le projet, imports manuels compris. Le total
 récupéré inclut les notices retrouvées en février.</p>
 <div class="sourceCode" id="cb7"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--latest</span> <span class="at">--level</span> simple <span class="at">--format</span> md</span>
 <span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
 <span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
-<p>Consignez les effectifs de sélection observés dans
-<code>prisma.json</code> pour une recherche ou dans
-<code>screening.json</code> pour le projet. Régénérez le rapport sans
-filtre pour cette population. Dans les rapports filtrés, les effectifs
-de sélection restent inconnus.</p>
+<p>Consignez les décomptes observés avec
+<code>project.py aggregate FIELD N --who NAME --reason TEXT</code>. Ils
+couvrent par défaut toutes les recherches formelles incluses. Utilisez
+<code>--members</code> pour préciser une autre population. Les anciens
+formulaires restent lisibles : <code>prisma.json</code> pour une
+recherche et <code>screening.json</code> pour le projet. Vérifiez la
+liste <code>members</code> dans le registre de sélection. Une population
+filtrée exige ses propres données.</p>
+<p>Pour une décision individuelle, relevez la clé avec
+<code>project.py records</code>. Utilisez
+<code>screen KEY title include</code> ou
+<code>screen KEY fulltext exclude</code> avec le nom et le motif. Les
+agents doivent être autorisés avec <code>authorize NAME</code> et
+utiliser <code>--agent</code>. Répétez la commande pour corriger une
+décision. <code>history</code> conserve la décision et la correction.
+Utilisez <code>reconcile</code> pour les décomptes contradictoires et
+<code>link-study</code> pour les publications d’une même étude.
+Restaurez un rapport cité avec
+<code>report.py --replay ID --out DIR</code>.</p>
+<p>Les commandes facultatives <code>project.py suggest-screening</code>
+et <code>project.py sample-screening</code> enregistrent des suggestions
+fondées sur les règles du chercheur et des échantillons reproductibles à
+examiner. Les évaluateurs consignent les décisions effectives
+séparément. <a href="SCREENING_ASSISTANCE.md">Aide à la
+sélection</a></p>
 <p>Pour les liens en accès ouvert, utilisez <code>project.py oa</code>
-avec <code>CONTACT_EMAIL</code>. Pour les indicateurs, utilisez
-<code>journals.py fetch</code> ou importez les données JCR sous licence.
-Citez la source et l’année.</p>
+avec <code>UNPAYWALL_EMAIL</code>. <code>CONTACT_EMAIL</code> reste une
+solution de repli lorsque <code>UNPAYWALL_EMAIL</code> n’est pas définie
+; une valeur explicitement vide de <code>UNPAYWALL_EMAIL</code> empêche
+la requête. <a href="PROVIDER_CONTACTS.md">Contacts par fournisseur</a>.
+Utilisez <code>project.py download-pdfs</code> pour télécharger les
+liens positifs vers des PDF en accès ouvert déjà enregistrés, selon le
+périmètre et la limite choisis. Consignez les décisions d’obtention du
+texte intégral et de sélection séparément des résultats de
+téléchargement. <a href="PDF_DOWNLOADS.md">Téléchargement de PDF</a></p>
+<p>Utilisez <code>project.py verify-dois</code> avec des fournisseurs
+choisis explicitement pour des observations datées sur les métadonnées
+et le statut des publications. Les DOI candidats nécessitent
+l’approbation d’un évaluateur et ne remplacent pas les notices
+enregistrées. <a href="DOI_VERIFICATION.md">Vérification des DOI</a></p>
+<p>Pour les indicateurs, utilisez <code>journals.py fetch</code> ou
+importez les données JCR sous licence. Citez la source et l’année.</p>
 <p><a href="../AGENTS.md">Référence des commandes et fichiers</a> · <a href="JCR_IMPORT.md">Import JCR</a> · <a href="WALKTHROUGH.md">Exemple
 de recherche</a> · <a href="CODE_REVIEW_v3.6.1.md">Limites
 connues</a></p>

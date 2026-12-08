@@ -44,11 +44,18 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
+
+if __name__ == "__main__":
+    # Resolve companions from this installation, never from the working directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import librarian_audit as audit
 
 try:
     from librarian import VERSION          # single source of the version number
@@ -68,6 +75,8 @@ _UNSET = object()
 # ---------------------------------------------------------------------------
 
 def add_common_args(ap: argparse.ArgumentParser, outdir_help: str = "research directory") -> None:
+    ap.add_argument("--who", help="person or authorized agent acting (or LIBRARIAN_ACTOR)")
+    ap.add_argument("--reason", help="why the action is being taken (or LIBRARIAN_REASON)")
     ap.add_argument("--outdir", default=None,
                     help=f"{outdir_help} (default: ./lit, or the project root's lit/ when "
                          f"running inside a project with a tools/ installation)")
@@ -148,10 +157,10 @@ def norm_rec(r: dict) -> dict:
     doi = (r.get("doi") or "").strip()
     doi = re.sub(r"^https?://(dx\.)?doi\.org/", "", doi, flags=re.I)
     cited = next((r[name] for name in ("cited_by", "cited", "citations")
-                  if r.get(name) not in (None, "")), 0)
+                  if r.get(name) not in (None, "")), None)
     if isinstance(cited, str) and re.fullmatch(r"[0-9]+", cited.strip()):
         cited = int(cited)
-    if not _nonnegative(cited):
+    if cited is not None and not _nonnegative(cited):
         raise ValueError(f"invalid citation count {cited!r}")
     result = {"title": (r.get("title") or "").strip(), "year": str(r.get("year") or "")[:4],
             "doi": doi, "journal": (r.get("journal") or r.get("venue") or "").strip(),
@@ -159,9 +168,11 @@ def norm_rec(r: dict) -> dict:
             "abstract": (r.get("abstract") or "").strip(), "cited_by": cited,
             "issn": (r.get("issn") or "").strip(),
             "block": r.get("block", ""), "backend": r.get("backend", "")}
-    for field in (*_OA_FIELDS, "oa_evidence"):
+    for field in (*_OA_FIELDS, "oa_evidence", "citation_links"):
         if r.get(field) is not None:
             result[field] = r[field]
+    from bibliography import metadata
+    result.update(metadata(r))
     return result
 
 
@@ -183,23 +194,31 @@ def _ris_fields(text: str):
 
 def parse_ris(text: str) -> list[dict]:
     """RIS -> common schema (Zotero, Mendeley, EndNote, Web of Science)."""
-    recs, cur, authors = [], {}, []
+    recs, cur, authors, editors = [], {}, [], []
     in_record = False
     for tag, val in _ris_fields(text):
         if tag == "TY":
             if in_record or cur or authors:
                 raise ValueError("RIS record is missing its ER terminator")
             in_record = True
-        elif tag in ("AU", "A1", "A2"):
+            cur["publication_type"] = {"JOUR": "article-journal", "JFULL": "article-journal",
+                                       "BOOK": "book", "CHAP": "chapter", "CPAPER": "paper-conference",
+                                       "CONF": "proceedings", "RPRT": "report", "THES": "thesis",
+                                       "UNPB": "article", "GEN": "document"}.get(val, val)
+        elif tag in ("AU", "A1"):
             authors.append(val)
+        elif tag in ("A2", "ED"):
+            editors.append(val)
         elif tag in ("TI", "T1"):
             cur["title"] = val
         elif tag in ("PY", "Y1"):
             cur["year"] = val[:4]
         elif tag == "DA" and re.match(r"\d{4}", val):     # WoS writes DA as "JUN 10"
             cur.setdefault("year", val[:4])
-        elif tag in ("JO", "JF", "T2", "J9", "JA"):
+        elif tag in ("JO", "JF", "T2", "J9", "JA", "BT"):
             cur.setdefault("journal", val)
+            if tag in ("T2", "BT"):
+                cur.setdefault("container_title", val)
         elif tag == "DO":
             cur["doi"] = val
         elif tag in ("AB", "N2"):
@@ -207,13 +226,35 @@ def parse_ris(text: str) -> list[dict]:
         elif tag == "UR":
             cur.setdefault("url", val)
         elif tag == "SN":
-            cur.setdefault("issn", val)
+            compact = re.sub(r"[\s-]", "", val)
+            if re.fullmatch(r"[0-9]{7}[0-9Xx]", compact):
+                field = "issn"
+            elif re.fullmatch(r"(?:[0-9]{9}[0-9Xx]|[0-9]{13})", compact):
+                field = "isbn"
+            else:
+                field = "isbn" if cur.get("publication_type") in ("book", "chapter", "proceedings") else "issn"
+            cur.setdefault(field, val)
+        elif tag in ("VL", "IS", "PB", "M3"):
+            cur[{"VL": "volume", "IS": "issue", "PB": "publisher", "M3": "genre"}[tag]] = val
+        elif tag == "SP":
+            cur["pages"] = val
+        elif tag == "EP":
+            cur["pages"] = cur.get("pages", "") + ("-" if cur.get("pages") else "") + val
+        elif tag == "N1" and val.startswith("librarian:"):
+            # Our exports retain fields RIS cannot distinguish in a namespaced note.
+            extension = json.loads(val[len("librarian:"):])
+            if not isinstance(extension, dict):
+                raise ValueError("invalid bibliography RIS extension")
+            from bibliography import FIELDS as bibliography_fields
+            cur.update({field: extension[field] for field in (*bibliography_fields, "issn") if field in extension})
         elif tag == "KW" and val.startswith("block:") and val[6:].strip():
             cur.setdefault("block", val[6:].strip())
         elif tag == "ER":
             cur["authors"] = authors
+            if editors:
+                cur["editors"] = editors
             recs.append(norm_rec(cur))
-            cur, authors = {}, []
+            cur, authors, editors = {}, [], []
             in_record = False
     if in_record or cur or authors:
         raise ValueError("RIS record is missing its ER terminator")
@@ -222,7 +263,10 @@ def parse_ris(text: str) -> list[dict]:
     return recs
 
 
-_BIB_FIELD = re.compile(r"(\w+)\s*=\s*(\{(?:[^{}]|\{[^{}]*\})*\}|\"[^\"]*\"|[^,\n]+)\s*,?", re.S)
+_BIB_ABSTRACT_TEXT = {r"\textbraceleft{}": "{", r"\textbraceright{}": "}", r"\textbackslash{}": "\\",
+                      r"\textasciitilde{}": "~", r"\textasciicircum{}": "^",
+                      **{"\\" + c: c for c in "&%$#_{}"}, "{": "", "}": ""}
+_BIB_ABSTRACT_TOKEN = re.compile("|".join(map(re.escape, _BIB_ABSTRACT_TEXT)))
 
 
 def _bib_entries(text: str):
@@ -239,12 +283,79 @@ def _bib_entries(text: str):
         kind = text[at + 1:open_].strip().lower()
         depth, j = 1, open_ + 1
         while j < len(text) and depth:
+            if text[j] == "\\":
+                j += 2
+                continue
             depth += {"{": 1, "}": -1}.get(text[j], 0)
             j += 1
         body = text[open_ + 1:j - 1]
         comma = body.find(",")
         yield kind, (body[comma + 1:] if comma >= 0 else "")
         i = j
+
+
+def _bib_fields(body):
+    """Read braced, quoted or bare fields, retaining nested name grouping."""
+    position = 0
+    while position < len(body):
+        match = re.search(r"(\w+)\s*=\s*", body[position:])
+        if not match:
+            return
+        key = match[1].lower()
+        position += match.end()
+        start = position
+        opening = body[position:position + 1]
+        if opening == "{":
+            depth = 1
+            position += 1
+            start = position
+            while position < len(body) and depth:
+                if body[position] == "\\":
+                    position += 2
+                    continue
+                depth += {"{": 1, "}": -1}.get(body[position], 0)
+                position += 1
+            yield key, body[start:position - 1]
+        elif opening == '"':
+            position += 1
+            start = position
+            while position < len(body):
+                if body[position] == "\\":
+                    position += 2
+                    continue
+                if body[position] == '"':
+                    break
+                position += 1
+            yield key, body[start:position]
+            position += 1
+        else:
+            while position < len(body) and body[position] not in ",\n":
+                position += 1
+            yield key, body[start:position].strip()
+
+
+def _bib_text(value, *, abstract=False):
+    # One pass prevents a decoded literal backslash from becoming a second escape.
+    value = _BIB_ABSTRACT_TOKEN.sub(lambda m: _BIB_ABSTRACT_TEXT[m[0]], value)
+    return (value if abstract else value.replace("\n", " ")).strip()
+
+
+def _bib_people(value):
+    names, start, depth, position = [], 0, 0, 0
+    while position < len(value):
+        if value[position] == "\\":
+            position += 2
+            continue
+        depth += {"{": 1, "}": -1}.get(value[position], 0)
+        separator = re.match(r"\s+and\s+", value[position:]) if depth == 0 else None
+        if separator:
+            names.append(_bib_text(value[start:position]))
+            position += separator.end()
+            start = position
+        else:
+            position += 1
+    names.append(_bib_text(value[start:]))
+    return [name for name in names if name]
 
 
 def parse_bibtex(text: str) -> list[dict]:
@@ -254,18 +365,36 @@ def parse_bibtex(text: str) -> list[dict]:
     for kind, body in _bib_entries(text):
         if kind in ("comment", "string", "preamble"):
             continue
-        f = {}
-        for fm in _BIB_FIELD.finditer(body):
-            k, v = fm.group(1).lower(), fm.group(2).strip()
-            if v[:1] in "{\"" and v[-1:] in "}\"":
-                v = v[1:-1]
-            f[k] = re.sub(r"[{}]", "", v).replace("\n", " ").strip()
-        recs.append(norm_rec({"title": f.get("title"), "year": f.get("year"),
-                              "doi": f.get("doi"), "journal": f.get("journal") or f.get("booktitle"),
-                              "authors": [a.strip() for a in re.split(r"\s+and\s+", f.get("author", ""))
-                                          if a.strip()],
-                              "url": f.get("url"), "abstract": f.get("abstract"),
-                              "issn": f.get("issn")}))
+        raw = dict(_bib_fields(body))
+        f = {key: _bib_text(value, abstract=key == "abstract") for key, value in raw.items()}
+        row = {"title": f.get("title"), "year": f.get("year"), "doi": f.get("doi"),
+               "journal": f.get("journal") or f.get("booktitle"),
+               "authors": _bib_people(raw.get("author", "")), "url": f.get("url"),
+               "abstract": f.get("abstract"), "issn": f.get("issn"),
+               "publication_type": f.get("librarian_type") or {
+                   "article": "article-journal", "incollection": "chapter", "inbook": "chapter",
+                   "inproceedings": "paper-conference", "conference": "paper-conference",
+                   "phdthesis": "thesis", "mastersthesis": "thesis", "techreport": "report",
+                   "misc": "document", "unpublished": "article"}.get(kind, kind)}
+        for source, dest in (("booktitle", "container_title"), ("volume", "volume"), ("number", "issue"),
+                             ("pages", "pages"), ("publisher", "publisher"), ("isbn", "isbn"),
+                             ("school", "institution"), ("institution", "institution"), ("type", "genre")):
+            if f.get(source):
+                row[dest] = f[source]
+        if row["publication_type"] in ("report", "thesis") and f.get("number"):
+            row.pop("issue", None)
+            row["number"] = f["number"]
+        for field in ("container_title", "issue", "number"):
+            if f.get("librarian_" + field):
+                row[field] = f["librarian_" + field]
+        if raw.get("editor"):
+            row["editors"] = _bib_people(raw["editor"])
+        for field in ("author_names", "editor_names"):
+            if f.get("librarian_" + field):
+                row[field] = json.loads(f["librarian_" + field])
+        if kind in ("phdthesis", "mastersthesis") and not row.get("genre"):
+            row["genre"] = {"phdthesis": "PhD thesis", "mastersthesis": "Master's thesis"}[kind]
+        recs.append(norm_rec(row))
     return recs
 
 
@@ -274,9 +403,51 @@ _CSV_ALIASES = {"title": ("title", "article title", "document title", "ti"),
                 "doi": ("doi", "di"),
                 "journal": ("journal", "source title", "venue", "so", "publication"),
                 "authors": ("authors", "author", "au", "author full names"),
+                "authors_json": ("authors_json",),
+                "editors": ("editors", "editor"), "editors_json": ("editors_json",),
+                "author_names_json": ("author_names_json",), "editor_names_json": ("editor_names_json",),
+                "publication_type": ("publication_type", "document type", "type"),
+                "container_title": ("container_title", "container-title", "booktitle", "book title"),
+                "volume": ("volume", "vl"), "issue": ("issue", "is"), "pages": ("pages", "page"),
+                "publisher": ("publisher", "pb"), "isbn": ("isbn",),
+                "institution": ("institution", "school"), "genre": ("genre",), "number": ("number",),
                 "url": ("url", "link"), "abstract": ("abstract", "ab"),
                 "cited_by": ("cited_by", "cited by", "times cited", "citations", "tc"),
                 "issn": ("issn", "sn"), "block": ("block",)}
+_CSV_READ_LOCK = threading.Lock()
+
+
+def _csv_record(row, pick, line):
+    if None in row:
+        raise ValueError(f"extra CSV fields on line {line}")
+    fields = {field: row[col] for field, col in pick.items()}
+    for field in ("authors", "editors"):
+        column = field + "_json"
+        if column not in fields:
+            continue
+        byline = fields.pop(column)
+        if byline is None:
+            raise ValueError(f"missing {column} cell on CSV line {line}")
+        if byline:
+            try:
+                names = json.loads(byline)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"invalid {column} on CSV line {line}: {error.msg}") from error
+            if not _strings(names):
+                raise ValueError(f"expected an array of names in {column} on CSV line {line}")
+            fields[field] = names
+    for field in ("author_names", "editor_names"):
+        column = field + "_json"
+        if column in fields:
+            value = fields.pop(column)
+            if value is None:
+                raise ValueError(f"missing {column} cell on CSV line {line}")
+            if value:
+                try:
+                    fields[field] = json.loads(value)
+                except json.JSONDecodeError as error:
+                    raise ValueError(f"invalid {column} on CSV line {line}: {error.msg}") from error
+    return norm_rec(fields)
 
 
 def parse_csv(text: str) -> list[dict]:
@@ -301,31 +472,62 @@ def parse_csv(text: str) -> list[dict]:
     _, _, rd, cols = max(usable, key=lambda item: item[:2])
     pick = {field: next(cols[n] for n in names if n in cols)
             for field, names in _CSV_ALIASES.items() if any(n in cols for n in names)}
-    rows = []
-    for row in rd:
-        if None in row:
-            raise ValueError(f"extra CSV fields on line {rd.line_num}")
-        rows.append(norm_rec({field: row[col] for field, col in pick.items()}))
-    return rows
+    # A collaboration's byline can exceed the default field limit. The csv
+    # module shares its limit between readers, so serialize the temporary change.
+    with _CSV_READ_LOCK:
+        previous = csv.field_size_limit()
+        try:
+            if any(field.endswith("_json") for field in pick) and len(text) > previous:
+                csv.field_size_limit(len(text))
+            return [_csv_record(row, pick, rd.line_num) for row in rd]
+        finally:
+            csv.field_size_limit(previous)
 
 
 def _csl_record(r):
     """Translate the bibliographic fields of a CSL item into Librarian's schema."""
     out = dict(r)
-    for source, dest in (("DOI", "doi"), ("URL", "url"), ("container-title", "journal"), ("ISSN", "issn")):
+    for source, dest in (("DOI", "doi"), ("URL", "url"), ("container-title", "journal"), ("ISSN", "issn"),
+                         ("ISBN", "isbn"), ("page", "pages")):
         value = r.get(source)
         if isinstance(value, list):
             value = next((item for item in value if item), "")
         if value:
             out[dest] = value
-    if "author" in r:
-        authors = []
-        for person in r["author"]:
-            family = " ".join(filter(None, (person.get("non-dropping-particle"), person.get("family"))))
-            name = person.get("literal") or ", ".join(filter(None, (family, person.get("given"), person.get("suffix"))))
+    if r.get("type"):
+        out["publication_type"] = r["type"]
+    if r.get("container-title"):
+        out["container_title"] = out.get("journal", "")
+    if r.get("type") in ("thesis", "report") and r.get("publisher"):
+        out["institution"] = r["publisher"]
+        out.pop("publisher", None)
+    # Lossy type mappings (proceedings -> book) and distinct issuing/publishing
+    # bodies use an optional namespaced interchange extension, ignored by citeproc.
+    custom = r.get("custom") or {}
+    extension = custom.get("librarian") or {} if isinstance(custom, dict) else {}
+    if not isinstance(extension, dict):
+        raise ValueError("invalid CSL bibliography extension")
+    from bibliography import FIELDS as bibliography_fields
+    out.update({field: extension[field] for field in bibliography_fields if field in extension})
+    for source, dest in (("author", "authors"), ("editor", "editors")):
+        if source not in r:
+            continue
+        from bibliography import csl_name
+        names, details = [], []
+        detail_field = source + "_names"
+        saved_details = extension.get(detail_field) or []
+        for index, person in enumerate(r[source]):
+            name = csl_name(person)
             if name:
-                authors.append(name)
-        out["authors"] = authors
+                if index < len(saved_details) and isinstance(saved_details[index], dict):
+                    saved = saved_details[index]
+                    if {field: value for field, value in saved.items() if field != "display"} == person:
+                        name = saved.get("display") or name
+                names.append(name)
+                details.append(dict(person, display=name))
+        out[dest] = names
+        if details:
+            out[detail_field] = details
     issued = r.get("issued") or {}
     parts = issued.get("date-parts") or []
     if parts and parts[0]:
@@ -400,7 +602,51 @@ def _import_input(path: Path, relative: Path, kind: str, block: str, name: str,
             "sha256": hashlib.sha256(data).hexdigest(), "n_records": len(recs)}, recs
 
 
-def manual_inputs(member: dict) -> list:
+def _records_sha256(records):
+    """Hash ordered record content independently of JSON formatting and platform newlines."""
+    encoded = json.dumps(records, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _matches_replay(saved, parsed, archive, *, named=False, verified_oa=False):
+    if len(saved) != len(parsed):
+        return False
+    cache = None
+    from bibliography import FIELDS as bibliography_fields
+    for old, expected in zip(saved, parsed):
+        row = dict(old)
+        # Earlier parsers discarded these optional fields. Their recovery from
+        # original evidence cannot invalidate an unchanged legacy snapshot.
+        # Values that were actually saved still have to match the originals.
+        expected = {key: value for key, value in expected.items()
+                    if key not in bibliography_fields or key in old}
+        # Later OA additions need a verified update or the original cached lookup.
+        if expected.get("doi") and "is_oa" not in expected and "is_oa" in row:
+            if verified_oa:
+                observation = row
+            else:
+                if cache is None:
+                    try:
+                        cache = {rec_key({"doi": doi}): obs for doi, obs in
+                                 read_json(archive.parent.parent / "unpaywall_cache.json", {}).items()}
+                    except ValueError:
+                        return False
+                observation = cache.get(rec_key(expected))
+            if isinstance(observation, dict) and type(observation.get("is_oa")) is bool:
+                expected = dict(expected, **{k: observation[k] for k in _OA_FIELDS if k in observation})
+        if named:
+            # Early named archives omitted empty fields and used zero for a missing citation count.
+            for key in FIELDS:
+                if key in expected and expected[key] in ("", None, []):
+                    row.setdefault(key, expected[key])
+            if expected.get("cited_by") is None and type(row.get("cited_by")) is int and row["cited_by"] == 0:
+                row["cited_by"] = None
+        if row != expected:
+            return False
+    return True
+
+
+def manual_inputs(member: dict, *, records=None) -> list:
     """Return manifest entries, or corroborate a legacy archive's surviving originals."""
     src = member["source"]
     if "import_id" in src:
@@ -421,14 +667,16 @@ def manual_inputs(member: dict) -> list:
                                           src.get("block", "MANUAL"), src.get("name") or member["id"])
             entries.append(entry)
             recs.extend(parsed)
-        saved = json.loads((path / "records.json").read_text(encoding="utf-8"))
-        if (not isinstance(saved, list) or len(saved) != len(recs) or len(recs) != src.get("n_records")
-                or any(not isinstance(old, dict) or any(old.get(k) != v for k, v in new.items())
-                       for old, new in zip(saved, recs))):
-            return []
+        saved = read_json(path / "records.json", [], required=True) if records is None else records
     except (OSError, ValueError, TypeError, AttributeError):
         return []
-    return entries
+    if len(recs) == src.get("n_records", len(saved)) and _matches_replay(
+            saved, recs, path, named=True, verified_oa=_verified_oa(src, saved)):
+        return entries
+    if records is not None:
+        raise ValueError(f"{path / 'records.json'}: parsed rows disagree with the surviving originals "
+                         "using the current parser")
+    return []
 
 
 def _prior_import(manual: Path, prior: str) -> dict:
@@ -449,17 +697,54 @@ def _import_links(manual: Path, who: str, same_search_as: str, supersedes: str, 
     return links
 
 
-def ingest(outdir: Path, files: list, name: str, block: str = "MANUAL", kind: str = "auto",
-           who: str = "", origin: str = "", method: str | None = None, note: str = "",
+def ingest(outdir: Path, files: list, name: str | None = None, block: str | None = None, kind: str = "auto",
+           who: str = "", origin: str | None = None, method: str | None = None, note: str = "",
            log: logging.Logger | None = None, *, same_search_as: str = "", supersedes: str = "",
-           inbox_claim: str = "", reported_hits=_UNSET, search_date: str = "",
-           acquisition_id: str = "", search_query: str = "") -> dict:
+           inbox_claim: str = "", reported_hits=_UNSET, search_date: str | None = None,
+           acquisition_id: str | None = None, search_query: str | None = None,
+           exploratory: bool | None = None, reason: str | None = None,
+           citation_search: dict | None = None) -> dict:
     """Publish one manual import action and return its portable source manifest."""
     log = log or logging.getLogger("project")
+    who = who or os.environ.get("LIBRARIAN_ACTOR", "")
+    reason = reason or os.environ.get("LIBRARIAN_REASON", "")
     manual = Path(outdir) / "manual"
     linked = _import_links(manual, who, same_search_as, supersedes, method)
+    if supersedes and not reason.strip():
+        raise ValueError("--supersedes requires --reason to explain the correction")
+    search_link = same_search_as or supersedes
+    search_source = linked.get(search_link, {})
+    if exploratory is not None and not isinstance(exploratory, bool):
+        raise ValueError("exploratory must be a boolean")
+    if search_link:
+        linked_purpose = search_source.get("exploratory", False)
+        if exploratory is not None and exploratory != linked_purpose:
+            raise ValueError("A linked import must keep its search's exploratory or formal designation.")
+        exploratory = linked_purpose
+    search_id = search_source.get("search_id") or search_link
+    previous = linked.get(supersedes, {})
+    if supersedes and (previous.get("search_id") or supersedes) == search_id:
+        previous_name = previous.get("display_name") or previous.get("name") or supersedes
+    else:
+        # A different explicit search link cannot inherit the old search's evidence.
+        previous = {}
+        previous_name = None
     if method is None:
-        method = linked.get(same_search_as, {}).get("method", "other")
+        method = search_source.get("method", "other")
+    if block is None:
+        block = previous.get("block") or "MANUAL"
+    if name is None:
+        name = previous_name or (Path(files[0]).stem if files else "manual")
+    if reported_hits is _UNSET and method == "database":
+        reported_hits = previous.get("reported_hits", _UNSET)
+    if search_date is None:
+        search_date = previous.get("search_date", "")
+    if origin is None:
+        origin = previous.get("origin", "")
+    if acquisition_id is None:
+        acquisition_id = previous.get("acquisition_id", "")
+    if search_query is None:
+        search_query = previous.get("search_query", "")
     if method not in METHODS:
         raise ValueError(f"--method must be one of {METHODS}")
     if reported_hits is not _UNSET and method != "database":
@@ -470,6 +755,8 @@ def ingest(outdir: Path, files: list, name: str, block: str = "MANUAL", kind: st
         raise ValueError("--search-date must be a valid YYYY-MM-DD date")
     if not files and (method != "database" or reported_hits != 0):
         raise ValueError("give at least one input file")
+    if citation_search is not None and (method != "citation" or len(files) != 1):
+        raise ValueError("citation search evidence requires one citation-method JSON export")
     display_name = name
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "manual"
     started = datetime.now()
@@ -486,12 +773,39 @@ def ingest(outdir: Path, files: list, name: str, block: str = "MANUAL", kind: st
             inputs.append(entry)
             recs.extend(parsed)
             log.info("  %-24s %5d records  <- %s", name, len(parsed), f.name)
+        for item in inputs:
+            if item["kind"] != "json":
+                continue
+            original = json.loads((bundle / item["path"]).read_bytes())
+            if not isinstance(original, dict) or "citation_search" not in original:
+                continue
+            summary = original["citation_search"]
+            if method != "citation" or len(inputs) != 1:
+                raise ValueError("citation search evidence requires one citation-method JSON export")
+            if (not _citation_summary_valid(summary)
+                    or sum(call["retrieved"] for call in summary["calls"]) != len(recs)
+                    or citation_search is not None and citation_search != summary
+                    or acquisition_id and acquisition_id != summary["acquisition_id"]):
+                raise ValueError("invalid citation search evidence in the original export")
+            designation = original.get("settings", {}).get("exploratory")
+            if type(designation) is not bool or exploratory is not None and exploratory != designation:
+                raise ValueError("citation search export must keep its exploratory designation")
+            exploratory = designation
+            citation_search = summary
+            acquisition_id = summary["acquisition_id"]
         (bundle / "records.json").write_text(json.dumps(recs, indent=1, ensure_ascii=False),
                                              encoding="utf-8")
         src = {"name": name, "display_name": display_name, "kind": kind, "inputs": inputs,
                "files": [x["name"] for x in inputs], "who": who, "origin": origin,
-               "method": method, "note": note, "block": block, "n_records": len(recs),
+               "method": method, "exploratory": bool(exploratory), "note": note, "reason": reason,
+               "recorded_at": started.astimezone(timezone.utc).isoformat(), "block": block, "n_records": len(recs),
+               "records_sha256": _records_sha256(recs),
                "ingested": started.isoformat(" ", timespec="microseconds"), "tool_version": VERSION}
+        if citation_search is not None:
+            original = json.loads((bundle / inputs[0]["path"]).read_bytes())
+            if original.get("citation_search") != citation_search:
+                raise ValueError("citation search evidence disagrees with the original export")
+            src["citation_search"] = citation_search
         if reported_hits is not _UNSET or search_date:
             src["reported_hits"] = None if reported_hits is _UNSET else reported_hits
             src["search_date"] = search_date
@@ -516,8 +830,7 @@ def ingest(outdir: Path, files: list, name: str, block: str = "MANUAL", kind: st
             dest = manual / ident
             if os.path.lexists(dest):
                 continue
-            search_id = linked.get(same_search_as, {}).get("search_id") or same_search_as or ident
-            src.update(import_id=ident, search_id=search_id)
+            src.update(import_id=ident, search_id=search_id or ident)
             (bundle / "source.json").write_text(json.dumps(src, indent=2, ensure_ascii=False),
                                                 encoding="utf-8")
             try:
@@ -527,6 +840,9 @@ def ingest(outdir: Path, files: list, name: str, block: str = "MANUAL", kind: st
                     continue
                 raise
             break
+    if method == "database" and reported_hits == 0 and recs:
+        log.warning("Import %s reports 0 hits but contains %d record(s). Check the database count and export.",
+                    ident, len(recs))
     log.info("%d records -> %s", len(recs), dest)
     return src
 
@@ -576,7 +892,7 @@ def ingest_inbox(outdir: Path, log: logging.Logger | None = None, *, name: str =
             except FileNotFoundError:  # another inbox worker claimed this entry
                 continue
             try:
-                src = ingest(outdir, [claimed], name or f.stem, log=log, inbox_claim=claim_dir.name, **kw)
+                src = ingest(outdir, [claimed], name or None, log=log, inbox_claim=claim_dir.name, **kw)
             except Exception as e:  # noqa: BLE001 -- preserve malformed or unpublishable inputs
                 try:
                     os.link(claimed, f)  # restore without overwriting a newer delivery
@@ -600,7 +916,7 @@ def ingest_inbox(outdir: Path, log: logging.Logger | None = None, *, name: str =
 # Project index and members
 # ---------------------------------------------------------------------------
 
-def read_json(path: Path, default, *, required=False):
+def read_json(path: Path, default, *, required=False, provider_records=False):
     """Read archive evidence. Only an absent optional file gets a default."""
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -613,22 +929,41 @@ def read_json(path: Path, default, *, required=False):
     if not isinstance(value, type(default)):
         raise ValueError(f"{path}: expected a JSON {type(default).__name__}")
     if isinstance(value, list):
-        _validate_records(value, path)
+        _validate_records(value, path, provider_records=provider_records)
     return value
 
 
-def _validate_records(records, path):
+def _validate_records(records, path, *, provider_records=False):
+    from bibliography import TEXT_FIELDS, NAME_FIELDS, validate_conflicts, validate_names
     for row, r in enumerate(records, 1):
         if not isinstance(r, dict):
             raise ValueError(f"{path}: expected a record object at row {row}")
         for field in ("title", "doi", "journal", "url", "abstract", "block", "backend", "issn", "occurrence_id",
-                      "oa_url", "oa_pdf", "oa_version"):
+                      "oa_url", "oa_pdf", "oa_version", *TEXT_FIELDS):
             if r.get(field) is not None and not isinstance(r[field], str):
                 raise ValueError(f"{path}: invalid {field} at row {row}")
-        for field in ("authors", "blocks", "found_by"):
+        for field in ("authors", "editors", "blocks", "found_by"):
             if r.get(field) is not None and not _strings(r[field]):
                 raise ValueError(f"{path}: invalid {field} at row {row}")
-        if r.get("cited_by") is not None and not _nonnegative(r["cited_by"]):
+        for field, names in zip(NAME_FIELDS, ("authors", "editors")):
+            if field in r:
+                try:
+                    validate_names(r[field])
+                    if [person["display"] for person in r[field]] != (r.get(names) or []):
+                        raise ValueError("structured names disagree with the ordered display names")
+                except ValueError as error:
+                    raise ValueError(f"{path}: invalid {field} at row {row}: {error}") from error
+        for field in ("bibliography_conflicts", "bibliography_evidence"):
+            if field in r:
+                try:
+                    validate_conflicts(r[field])
+                except ValueError as error:
+                    raise ValueError(f"{path}: invalid {field} at row {row}: {error}") from error
+        cited = r.get("cited_by")
+        if provider_records and type(cited) is int and cited < 0:
+            # Older automatic archives could store a negative integer as a valid count.
+            r.update(reported_cited_by=cited, cited_by=None)
+        elif cited is not None and not _nonnegative(cited):
             raise ValueError(f"{path}: invalid citation count at row {row}")
         if "oa_evidence" in r and (not isinstance(r["oa_evidence"], list)
                 or any(not isinstance(item, dict) or type(item.get("is_oa")) is not bool
@@ -637,6 +972,13 @@ def _validate_records(records, path):
             raise ValueError(f"{path}: invalid open-access evidence at row {row}")
         if r.get("is_oa") is not None and type(r["is_oa"]) is not bool:
             raise ValueError(f"{path}: invalid open-access status at row {row}")
+        if "citation_links" in r and (not isinstance(r["citation_links"], list)
+                or any(not isinstance(link, dict)
+                       or any(not isinstance(link.get(k), str)
+                              for k in ("seed", "direction", "provider", "provider_record_id"))
+                       or link.get("direction") not in ("backward", "forward")
+                       for link in r["citation_links"])):
+            raise ValueError(f"{path}: invalid citation links at row {row}")
 
 
 @contextmanager
@@ -694,9 +1036,18 @@ def _nonnegative(value):
     return type(value) is int and value >= 0
 
 
-def load_project(outdir: Path, *, editing=False) -> dict:
+def load_project(outdir: Path, *, editing=False, allow_damaged_history=False, manifest=None) -> dict:
     path = Path(outdir) / "project.json"
-    p = read_json(path, {})
+    p = read_json(path, {}) if manifest is None else dict(manifest)
+    try:
+        audit.validate(p.get("history", []))
+        if p.get("history"):
+            from review_decisions import validate_history
+            validate_history(p["history"])
+    except ValueError as exc:
+        if not allow_damaged_history or editing:
+            raise ValueError(f"{path}: {exc}") from exc
+        p["history"], p["_history_error"] = [], str(exc)
     p.setdefault("name", Path(outdir).resolve().name)
     p.setdefault("description", "")
     p.setdefault("exclude", [])
@@ -719,9 +1070,38 @@ def load_project(outdir: Path, *, editing=False) -> dict:
     return p
 
 
-def save_project(outdir: Path, p: dict) -> None:
-    load_project(outdir, editing=True)
-    write_json(Path(outdir) / "project.json", p)
+def _check_database_approver(history, who):
+    if any(e["action"] == "authorization" and e["target"] == who.casefold() for e in history):
+        raise ValueError("A screening agent cannot approve a change of databases. Record the researcher's approval.")
+
+
+def save_project(outdir: Path, p: dict, *, who=None, reason=None) -> None:
+    """Persist Python API settings changes with their history, serialized against other writers."""
+    path = Path(outdir) / "project.json"
+    with file_lock(path):
+        raw = read_json(path, {})
+        current = load_project(outdir, editing=True, manifest=raw)
+        if current.get("history", []) != p.get("history", []):
+            raise ValueError("Project history changed. Please reload the project before saving settings.")
+        candidate = load_project(outdir, editing=True, manifest=p)
+        before, after = audit.project_settings(current), audit.project_settings(candidate)
+        changes = []
+        for action, target in sorted(before.keys() | after.keys()):
+            absent = False if action == "exclude" else None
+            key = action, target
+            if before.get(key, absent) != after.get(key, absent):
+                changes.append((action, target, before.get(key, absent), after.get(key, absent)))
+        events = list(current.get("history", []))
+        events.extend(audit.project_observations(raw, events))
+        candidate["history"] = events
+        if changes:
+            who, reason = audit.identity(argparse.Namespace(who=who, reason=reason), required=True)
+            for action, target, old, new in changes:
+                if action == "approved_backends":
+                    _check_database_approver(events, who)
+                audit.record(candidate, action, target, old, new, who, reason)
+        write_json(path, candidate)
+        p["history"] = events
 
 
 def _stamp_to_date(stamp: str) -> str:
@@ -762,10 +1142,12 @@ def _run_member(path, *, draft=False):
         if not draft:
             raise ValueError(f"{path / 'counts.json'}: required evidence is missing")
     date = meta.get("started") or _stamp_to_date(path.name)
+    if "exploratory" in meta and not isinstance(meta["exploratory"], bool):
+        raise ValueError(f"{path / 'meta.json'}: invalid exploratory designation")
     if not isinstance(date, str):
         raise ValueError(f"{path / 'meta.json'}: invalid start date")
     return {"id": path.name, "kind": "run", "path": path, "meta": meta,
-            "date": date, "method": "database"}
+            "date": date, "method": "database", "exploratory": meta.get("exploratory", False)}
 
 
 def _damaged_member(path, kind, error):
@@ -802,9 +1184,35 @@ def _is_date(value):
         return False
 
 
+def _citation_summary_valid(summary):
+    if (not isinstance(summary, dict) or not isinstance(summary.get("acquisition_id"), str)
+            or not isinstance(summary.get("started"), str) or not _nonnegative(summary.get("limit"))
+            or not summary["limit"] or summary.get("status") not in ("complete", "partial")
+            or not isinstance(summary.get("calls"), list) or not summary["calls"]):
+        return False
+    for call in summary["calls"]:
+        if (not isinstance(call, dict)
+                or any(not isinstance(call.get(key), str) for key in ("key", "seed", "provider", "direction", "stop"))
+                or call.get("status") not in ("complete", "partial")
+                or call["direction"] not in ("backward", "forward")
+                or "reported_hits" not in call
+                or not _strings(call.get("errors"))
+                or any(not _nonnegative(call.get(key)) for key in ("received", "retrieved"))
+                or call.get("reported_hits") is not None and not _nonnegative(call["reported_hits"])):
+            return False
+    return True
+
+
 def _source(path):
     file = path / "source.json"
     src = read_json(file, {}, required=True)
+    if "exploratory" in src and not isinstance(src["exploratory"], bool):
+        raise ValueError(f"{file}: invalid exploratory designation")
+    if "citation_search" in src and (not _citation_summary_valid(src["citation_search"])
+            or src.get("method") != "citation"
+            or src["citation_search"]["acquisition_id"] != src.get("acquisition_id")
+            or sum(call["retrieved"] for call in src["citation_search"]["calls"]) != src.get("n_records")):
+        raise ValueError(f"{file}: invalid citation search evidence")
     for k in ("name", "display_name", "block", "ingested", "search_id", "method"):
         if k in src and not isinstance(src[k], str):
             raise ValueError(f"{file}: invalid {k}")
@@ -818,6 +1226,10 @@ def _source(path):
         raise ValueError(f"{file}: missing import identity for archived originals")
     if "import_id" in src:
         inputs = src.get("inputs")
+        for key in ("records_sha256", "oa_records_sha256", "pending_oa_records_sha256"):
+            if key in src and ("records_sha256" not in src or not isinstance(src[key], str)
+                               or not re.fullmatch("[0-9a-f]{64}", src[key])):
+                raise ValueError(f"{file}: invalid {key}")
         if (src["import_id"] != path.name or not isinstance(inputs, list)
                 or (not inputs and (src.get("reported_hits") != 0 or src.get("method") != "database"))
                 or not src.get("search_id")):
@@ -849,7 +1261,7 @@ def members(outdir: Path, project: dict | None = None, *, draft=False) -> list[d
             if not draft and not (d / "records.json").is_file():
                 raise ValueError(f"{d / 'records.json'}: required evidence is missing")
             member = {"id": d.name, "kind": "manual", "path": d, "date": src.get("ingested", ""),
-                      "source": src, "method": src.get("method", "other")}
+                      "source": src, "method": src.get("method", "other"), "exploratory": src.get("exploratory", False)}
         except (OSError, ValueError) as error:
             if not draft:
                 raise
@@ -862,6 +1274,68 @@ def members(outdir: Path, project: dict | None = None, *, draft=False) -> list[d
 def tag_occurrences(records, prefix):
     for index, r in enumerate(records):
         r.setdefault("occurrence_id", f"{prefix}/{index}")
+
+
+def _accepted_records(src, digest):
+    return digest in (src.get("oa_records_sha256", src.get("records_sha256")), src.get("pending_oa_records_sha256"))
+
+
+def _verified_oa(src, rows):
+    hashes = (src.get("oa_records_sha256"), src.get("pending_oa_records_sha256"))
+    return any(hashes) and _records_sha256(rows) in hashes
+
+
+def _read_manual_records(member):
+    path = member["path"]
+    src = member["source"] = _source(path)
+    file = path / "records.json"
+    rows = read_json(file, [], required=True)
+    if src.get("n_records", len(rows)) != len(rows):
+        raise ValueError(f"{file}: row count disagrees with source.json")
+    sealed = "records_sha256" in src
+    if sealed:
+        digest = _records_sha256(rows)
+        if not _accepted_records(src, digest):
+            # A concurrent OA pass may have published a new verified snapshot
+            # since membership discovery. Its digest is recorded before the rows.
+            if not _accepted_records(_source(path), digest):
+                raise ValueError(f"{file}: parsed-record SHA-256 disagrees with source.json")
+    inputs = manual_inputs(member, records=rows)
+    if "import_id" not in src:
+        member["unverified_import"] = bool(rows and not inputs)
+        return rows, inputs
+    offset = 0
+    for item in inputs:
+        rel = Path(item["path"])
+        if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] != "originals":
+            raise ValueError(f"{path / 'source.json'}: invalid original path")
+        original = path / rel
+        end = offset + item["n_records"]
+        try:
+            if sealed:
+                original_hash = hashlib.sha256(original.read_bytes()).hexdigest()
+            else:
+                entry, parsed = _import_input(original, rel, item["kind"], src.get("block", "MANUAL"),
+                                              src.get("name") or member["id"])
+                original_hash = entry["sha256"]
+        except OSError as error:
+            raise ValueError(f"{original}: cannot read archived input: {error}") from error
+        if original_hash != item["sha256"]:
+            raise ValueError(f"{original}: SHA-256 disagrees with source.json")
+        if item["kind"] == "json":
+            evidence = json.loads(original.read_bytes())
+            summary = evidence.get("citation_search") if isinstance(evidence, dict) else None
+            if (summary is not None or "citation_search" in src) and (
+                    src.get("method") != "citation" or len(inputs) != 1
+                    or summary != src.get("citation_search")
+                    or not isinstance(summary, dict)
+                    or summary.get("acquisition_id") != src.get("acquisition_id")
+                    or evidence.get("settings", {}).get("exploratory") != src.get("exploratory")):
+                raise ValueError(f"{original}: citation search evidence disagrees with source.json")
+        if not sealed and not _matches_replay(rows[offset:end], parsed, path):
+            raise ValueError(f"{file}: parsed rows disagree with {original} using the current parser")
+        offset = end
+    return rows, inputs
 
 
 def member_records(m: dict, aliases: dict | None = None, *, problems=None) -> list[dict]:
@@ -887,7 +1361,7 @@ def member_records(m: dict, aliases: dict | None = None, *, problems=None) -> li
                 files = [f for f in files if f.name in expected]
         for f in files:
             try:
-                batch = read_json(f, [], required=True)
+                batch = read_json(f, [], required=True, provider_records=True)
                 if modern and len(batch) != expected[f.name]:
                     raise ValueError(f"{f}: row count disagrees with meta.json")
             except (OSError, ValueError) as error:
@@ -901,7 +1375,7 @@ def member_records(m: dict, aliases: dict | None = None, *, problems=None) -> li
                 r.setdefault("backend", f.stem.rsplit("_", 1)[-1])
             recs.extend(batch)
         try:
-            combined = read_json(path / "all_records.json", [], required=modern)
+            combined = read_json(path / "all_records.json", [], required=modern, provider_records=True)
         except (OSError, ValueError) as error:
             if problems is None:
                 raise
@@ -936,25 +1410,11 @@ def member_records(m: dict, aliases: dict | None = None, *, problems=None) -> li
                 if rec_key(r) in legacy_oa:
                     r["oa_evidence"] = legacy_oa[rec_key(r)]
     else:
-        f = path / "records.json"
+        recs, inputs = _read_manual_records(m)
         src = m["source"]
-        recs = read_json(f, [], required=True)
-        if src.get("n_records", len(recs)) != len(recs):
-            raise ValueError(f"{f}: row count disagrees with source.json")
-        inputs = manual_inputs(m)
+        m["verified_inputs"] = inputs
         start = 0
         for item in inputs:
-            if "import_id" in src:
-                rel = Path(item["path"])
-                if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] != "originals":
-                    raise ValueError(f"{path / 'source.json'}: invalid original path")
-                original = path / rel
-                try:
-                    digest = hashlib.sha256(original.read_bytes()).hexdigest()
-                except OSError as e:
-                    raise ValueError(f"{original}: cannot read archived input: {e}") from e
-                if digest != item["sha256"]:
-                    raise ValueError(f"{original}: SHA-256 disagrees with source.json")
             end = start + item["n_records"]
             tag_occurrences(recs[start:end], f"{src.get('search_id') or m['id']}/{item['sha256']}/{item['kind']}")
             start = end
@@ -978,7 +1438,7 @@ def rec_key(r: dict) -> str:
     if isinstance(authors, str):
         authors = [authors]
     authors = [" ".join(author.casefold().split()) for author in authors if author and author.strip()]
-    if title and re.fullmatch(r"\d{4}", year) and authors:
+    if title and re.fullmatch(r"\d{4}", year) and authors and not any("[redacted]" in v for v in [title, *authors]):
         return "bibliography:" + json.dumps([title, year, authors], ensure_ascii=False)
     return "occurrence:" + r["occurrence_id"] if r.get("occurrence_id") else ""
 
@@ -992,15 +1452,17 @@ def _oa_observations(record, source):
     return [dict(fields, source=source, block=record.get("block", ""))]
 
 
-def merge(records: list[dict]) -> list[dict]:
+def merge(records: list[dict], *, record_key=rec_key) -> list[dict]:
     """Deduplicate across members. Keeps the richest copy (longest abstract,
     highest citation count, first DOI seen) and records provenance:
     found_by = ["backend@member", ...], first_seen = earliest member date."""
     by = {}
     titles = {}
     observations = {}
+    bibliography_observations = {}
+    from bibliography import FIELDS as bibliography_fields
     for r in records:
-        k = rec_key(r)
+        k = record_key(r)
         if not k:
             r = dict(r, occurrence_id=f"unarchived/{uuid.uuid4()}")
             k = rec_key(r)
@@ -1009,6 +1471,19 @@ def merge(records: list[dict]) -> list[dict]:
             titles.setdefault(title, set()).add(k)
         source = f"{r.get('backend', '?')}@{r.get('member', '?')}"
         tags = list(r.get("found_by") or [source])
+        metadata_evidence = bibliography_observations.setdefault(k, {})
+        for field in bibliography_fields:
+            if r.get(field):
+                candidates = list(r.get("bibliography_evidence", {}).get(field, []))
+                candidates.extend(r.get("bibliography_conflicts", {}).get(field, []))
+                if not any(item["value"] == r[field] for item in candidates):
+                    # A legacy merged row cannot identify which member supplied
+                    # this field. Keep that attribution explicitly unknown.
+                    candidates.insert(0, {"value": r[field], "source": tags[0] if len(tags) == 1 else "unknown"})
+                field_evidence = metadata_evidence.setdefault(field, [])
+                for observation in candidates:
+                    if observation not in field_evidence:
+                        field_evidence.append(observation)
         for observation in _oa_observations(r, source):
             evidence = observations.setdefault(k, [])
             if observation not in evidence:
@@ -1023,6 +1498,10 @@ def merge(records: list[dict]) -> list[dict]:
             by[k] = c
         else:
             c = by[k]
+            if r.get("citation_links"):
+                links = list(c.get("citation_links", []))
+                links.extend(link for link in r["citation_links"] if link not in links)
+                c["citation_links"] = links
             for tag in tags:
                 if tag not in c["found_by"]:
                     c["found_by"].append(tag)
@@ -1030,10 +1509,15 @@ def merge(records: list[dict]) -> list[dict]:
                 c["blocks"].append(r["block"])
             if len(r.get("abstract") or "") > len(c.get("abstract") or ""):
                 c["abstract"] = r["abstract"]
-            if (r.get("cited_by") or 0) > (c.get("cited_by") or 0):
+            if r.get("cited_by") is not None and (c.get("cited_by") is None or r["cited_by"] > c["cited_by"]):
                 c["cited_by"] = r["cited_by"]
-            for f in ("doi", "issn", "url", "journal", "year", "title", "authors"):
+                c.pop("reported_cited_by", None)
+            for f in ("doi", "issn", "url", "journal", "year", "title", "authors", *bibliography_fields):
                 if not c.get(f) and r.get(f):
+                    if f in ("author_names", "editor_names"):
+                        byline = "authors" if f == "author_names" else "editors"
+                        if [person["display"] for person in r[f]] != (c.get(byline) or []):
+                            continue
                     c[f] = r[f]
             # a preprint label loses to the published venue another source knows
             if (c.get("journal") or "").lower().startswith("arxiv") and r.get("journal") \
@@ -1041,6 +1525,13 @@ def merge(records: list[dict]) -> list[dict]:
                 c["journal"] = r["journal"]
             if r.get("member_date", "") and (not c["first_seen"] or r["member_date"] < c["first_seen"]):
                 c["first_seen"] = r["member_date"]
+    for key, fields in bibliography_observations.items():
+        conflicts = {field: evidence for field, evidence in fields.items()
+                     if any(item["value"] != evidence[0]["value"] for item in evidence[1:])}
+        if conflicts:
+            by[key]["bibliography_conflicts"] = conflicts
+        if fields:
+            by[key]["bibliography_evidence"] = fields
     for key, evidence in observations.items():
         record = by[key]
         record["oa_evidence"] = evidence
@@ -1059,10 +1550,17 @@ def merge(records: list[dict]) -> list[dict]:
             for k in keys:
                 if not by[k].get("doi"):
                     by[k]["match_review"] = "title shared by distinct occurrences"
-    return sorted(by.values(), key=lambda x: -(x.get("cited_by") or 0))
+    return sorted(by.values(), key=lambda x: x["cited_by"] if x.get("cited_by") is not None else -1, reverse=True)
 
 
-def oa_pass(outdir: Path, member_ids=None, log: logging.Logger | None = None) -> dict:
+def _finish_oa_update(manifest, src, digest, write):
+    # On retry the records may still be the previous snapshot or already be the new one.
+    if src.pop("pending_oa_records_sha256") == digest:
+        src["oa_records_sha256"] = digest
+    write(manifest, src)
+
+
+def oa_pass(outdir: Path, member_ids=None, log: logging.Logger | None = None, *, who=None, reason=None) -> dict:
     """Post-hoc open-access lookup (Unpaywall, legal copies only) over every
     member's records that lack it -- runs made without --pdfs and manual
     sources alike. Results are written back into the member files and
@@ -1073,36 +1571,65 @@ def oa_pass(outdir: Path, member_ids=None, log: logging.Logger | None = None) ->
     except ImportError:
         import litscan as librarian  # type: ignore
     cfile = Path(outdir) / "unpaywall_cache.json"
+    who = who or os.environ.get("LIBRARIAN_ACTOR")
+    reason = reason or os.environ.get("LIBRARIAN_REASON")
     stats = {"members": 0, "dois": 0, "fetched": 0, "oa": 0, "unresolved": 0}
     checked, opened, failures = set(), set(), {}
     for m in members(outdir):
         if member_ids and m["id"] not in member_ids:
             continue
-        files = sorted((m["path"] / "records").glob("*.json")) + [m["path"] / "all_records.json"] \
-            if m["kind"] == "run" else [m["path"] / "records.json"]
-        files = [f for f in files if f.exists()]
-        loaded = [(f, json.loads(f.read_text(encoding="utf-8"))) for f in files]
-        dois = {librarian.doi_key(r.get("doi")) for _, recs in loaded for r in recs
-                if (r.get("doi") or "").strip() and "is_oa" not in r}
-        before = librarian.read_oa_cache(cfile)
-        cache = librarian.unpaywall_cached(sorted(dois - checked), cfile, errors=failures)
-        checked.update(dois)
-        stats["fetched"] += sum(1 for d in dois if d in cache and d not in before)
-        touched = False
-        for f, recs in loaded:
-            changed = False
-            for r in recs:
-                d = librarian.doi_key(r.get("doi"))
-                if d and "is_oa" not in r and cache.get(d):
-                    r.update(cache[d])
-                    changed = True
-            if changed:
-                write_json(f, recs, indent=1)
-                touched = True
+        manual = m["kind"] == "manual"
+        manifest = m["path"] / "source.json"
+
+        def save(path, value, *, indent=2):
+            audit.versioned_write(outdir, path, value, "oa_enrichment", who, reason, indent=indent,
+                                  evidence={"provider": "Unpaywall", "member": m["id"]})
+
+        with file_lock(manifest if manual else m["path"] / "all_records.json"):
+            if manual:
+                recs, _ = _read_manual_records(m)
+                if "pending_oa_records_sha256" in m["source"]:
+                    _finish_oa_update(manifest, m["source"], _records_sha256(recs), save)
+                loaded = [(m["path"] / "records.json", recs)]
+            else:
+                files = sorted((m["path"] / "records").glob("*.json")) + [m["path"] / "all_records.json"]
+                loaded = [(f, json.loads(f.read_text(encoding="utf-8"))) for f in files if f.exists()]
+            dois = {librarian.doi_key(r.get("doi")) for _, recs in loaded for r in recs
+                    if (r.get("doi") or "").strip() and "is_oa" not in r}
+            before = librarian.read_oa_cache(cfile)
+            cache = librarian.unpaywall_cached(sorted(dois - checked), cfile, errors=failures)
+            checked.update(dois)
+            stats["fetched"] += sum(1 for d in dois if d in cache and d not in before)
+            touched = False
+            for f, recs in loaded:
+                changed = False
+                seal_update = manual and ("records_sha256" in m["source"] or
+                              any(cache.get(d) != before[d] for d in dois & before.keys()))
+                if seal_update and "records_sha256" not in m["source"]:
+                    # Older imports used the raw OA cache for replay. A scrubbed copy needs its own digest.
+                    m["source"]["records_sha256"] = _records_sha256(recs)
+                for r in recs:
+                    d = librarian.doi_key(r.get("doi"))
+                    if d and "is_oa" not in r and cache.get(d):
+                        r.update({k: cache[d][k] for k in _OA_FIELDS if k in cache[d]})
+                        changed = True
+                if changed:
+                    if seal_update:
+                        _validate_records(recs, f)
+                        digest = _records_sha256(recs)
+                        # Authorize both snapshots until the atomic record replacement succeeds.
+                        m["source"]["pending_oa_records_sha256"] = digest
+                        save(manifest, m["source"])
+                    save(f, recs, indent=1)
+                    if seal_update:
+                        _finish_oa_update(manifest, m["source"], digest, save)
+                    touched = True
         stats["members"] += 1
         opened.update(d for d in dois if cache.get(d, {}).get("is_oa"))
         log.info("  %-24s %s", m["id"], "updated" if touched else "nothing to add")
     stats.update(dois=len(checked), oa=len(opened), unresolved=len(failures))
+    audit.operation(outdir, "oa_lookup", "project", None, stats, who, reason,
+                    evidence={"provider": "Unpaywall", "selected_members": member_ids, "unresolved": failures})
     for doi, error in failures.items():
         log.warning("Unresolved Unpaywall DOI %s (%s, %s)", doi, error["kind"], error["code"])
     log.info("%d members, %d distinct DOIs, %d fetched, %d open access, %d unresolved",
@@ -1119,10 +1646,17 @@ def status(outdir: Path) -> str:
         n = len(member_records(m))
         source = m.get("source", {})
         label = " / ".join(filter(None, [source.get("display_name") or source.get("name"), m["label"]]))
+        if m.get("exploratory"):
+            label = f"[exploratory] {label}".rstrip()
         lines.append(f"{m['id']:28s} {m['kind']:7s} {m['date'][:19]:19s} {n:8d}  "
                      f"{m['method']:12s} {label}")
     if p["exclude"]:
         lines.append(f"\nexcluded: {', '.join(p['exclude'])}")
+    for state_file in sorted((Path(outdir) / "citation_searches").glob("*/state.json")):
+        state = read_json(state_file, {}, required=True)
+        if not state.get("import_id"):
+            lines.append(f"\nUnpublished citation search: {state_file.parent.name}. After the worker exits, "
+                         f"publish saved pages offline: project.py snowball --publish {state_file.parent.name}")
     inbox = Path(outdir) / "inbox"
     if inbox.exists() and any(inbox.iterdir()):
         lines.append("\ninbox has files waiting: python project.py ingest --inbox")
@@ -1130,12 +1664,102 @@ def status(outdir: Path) -> str:
     reports = sorted((Path(outdir) / "reports").glob("*")) if (Path(outdir) / "reports").exists() else []
     if reports:
         lines.append(f"\nlast project report: {reports[-1]}")
+    if (Path(outdir) / "pdfs").exists():
+        import pdf_downloads
+        lines.extend(pdf_downloads.status_lines(outdir))
+    for file in sorted((Path(outdir) / "verification").glob("verify-*/artifact.json")):
+        artifact = read_json(file, {}, required=True)
+        lines.append(f"DOI verification {file.parent.name}: {artifact.get('status', 'unknown')}")
+    for file in sorted((Path(outdir) / "screening_assistance").glob("*/artifact.json")):
+        lines.append(f"Screening assistance: {file.parent.name}")
     return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
 
+def history_entries(outdir, p, raw):
+    """Combine project decisions with the immutable acquisition and publication evidence."""
+    decisions = p.get("history", [])
+    rows = list(decisions) + audit.project_observations(raw, decisions)
+    rows.extend(audit.stored_events(outdir))
+
+    def read_evidence(file):
+        try:
+            return read_json(file, {})
+        except ValueError as error:
+            rows.append(audit.unavailable(outdir, file, error))
+            return {}
+
+    forms = {}
+    for entry in rows:
+        if entry["action"] == "report":
+            observed = (entry.get("evidence") or {}).get("screening_input") or {}
+            file = "screening.json" if entry["target"] == "project" else entry["target"] + "/prisma.json"
+            forms.update((e["id"], e) for e in audit.form_observations(file, observed))
+    for file in [outdir / "screening.json", *(outdir / "runs").glob("*/prisma.json")]:
+        observed = read_evidence(file)
+        forms.update((e["id"], e) for e in audit.form_observations(file.relative_to(outdir).as_posix(), observed))
+    known = {e["id"] for e in rows}
+    rows.extend(e for key, e in forms.items() if key not in known)
+
+    def acquisition(action, key, ident, source, at, evidence, supersedes=None):
+        rows.append({"id": key, "at": at or None, "action": action, "target": ident,
+                     "who": source.get("who") or None, "reason": source.get("reason") or None,
+                     "before": None, "after": ident, "supersedes": supersedes, "evidence": evidence})
+
+    for folder in sorted((outdir / "manual").glob("*")):
+        if folder.is_dir() and not folder.name.startswith("."):
+            try:
+                src = _source(folder)
+            except (OSError, ValueError) as error:
+                rows.append(audit.unavailable(outdir, folder / "source.json", error))
+                continue
+            prior = src.get("supersedes")
+            acquisition("import", "manual/" + folder.name, folder.name, src,
+                        src.get("recorded_at") or src.get("ingested"), "manual/" + folder.name + "/source.json",
+                        "manual/" + prior if prior else None)
+    for folder in sorted((outdir / "runs").glob("*")):
+        if folder.is_dir() and not folder.name.startswith("."):
+            meta = read_evidence(folder / "meta.json")
+            state = read_evidence(folder / "state.json")
+            if meta or state or (folder / "counts.json").exists():
+                acquisition("search", "runs/" + folder.name, folder.name, {**state, **meta},
+                            meta.get("recorded_at") or meta.get("started") or state.get("started"),
+                            {"archive": "runs/" + folder.name, "status": state.get("status"),
+                             "retry_of": meta.get("retry_of", state.get("retry_of")),
+                             "search_id": meta.get("search_id", state.get("search_id")),
+                             "finished": meta.get("finished") or state.get("finished")})
+    for folder in sorted((outdir / "citation_searches").glob("citation-*")):
+        if not folder.is_dir():
+            continue
+        settings = read_evidence(folder / "settings.json")
+        state = read_evidence(folder / "state.json")
+        acquisition("citation-search", "citation_searches/" + folder.name, folder.name,
+                    settings, settings.get("started"),
+                    {"archive": "citation_searches/" + folder.name, "status": state.get("status"),
+                     "import_id": state.get("import_id")})
+    wos = read_evidence(outdir / "manual_wos" / "counts.json")
+    for block, session in wos.items():
+        earlier = session.get("previous_searches", []) if isinstance(session, dict) else []
+        if not isinstance(earlier, list):
+            rows.append(audit.unavailable(outdir, outdir / "manual_wos/counts.json", f"invalid sessions for {block}"))
+            continue
+        for i, item in enumerate([*earlier, session]):
+            item = item if isinstance(item, dict) else {"reported_hits": item}
+            key = item.get("search_id") or f"{block}/{i}"
+            if not isinstance(key, str):
+                rows.append(audit.unavailable(outdir, outdir / "manual_wos/counts.json", f"invalid ID for {block}"))
+                continue
+            acquisition("wos-search", "wos/" + key, block, item, item.get("recorded_at"),
+                        {"file": "manual_wos/counts.json", "search_id": key, "reported_hits": item.get("reported_hits"),
+                         "search_date": item.get("search_date")})
+    # For old observations the time is unknown. The stable list order retains
+    # the transaction order when a clock resolution is shared by two events.
+    return sorted(rows, key=audit.chronological_key)
+
+
 def main() -> int:
+    import review_decisions
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"scitech-librarian {VERSION}")
@@ -1147,26 +1771,70 @@ def main() -> int:
     s.add_argument("--name", required=True)
     s.add_argument("--description", default="")
     s.add_argument("--backends", nargs="+", help="record the databases approved for this project")
+    sub.add_parser("approve-backends", help="record a revised approved database list").add_argument(
+        "backends", nargs="+")
+    s = sub.add_parser("history", help="show project decisions, corrections and archived actions")
+    s.add_argument("--json", action="store_true", help="return the event list as JSON (unknown fields are null)")
+    s = sub.add_parser("clarify", help="append a dated clarification to an existing event")
+    s.add_argument("event_id")
+    s.add_argument("text")
+    s = sub.add_parser("verify-evidence", help="record independent verification of a project evidence file")
+    s.add_argument("file", help="path relative to the research directory")
+    review_decisions.add_parsers(sub)
     sub.add_parser("status", help="members, counts, inbox, last report")
+    s = sub.add_parser("verify-dois", help="save read-only DOI metadata and publication-status observations")
+    s.add_argument("--backends", nargs="+", required=True, choices=("crossref", "openalex"))
+    s.add_argument("--members", nargs="+", help="included formal archive IDs or runs/ID/manual/ID refs")
+    s.add_argument("--keys", nargs="+", help="portable record keys")
+    s.add_argument("--limit", type=int, default=25)
+    s.add_argument("--find-candidates", action="store_true", help="ask Crossref for DOI candidates requiring review")
+    s.add_argument("--candidate-limit", type=int, default=3)
+    s.add_argument("--notice-limit", type=int, default=100)
+    s.add_argument("--timeout", type=float, default=45)
+    s = sub.add_parser("suggest-screening", help="save researcher-authored rule suggestions without deciding screening")
+    s.add_argument("--rules", required=True, help="rules JSON in the researcher's workspace")
+    s.add_argument("--members", nargs="+", help="included formal archive IDs or portable refs")
+    s = sub.add_parser("sample-screening", help="save a reproducible review sample of exclusions or unmatched candidates")
+    s.add_argument("--size", type=int, required=True)
+    s.add_argument("--seed", required=True)
+    s.add_argument("--population", choices=("excluded", "unmatched"), default="excluded")
+    s.add_argument("--suggestions-id", help="suggestions artifact for an unmatched population")
+    s.add_argument("--members", nargs="+", help="included formal archive IDs or portable refs")
+    s = sub.add_parser("snowball", help="one generation of citation searching from explicit seed DOIs")
+    s.add_argument("--seeds", nargs="+", help="seed DOIs (no recursive expansion)")
+    s.add_argument("--backends", nargs="+", choices=("openalex", "semanticscholar"))
+    s.add_argument("--direction", choices=("backward", "forward", "both"))
+    s.add_argument("--limit", type=int, help="maximum records per seed/provider/direction")
+    s.add_argument("--timeout", type=float, default=45)
+    s.add_argument("--exploratory", action="store_true")
+    s.add_argument("--publish", metavar="SEARCH_ID", help="publish saved pages offline after interruption")
     s = sub.add_parser("ingest", help="bring external records in as a manual source")
     s.add_argument("files", nargs="*", help="RIS / BibTeX / CSV / JSON files")
     s.add_argument("--inbox", action="store_true", help="ingest every file in <outdir>/inbox")
-    s.add_argument("--name", default=None, help="source name (default: first file's stem)")
-    s.add_argument("--block", default="MANUAL", help="block to file the records under")
+    s.add_argument("--exploratory", action="store_true", default=None,
+                   help="archive a pilot export outside formal project totals (linked batches inherit this setting)")
+    s.add_argument("--name", help="source name (default: corrected source name or first file's stem)")
+    s.add_argument("--block", help="block to file the records under (default: corrected block or MANUAL)")
     s.add_argument("--kind", default="auto", choices=("auto", "ris", "bibtex", "bib", "csv", "json"))
-    s.add_argument("--who", default="", help="who obtained these records")
-    s.add_argument("--origin", default="", help="where from (e.g. 'Zotero library X', 'WoS UI')")
+    s.add_argument("--origin", help="where from (e.g. 'Zotero library X', 'WoS UI')")
     s.add_argument("--method", choices=METHODS,
                    help="PRISMA 2020 identification method (inherits the linked search method, otherwise other)")
     s.add_argument("--note", default="")
     s.add_argument("--reported-hits", type=int, default=_UNSET, help="database hit count recorded by the operator")
-    s.add_argument("--search-date", default="", help="operator-recorded database search date (YYYY-MM-DD)")
+    s.add_argument("--search-date", help="operator-recorded database search date (YYYY-MM-DD)")
     s.add_argument("--same-search-as", metavar="IMPORT_ID", default="",
                    help="link these exports to a prior manual search for repeat retrieval accounting")
     s.add_argument("--supersedes", metavar="IMPORT_ID", default="",
-                   help="record a revision of this import (requires --who); keep both actions")
+                   help="record a correction using the original search details by default (requires actor and reason)")
     s = sub.add_parser("oa", help="open-access lookup (Unpaywall) over members that lack it")
     s.add_argument("--members", nargs="+", default=None, help="restrict to these member ids")
+    s = sub.add_parser("download-pdfs", help="download PDFs from saved positive open-access links")
+    s.add_argument("--members", nargs="+", help="included member IDs (default: included formal members)")
+    s.add_argument("--keys", nargs="+", help="portable record keys from project.py records")
+    s.add_argument("--limit", type=int, help="maximum eligible records (default: 25)")
+    s.add_argument("--timeout", type=float, help="timeout per HTTP request (default: 45 seconds)")
+    s.add_argument("--max-bytes", type=int, help="maximum bytes per downloaded PDF (default: 104857600)")
+    s.add_argument("--retry", metavar="DOWNLOAD_ID", help="retry failed or unfinished files from this invocation")
     s = sub.add_parser("exclude", help="hide a member from project reports")
     s.add_argument("member")
     s = sub.add_parser("include", help="undo exclude")
@@ -1182,11 +1850,16 @@ def main() -> int:
         ap.print_help()
         return 2
     outdir = resolve_outdir(args.outdir)
+    changes = {"init", "label", "exclude", "include", "alias", "approve-backends", "clarify", "verify-evidence"}
+    changes.update(review_decisions.COMMANDS - {"records"})
     log = setup_logging("project", args, outdir)
     try:
-        if args.cmd in ("init", "label", "exclude", "include", "alias"):
+        if args.cmd in ("download-pdfs", "verify-dois", "suggest-screening", "sample-screening"):
+            import pdf_downloads
+            pdf_downloads.guard_sources(outdir)
+        if args.cmd in changes:
             with file_lock(outdir / "project.json"):
-                return _dispatch(args, outdir, log)
+                return _dispatch(args, outdir, log, editing=True)
         return _dispatch(args, outdir, log)
     except (RuntimeError, ValueError, OSError) as e:
         # a refusal from the tool itself (no CONTACT_EMAIL for the Unpaywall
@@ -1198,50 +1871,155 @@ def main() -> int:
         close_logging(log)
 
 
-def _dispatch(args, outdir: Path, log: logging.Logger) -> int:
-    p = load_project(outdir, editing=args.cmd in ("init", "label", "exclude", "include", "alias"))
+def _dispatch(args, outdir: Path, log: logging.Logger, *, editing=False) -> int:
+    import review_decisions
+
+    raw = read_json(outdir / "project.json", {})
+    p = load_project(outdir, editing=editing, manifest=raw)
+    who, reason = audit.identity(args)
+    if editing:
+        who, reason = audit.identity(args, required=True)
+        history = p.setdefault("history", [])
+        history.extend(audit.project_observations(raw, history))
+        if args.cmd == "approve-backends" or args.cmd == "init" and args.backends:
+            _check_database_approver(history, who)
+    if args.cmd in review_decisions.COMMANDS:
+        review_decisions.handle(args, outdir, p)
+        if editing:
+            write_json(outdir / "project.json", p)
+        return 0
+    if args.cmd == "history":
+        rows = history_entries(outdir, p, raw)
+        if args.json:
+            print(json.dumps(rows, indent=2, ensure_ascii=False))
+        else:
+            for e in rows:
+                print(f"{e['id']}  {e['at'] or 'time unknown'}  {e['who'] or 'actor unknown'}  "
+                      f"{e['action']} {e['target']}  {json.dumps(e['after'], ensure_ascii=False)}  "
+                      f"({e['reason'] or 'reason unknown'})"
+                      + (f"  supersedes {e['supersedes']}" if e.get("supersedes") else "")
+                      + (f"  [{e['status']}]" if e.get("status") else ""))
+        return 0
     if args.cmd == "init":
+        for key, val in (("name", args.name), ("description", args.description)):
+            audit.record(p, key, "project", raw.get(key), val, who, reason)
         if args.backends:
             p["approved_backends"] = list(dict.fromkeys(args.backends))
+            audit.record(p, "approved_backends", "project", raw.get("approved_backends"), p["approved_backends"],
+                         who, reason)
         outdir.mkdir(parents=True, exist_ok=True)
         p.update({"name": args.name, "description": args.description,
                   "created": p.get("created") or time.strftime("%Y-%m-%d")})
-        save_project(outdir, p)
         for sub_ in ("runs", "manual", "inbox", "logs"):
             (outdir / sub_).mkdir(exist_ok=True)
         log.info("initialised %s -> %s", p["name"], outdir / "project.json")
     elif args.cmd == "status":
         print(status(outdir))
     elif args.cmd == "ingest":
-        options = dict(block=args.block, kind=args.kind, who=args.who, origin=args.origin,
+        options = dict(block=args.block, kind=args.kind, who=who or "", reason=reason, origin=args.origin,
                        method=args.method, note=args.note, log=log,
                        supersedes=args.supersedes, same_search_as=args.same_search_as,
-                       reported_hits=args.reported_hits, search_date=args.search_date)
+                       reported_hits=args.reported_hits, search_date=args.search_date, exploratory=args.exploratory)
         try:
             if args.inbox:
                 done = ingest_inbox(outdir, name=args.name, **options)
                 log.info("%d source(s) ingested from inbox", len(done))
-            elif args.files:
-                ingest(outdir, args.files, args.name or Path(args.files[0]).stem, **options)
+            elif args.files or args.supersedes:
+                ingest(outdir, args.files, args.name or None, **options)
             else:
                 log.error("give files or --inbox")
                 return 2
         except (ValueError, OSError) as e:
             raise RuntimeError(f"could not archive import: {e}") from e
+    elif args.cmd == "snowball":
+        import citation_search
+        if args.publish:
+            if args.seeds or args.backends or args.direction or args.limit is not None or args.exploratory:
+                raise ValueError("--publish uses archived settings; omit acquisition options")
+            src = citation_search.publish(outdir, args.publish)
+        else:
+            if not args.seeds or not args.backends or not args.direction or args.limit is None:
+                raise ValueError("snowball requires --seeds, --backends, --direction and --limit")
+            src = citation_search.search(outdir, args.seeds, args.backends, args.direction, args.limit,
+                                         who=who, reason=reason, exploratory=args.exploratory, timeout=args.timeout)
+        log.info("Citation search %s -> %s (%s): %d retrieved records", src["acquisition_id"],
+                 src["import_id"], src["citation_search"]["status"], src["n_records"])
+        return int(src["citation_search"]["status"] == "partial")
     elif args.cmd == "oa":
-        return int(bool(oa_pass(outdir, args.members, log)["unresolved"]))
+        return int(bool(oa_pass(outdir, args.members, log, who=who, reason=reason)["unresolved"]))
+    elif args.cmd == "verify-dois":
+        import doi_verification
+        result = doi_verification.verify(outdir, args.backends, member_ids=args.members, keys=args.keys,
+                                         limit=args.limit, find_candidates=args.find_candidates,
+                                         candidate_limit=args.candidate_limit, notice_limit=args.notice_limit,
+                                         timeout=args.timeout, who=who, reason=reason)
+        log.info("DOI verification %s: %s; %d records; %d beyond cap", result["id"], result["status"],
+                 len(result["records"]), result["not_selected"])
+        return int(result["status"] != "complete")
+    elif args.cmd == "suggest-screening":
+        import screening_assistance
+        result = screening_assistance.suggest(outdir, args.rules, member_ids=args.members, who=who, reason=reason)
+        summary = result["summary"]
+        log.info("Screening suggestions %s: %d unique records, %d matched, %d unmatched, %d missing abstracts",
+                 result["id"], summary["unique_records"], summary["matched_records"], summary["unmatched_records"], summary["missing_abstracts"])
+        return 0
+    elif args.cmd == "sample-screening":
+        import screening_assistance
+        result = screening_assistance.sample(outdir, size=args.size, seed=args.seed, population=args.population,
+                                            suggestions_id=args.suggestions_id, member_ids=args.members, who=who, reason=reason)
+        log.info("Screening sample %s: %d of %d candidates (requested %d)", result["id"], result["sample_size"],
+                 result["population_size"], result["requested_size"])
+        return 0
+    elif args.cmd == "download-pdfs":
+        import pdf_downloads
+        if args.retry:
+            if any(value is not None for value in (args.members, args.keys, args.limit, args.timeout, args.max_bytes)):
+                raise ValueError("--retry uses archived scope and limits; omit selection and transfer options")
+            state = pdf_downloads.retry(outdir, args.retry, who=who, reason=reason)
+        else:
+            state = pdf_downloads.download(outdir, args.members, args.keys,
+                                          25 if args.limit is None else args.limit,
+                                          timeout=45 if args.timeout is None else args.timeout,
+                                          max_bytes=pdf_downloads.MAX_BYTES if args.max_bytes is None else args.max_bytes,
+                                          who=who, reason=reason)
+        counts = state["summary"]
+        log.info("PDF download %s: %s; %d downloaded, %d cached, %d failed; %d skipped, %d eligible beyond cap",
+                 state["id"], state["status"], counts["downloaded"], counts["cached"], counts["failed"],
+                 counts["skipped"], counts["not_selected"])
+        return int(state["status"] != "complete")
     elif args.cmd in ("exclude", "include"):
         ex = set(p["exclude"])
+        audit.record(p, "exclude", args.member, args.member in ex, args.cmd == "exclude", who, reason)
         (ex.add if args.cmd == "exclude" else ex.discard)(args.member)
         p["exclude"] = sorted(ex)
-        save_project(outdir, p)
         log.info("%s %s", args.cmd, args.member)
     elif args.cmd == "label":
+        audit.record(p, "label", args.member, p["labels"].get(args.member), args.text, who, reason)
         p["labels"][args.member] = args.text
-        save_project(outdir, p)
     elif args.cmd == "alias":
+        audit.record(p, "alias", args.old, p["block_aliases"].get(args.old), args.new, who, reason)
         p["block_aliases"][args.old] = args.new
-        save_project(outdir, p)
+    elif args.cmd == "approve-backends":
+        approved = list(dict.fromkeys(args.backends))
+        audit.record(p, "approved_backends", "project", p.get("approved_backends"), approved, who, reason)
+        p["approved_backends"] = approved
+    elif args.cmd == "clarify":
+        entry = next((e for e in history_entries(outdir, p, raw) if e["id"] == args.event_id), None)
+        if entry is None:
+            raise ValueError("Unknown event ID. Find the original event with project.py history.")
+        if entry["action"] == "screening-form" and entry["id"] not in {e["id"] for e in p["history"]}:
+            p["history"].append(entry)
+        audit.record(p, "clarification", args.event_id, None, args.text, who, reason)
+    elif args.cmd == "verify-evidence":
+        file = (outdir / args.file).resolve()
+        parts = file.relative_to(outdir).parts
+        if (not parts or parts[0] not in {"runs", "manual", "manual_wos", "journals", "screening.json"}
+                or not file.is_file()):
+            raise ValueError("Choose an archived research evidence file in this project.")
+        digest = audit.blob(outdir, file.read_bytes())
+        audit.record(p, "verification", file.relative_to(outdir).as_posix(), None, digest, who, reason)
+    if editing:
+        write_json(outdir / "project.json", p)
     return 0
 
 

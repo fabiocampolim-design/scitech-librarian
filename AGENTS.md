@@ -11,6 +11,8 @@ Keep credentials, queries and research exports in the researcher's workspace. Us
 | Select the query and its sources | `--queries FILE`, `--blocks ID ...`, `--backends NAME ...`, `--skip NAME ...` |
 | Inspect configuration or test live access | `--list`, `--selftest --backends NAME ...` (or the project’s approved sources). Add `--pdfs` to test Unpaywall. |
 | Retrieve counts or limit records per block and provider | `--counts-only`, `--limit N`, `--timeout SECONDS` |
+| Archive a pilot outside formal project totals | `--exploratory` for counts-only or full retrieval |
+| Retry a finalized partial search | Repeat the original acquisition command with `--retry-of RUN_ID` in the same project. The retry gets its own archive. |
 | Retain records normally discarded by the venue filter | `--keep-junk` |
 | Look up open-access links with Unpaywall | `--pdfs`, optionally `--pdf-blocks ID ...` |
 | Save an editable provider configuration or use an overlay | `--init-backends`, `--backends-file FILE` |
@@ -19,38 +21,88 @@ Keep credentials, queries and research exports in the researcher's workspace. Us
 
 Pass a saved `runs/<id>/backends.json` with `--backends-file` to reuse its provider definitions. If it contains redactions, supply the missing settings in a private copy before reuse.
 
+IEEE Xplore is available as `ieee` with an approved `IEEE_API_KEY`. Select it with `--backends ieee` or include it in the researcher's approved database list. `--selftest --backends ieee` checks access; HTTP 403 can mean the developer account or key is inactive. [Setup and API references](docs/FUTURE_BACKENDS.md#ieee-xplore-built-in)
+
+Older INSPIRE configurations capped author lists at 12. For new searches using a copy of an old configuration, remove `limit` from `inspire.parse.fields.authors` in the working copy. To verify older DOI-less matches, compare the author lists in the run's saved provider responses under `pages/` when available.
+
+A returned row with no bibliographic fields makes a retrieval partial. Check the page and row in `errors.json` against the saved response in `pages/`. Count the provider's reported hits separately from the usable records retrieved.
+
+If a provider repeats a whole result page during one query, retrieval stops for that call. Both responses stay in `pages/`. The later checkpoint names the earlier page in `repeat_of`. Use the reported hit count and the verified retrieval count separately.
+
+A negative citation count also marks the run partial. Librarian continues retrieving papers and records the affected block and provider in `run.log`. The paper stays available for screening. An explicit `--min-citations` threshold requires a known count, including when the threshold is zero.
+
 The default research directory is `lit/` under the working directory. A project with its own `tools/` installation also resolves its project-local folder. Use `--outdir DIR` for a different project. Logging options are `--verbose`, `--quiet` and `--log-dir DIR`. On scripts with subcommands, place these options after the subcommand. Use `--help` for accepted values.
 
 ## Manage a project
+
+For project decisions, supply `--who NAME --reason TEXT`. Scripts can set `LIBRARIAN_ACTOR` and `LIBRARIAN_REASON` for an invocation. Use the actual decision maker and rationale. These options also identify searches, manual imports, enrichment and reports. `project.py history --json` includes event IDs, dates, evidence, corrections and unknown legacy attribution.
 
 | `project.py` command | Purpose |
 | --- | --- |
 | `init --name NAME [--description TEXT] [--backends NAME ...]` | Create the project index. |
 | `status` | List members, labels and the latest project report. |
-| `ingest FILE ...` or `ingest --inbox` | Use `--name` as a source label. The import ID identifies this action. Set `--kind` and `--block` when needed. Link exports from the same search with `--same-search-as ID`. Record a correction with `--supersedes ID --who NAME`. Use `exclude ID` if the earlier action should be omitted from reports. Use `--reported-hits N` and `--search-date YYYY-MM-DD` for an observed database count and search date. Without an observed hit count, the database total stays unknown. Record provenance with `--method`, `--who`, `--origin` and `--note`. |
+| `ingest FILE ...` or `ingest --inbox` | Use `--name` as a source label. The import ID identifies this action. Set `--kind` and `--block` when needed. Link exports from the same search with `--same-search-as ID`. Record a correction with `--supersedes ID --who NAME --reason TEXT`. Use `exclude ID` if the earlier action should be omitted from reports. Use `--reported-hits N` and `--search-date YYYY-MM-DD` for an observed database count and search date. Without an observed hit count, the database total stays unknown. Record provenance with `--method`, `--who`, `--origin` and `--note`. |
 | `label ID TEXT`, `exclude ID`, `include ID` | Label a member, hide it in project reports, or restore it. |
+| `approve-backends NAME ...` | Record a researcher-approved change to the project's database list. |
+| `authorize NAME`, `revoke NAME` | A researcher grants or withdraws a named agent's authority to review. Agents pass `--agent --who NAME` for decisions. |
+| `records`, `screen KEY title include/exclude`, `screen KEY fulltext sought/include/exclude/not-retrieved` | List portable record keys. Record a screening or retrieval decision and its reason. Use the same command for a correction. |
+| `aggregate FIELD VALUE`, `reconcile FIELD --use records/aggregate/form` | Record observed screening totals, or choose the evidence supporting a disputed figure. Use `--members runs/ID manual/ID ...` for a specific set of formal archives. |
+| `confirm-duplicate A B`, `reject-duplicate A B`, `revoke-duplicate A B` | Confirm, reject or withdraw a record match using the two keys. Both originals remain available. |
+| `link-study STUDY_ID KEY ...`, `unlink-study KEY` | Assign included publications to a study or withdraw a link. Each publication remains citable. |
+| `clarify EVENT_ID TEXT`, `verify-evidence FILE` | Append a clarification or record verification of the contents of a project-relative evidence file. |
 | `alias OLD NEW` | Map a renamed query block. |
 | `oa [--members ID ...]` | Look up open-access links for saved records. |
+| `download-pdfs [--members ID ...] [--keys KEY ...] [--limit N]` | Download saved positive `oa_pdf` links. Defaults to included formal members and at most 25 eligible records. Use `--timeout SECONDS` and `--max-bytes N` to bound transfers. |
+| `download-pdfs --retry DOWNLOAD_ID` | Create a new attributed invocation for failed/unfinished files or damaged prior successes. Uses the original member scope and limits. |
+| `verify-dois --backends crossref/openalex ... [--members ID ...] [--keys KEY ...]` | Save dated metadata and publication-status observations without changing records. Defaults to 25 unique records; `--notice-limit N`, `--candidate-limit N` and `--timeout SECONDS` bound lookups. |
+| `suggest-screening --rules FILE [--members ID ...]` | Save rule suggestions, evidence and missing abstracts from researcher-authored JSON. Suggestions do not finalize screening. |
+| `sample-screening --size N --seed TOKEN [--population excluded/unmatched]` | Save a reproducible review sample. `unmatched` requires `--suggestions-id ID` and unchanged input scope. Samples do not estimate recall or finalize decisions. |
+| `snowball --seeds DOI ... --backends openalex semanticscholar --direction backward/forward/both --limit N` | Follow one generation of indexed citation links. Explicitly select seeds, providers, direction and maximum received rows per seed/provider/direction. Add `--exploratory` for a pilot. |
 
-For a manual Web of Science export, run `python wos_manual.py prep --queries FILE`. Follow the generated checklist, use `walk` for guided entry, and `ingest` for the exported RIS. Start a distinct search with `walk --new-search` when repeating a query. `status` lists the saved search IDs. Use `ingest --search-id ID` to import an earlier session.
+Citation searches use the existing `OPENALEX_API_KEY` and `S2_API_KEY` settings. OpenAlex requires its key after the first cursor page. Keep reported hits, received rows, retrieved records and unique references separate. Retrieved records retain repeat finds across seeds, directions and providers; merged records retain all `citation_links`. These imports use `method=citation` and do not increase database-hit totals. A partial search returns a nonzero status, preserves usable rows and lists failures in the report.
 
-If an earlier import has blank CSV titles or a truncated RIS abstract, use its archived original for a corrective import. Link the correction with `--supersedes` and record the reviewer with `--who`. To use just the correction in reports, exclude the earlier import after checking the new records.
+After an interruption, inspect `status` and `history`. Once the worker exits, use `project.py snowball --publish SEARCH_ID` to publish the saved pages offline. This command never resumes retrieval and is safe to repeat. [Citation-search workflow and API limits](docs/CITATION_SEARCH.md)
+
+Semantic Scholar calls share a local-user request queue across search, citation routes, retries and processes. The client enforces a 1.1-second interval after completion to stay below the key's cumulative one-request-per-second ceiling, uses exponential retry delays and honors `Retry-After`. Review any emailed key-specific requirements before live use. [HTTP pacing, deferral and interrupted-state recovery](docs/HTTP_REQUEST_POLICY.md)
+
+PDF downloads use saved direct links and keep bibliographic acquisition and screening counts unchanged. Closed, missing or conflicting OA evidence is skipped visibly. A failed download returns a nonzero status. `status` lists download IDs and outcomes; `history` retains attributed checkpoints and completed summaries. Cache reuse verifies record identity, link identity, content checksum and PDF structure. [Download workflow and validation scope](docs/PDF_DOWNLOADS.md)
+
+DOI verification requires explicit providers. Missing DOIs remain unqueried unless `--find-candidates` explicitly requests Crossref candidates; even an exact match requires reviewer approval. A false retraction flag or no returned notice is a dated observation, not proof that no correction or retraction exists. Failed calls, partial notice coverage and provider disagreements remain visible. [DOI/status checks](docs/DOI_VERIFICATION.md)
+
+Screening rules and samples belong in the research workspace. Keep the saved rules, exact selection and sample seed with the review evidence. Use the existing attributed `screen` command for actual reviewer decisions. [Screening assistance](docs/SCREENING_ASSISTANCE.md)
+
+`CONTACT_EMAIL` is the legacy fallback. `<PROVIDER>_CONTACT_EMAIL` overrides a provider's optional contact, including an explicitly empty value to suppress it. `UNPAYWALL_EMAIL` independently identifies Unpaywall; its explicit empty value prevents OA lookup. Environment values, including empty values, win over `.env`. [Contact settings](docs/PROVIDER_CONTACTS.md)
+
+For a pilot export, use `project.py ingest --exploratory`. Linked batches and corrections inherit the search designation. For an older unmarked pilot, review its ID in `status` and use `project.py exclude ID` to omit it from formal reports.
+
+For a manual Web of Science export, run `python wos_manual.py prep --queries FILE`. Use `walk` for guided entry, adding `--exploratory` for a pilot. Use `status` to find the saved search ID. For each RIS batch, run `ingest --search-id ID` before saving the next batch at the same path. Each ingest rebuilds `manual_wos/all_wos.json` and `all_wos.csv` from included formal batches. Start a distinct search with `walk --new-search` when repeating a query.
+
+If imports linked to one search disagree on its hit count, the project report lists each observed count and import ID under Diagnostics. The affected identified totals stay unknown. Retrieved rows and unique references remain available.
+
+If a provider reports zero hits and returns records, Librarian keeps the zero and the response, marks the search partial and records the discrepancy in `errors.json`. A counts-only probe saves a contradictory sample in the page checkpoint. For manual exports, Diagnostics identifies the zero observation and the imports containing rows from that search. Check the original evidence before interpreting the zero.
+
+To reparse an archived export, use `project.py ingest FILE --supersedes ORIGINAL_ID --who NAME --reason TEXT`. The correction gets its own import ID and keeps the original search ID, source, method, block, observed hits and search date by default. Supply an option such as `--reported-hits` when correcting that value. Check the new records before excluding the earlier import from reports. If a correction made with an older version lost search details, use the import that still has those details as `ORIGINAL_ID`.
 
 ## Report
 
-`python report.py RUN_DIR` reads one archive. `--latest` selects the newest run. `--project` combines included members. Adding `--latest` to project mode selects its newest member, which can be a manual import. A finalized partial search is eligible. Check its diagnostics. The default project report folder is unique per invocation.
+Each project report and each report on a run in the project's `runs/` directory has a receipt under `audit/reports/`. Find its ID with `project.py history`. Use `report.py --outdir DIR --replay RECEIPT_ID --out RESTORE_DIR` to restore the saved output files after a correction. Use an empty destination to keep restored files together.
+`python report.py RUN_DIR` reads one archive, including a pilot's own results. `--latest` selects the newest run. `--project` combines included formal searches and lists the omitted pilot IDs. Adding `--latest` to project mode selects its newest formal member, which can be a manual import. A finalized partial search is eligible. Check its diagnostics. The default project report folder is unique per invocation.
 
 | Task | `report.py` options |
 | --- | --- |
 | Output | `--level simple/intermediate/full`, `--format md html tex pdf txt`, `--lang en/pt-BR/es/de/fr`, `--out DIR`, `--basename NAME` |
-| Project members | `--since DATE`, `--until DATE`, `--sources auto/manual/all` |
+| Project members | `--since DATE` and `--until DATE` include both endpoints and use the run start date or manual import date. `--sources auto/manual/all` selects member types. |
 | Records | `--blocks`, `--backends`, `--year-from`, `--year-to`, `--min-citations`, `--oa-only` |
 | Metric threshold and display | `--metric NAME`, `--min-metric N`, `--sort cited/year/metric`, `--top N` |
 | Additional inputs | `--records FILE ...` adds records to this report. In project mode `--diff` lists references first seen anywhere in the project during the selected period. Retrieval totals include repeat finds. |
 
 A metric threshold, sort order and displayed values use the same metric. Supply `--metric` to override the project default.
 
+An older `screening.json` without `members` supplies screening totals only to an unrestricted project report with no exclusions. To use those totals after an exclusion, first verify which archives they describe and enter that list in the form.
+
 Counts from different databases depend on their coverage and query grammar. A retrieval cap applies in provider order. Compare saved queries when interpreting changes over time.
+
+Check Diagnostics when a manual PRISMA figure shows `--`. The report compares records screened with unique database records available after filtering and deduplication. It checks included reports against assessments from all applicable routes when those counts are known. A contradiction leaves the affected figure unresolved and preserves the submitted values in the screening form.
 
 ## Journal metrics
 
@@ -67,10 +119,20 @@ Counts from different databases depend on their coverage and query grammar. A re
 | Under the project directory | Contents |
 | --- | --- |
 | `runs/<run-id>/` | `blocks.json`, exact queries, selected provider definitions in `backends.json`, `state.json`, counts, per-page evidence under `pages/`, errors, Unpaywall results in `oa.json` when requested, retrieved records, combined exports, run metadata and log |
-| `manual/<import-id>/` | `originals/` preserves the input files. `records.json` contains parsed rows. `source.json` records acquisition details, file hashes and links to related imports. Older named directories remain readable |
+| `manual/<import-id>/` | `originals/` preserves the input files. `source.json` records acquisition details, original file hashes, a SHA-256 checksum of the ordered contents of `records.json` and links to related imports. |
+| `citation_searches/<search-id>/` | Explicit seed/provider settings, checkpointed seed lookups and citation pages, publication state, and a finalized export. The citation import's archived original embeds these responses and its acquisition summary. |
+| `pdfs/downloads/<download-id>/`, `pdfs/files/`, `pdfs/corrupt/` | Attributed download manifests and attempts, verified files named by record identity and content checksum, and preserved damaged cache files encountered during repair. |
+| `verification/<verification-id>/` | Dated provider metadata, notices, DOI candidates requiring review, response checkpoints, a readable summary and audit evidence. |
+| `screening_assistance/<artifact-id>/` | Exact rules, criterion evidence, missing metadata and reproducible review samples, separate from authoritative screening decisions. |
 | `project.json` | Labels, member exclusions, block aliases and report defaults |
 | `counts_history.csv` | `timestamp,block,backend,count,run_id` for current archives. Older four-column rows retain timestamp IDs. |
-| `prisma.json` in a run, `screening.json` at project level | Researcher-supplied screening totals |
+| `prisma.json` in a run, `screening.json` at project level | Researcher-supplied screening totals. In the project form, `members` lists the archives covered, as `runs/<id>` or `manual/<id>`. Confirm the list against the screening log. |
 | `journals/metrics.json`, `reports/`, `logs/` | Saved metrics, project reports and invocation logs |
 
+`all_records.csv` and `all_wos.csv` store the ordered byline as a JSON list in the `authors_json` column. For older CSVs missing authors, use the accompanying JSON export to recover the names.
+
+If a project report flags an import’s parsed records, compare them with its archived originals and use `ingest --supersedes ID --who NAME --reason TEXT` for a correction. For older imports without a parsed-record checksum, Librarian compares the saved rows with what its current parser reads from surviving originals. Parser updates can explain a difference. The report labels older named imports whose original evidence is unavailable.
+
 Merged records carry a source tag in `found_by` and a date in `first_seen`. Records match by DOI or by full normalized title, year and authors. With insufficient metadata, Librarian preserves separate occurrences. Review ambiguous records against the original inputs. [Known issues and supporting evidence](docs/CODE_REVIEW_v3.6.1.md)
+
+Optional publication types and richer bibliography fields survive supported imports, merges and BibTeX/CSL/RIS/CSV exports. Conflicting source values remain in bibliography evidence; no thesis degree or author order is guessed. [Bibliography schema and interchange limits](docs/BIBLIOGRAPHY_METADATA.md)

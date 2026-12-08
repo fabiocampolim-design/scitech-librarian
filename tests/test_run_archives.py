@@ -88,6 +88,43 @@ class RunIdentityTests(Fixture):
         self.assertEqual(saved["first_seen"], read(run / "meta.json")["started"])
         self.assertEqual(saved["found_by"], ["openalex@" + run.name])
 
+    def test_python_driver_blank_rows_are_preserved_as_evidence(self):
+        rows = [dict(record(""), year="", journal="", authors=[]), record("Valid")]
+        status, err = self.search(lambda q, want: (2, rows))
+        self.assertEqual(status, 1, err)
+        run, = (self.out / "runs").iterdir()
+        page, = (run / "pages").rglob("*.json")
+        self.assertEqual(read(page)["response"], rows)
+        self.assertEqual([r["title"] for r in read(run / "all_records.json")], ["Valid"])
+        self.assertIn("row 1: no bibliographic fields", read(run / "errors.json")["A"]["openalex"]["message"])
+
+    def test_standalone_driver_preserves_negative_citation_observation(self):
+        rows = [dict(record("Unknown"), cited_by="-1"), dict(record("Zero"), cited_by=0)]
+        missing = record("Unreported")
+        del missing["cited_by"]
+        rows.append(missing)
+        with patch.dict(sys.modules, {"project": None}):
+            status, err = self.search(lambda q, want: (3, rows))
+        self.assertEqual(status, 1, err)
+        run, = (self.out / "runs").iterdir()
+        page, = (run / "pages").rglob("*.json")
+        self.assertEqual(read(page)["response"], rows)
+        refs = read(run / "all_records.json")
+        self.assertEqual([(r["title"], r.get("cited_by")) for r in refs],
+                         [("Zero", 0), ("Unknown", None), ("Unreported", None)])
+
+    def test_paged_driver_keeps_its_raw_response_for_a_blank_row(self):
+        response = {"provider_rows": [{"cited": 3}]}
+        @lib._paged_backend
+        def fetch(query, want):
+            yield lib.ProviderPage(1, [dict(record(""), year="", journal="", authors=[])], response)
+        status, err = self.search(fetch)
+        self.assertEqual(status, 1, err)
+        run, = (self.out / "runs").iterdir()
+        page, = (run / "pages").rglob("*.json")
+        self.assertEqual(read(page)["response"], response)
+        self.assertEqual(read(run / "all_records.json"), [])
+
     def test_full_run_provenance_and_clock(self):
         status, err = self.search(lambda q, want: (1, [record("saved")]))
         self.assertEqual(status, 0, err)
@@ -212,7 +249,7 @@ def response(req, **kwargs):
             "results": [{"display_name": "paper " + block, "publication_year": 2020}]}
     return io.BytesIO(json.dumps(data).encode())
 
-with patch.object(time, "time", return_value=clock), patch.object(urllib.request, "urlopen", response):
+with patch.object(time, "time", return_value=clock), patch.object(urllib.request.OpenerDirector, "open", lambda self, *a, **kw: response(*a, **kw)):
     runpy.run_path(script, run_name="__main__")
 """
 

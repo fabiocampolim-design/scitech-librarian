@@ -29,22 +29,28 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections import Counter, defaultdict
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -66,6 +72,9 @@ def _report_lang(value: str) -> str:
 
 
 HERE = Path(__file__).resolve().parent
+if __name__ == "__main__":
+    # Trust this installation's companions, including under Python's safe-path/isolated mode.
+    sys.path.insert(0, str(HERE))
 # A tools/ drop-in keeps its configuration at the enclosing project root.
 ROOT = HERE.parent if HERE.name == "tools" else HERE
 
@@ -110,8 +119,29 @@ def load_env(path: Path = None) -> None:
 
 load_env()
 CONTACT = os.environ.get("CONTACT_EMAIL", "").strip()
-NO_CONTACT_MSG = ("CONTACT_EMAIL not set in the environment or .env -- Unpaywall answers "
+NO_CONTACT_MSG = ("UNPAYWALL_EMAIL (or fallback CONTACT_EMAIL) not set in the environment or .env -- Unpaywall answers "
                   "only callers who identify themselves, so the open-access pass cannot run")
+
+try:
+    import provider_contacts as _contacts
+except ImportError:
+    _contacts = None  # librarian.py remains usable as a lone script.
+
+
+def contact_for(provider):
+    if _contacts is not None:
+        return _contacts.contact_for(provider, CONTACT)
+    variable = "UNPAYWALL_EMAIL" if provider == "unpaywall" else re.sub(r"\W", "_", provider.upper()) + "_CONTACT_EMAIL"
+    return os.environ.get(variable, CONTACT).strip()
+
+
+def _contact_provider(url):
+    if _contacts is not None:
+        return _contacts.provider_for_url(url)
+    host = urllib.parse.urlsplit(url).hostname
+    special = {"api.unpaywall.org": "unpaywall", "export.arxiv.org": "arxiv", "arxiv.org": "arxiv"}
+    return special.get(host) or next((name for name, entry in DEFAULT_BACKENDS.items()
+                                      if urllib.parse.urlsplit(entry.get("request", {}).get("url", "")).hostname == host), None)
 
 
 # ---------------------------------------------------------------------------
@@ -305,44 +335,225 @@ def _http_kind(code: int) -> str:
     return _HTTP_KIND.get(code, "server" if code >= 500 else "other")
 
 
+_RETRYABLE_HTTP = {429, 500, 502, 503, 504}
+_MAX_RETRY_WAIT = 60.0
+_S2_REQUEST_INTERVAL = 1.1  # Stay below the key's cumulative one-request/second ceiling.
+
+
+def _retry_after(headers) -> float:
+    """A server's minimum wait, in seconds; malformed values supply no delay."""
+    value = next((v for k, v in (headers or {}).items() if k.casefold() == "retry-after"), "")
+    try:
+        delay = float(value)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            delay = date.timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError, AttributeError):
+            return 0.0
+    return max(0.0, delay) if math.isfinite(delay) else 0.0
+
+
+def _retry_delay(attempt: int, *, network=False) -> float:
+    return min(_MAX_RETRY_WAIT, (2.0 if network else 5.0) * 2 ** min(attempt, 6))
+
+
+def _shared_monotonic() -> float:
+    # In Python 3.9 on macOS, time.monotonic() has a process-local origin.
+    # Explicit CLOCK_MONOTONIC keeps the origin shared across Python versions.
+    if hasattr(time, "clock_gettime") and hasattr(time, "CLOCK_MONOTONIC"):
+        return time.clock_gettime(time.CLOCK_MONOTONIC)
+    if sys.platform == "darwin" and sys.version_info < (3, 10):
+        raise BackendError("A shared monotonic clock is required for Semantic Scholar pacing", kind="config")
+    return time.monotonic()
+
+
+def _write_request_clock(path: Path, delay: float, *, pending=False) -> None:
+    now = _shared_monotonic()
+    state = {"version": 2, "pending": pending, "last_monotonic": now, "next_monotonic": now + delay,
+             "next_wall": time.time() + delay}
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=".request-", delete=False) as handle:
+            temporary = Path(handle.name)
+            os.chmod(temporary, 0o600)
+            json.dump(state, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
+
+
+@contextmanager
+def _request_slot(provider):
+    """One local-user S2 queue across endpoints, threads, processes and installs."""
+    slot = {"delay": _S2_REQUEST_INTERVAL}
+    if provider != "semanticscholar":
+        yield slot
+        return
+    try:
+        base = os.environ.get("XDG_CACHE_HOME") or os.environ.get("LOCALAPPDATA")
+        if base and not Path(base).is_absolute():
+            raise ValueError("the cache directory must be absolute to share the request queue")
+        folder = (Path(base) if base else Path.home() / ".cache") / "scitech-librarian" / "http"
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(folder, 0o700)
+        path = folder / "semanticscholar.json"
+        descriptor = os.open(folder / "semanticscholar.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        handle = os.fdopen(descriptor, "r+b")
+    except (OSError, ValueError) as error:
+        raise BackendError(f"Semantic Scholar pacing state unavailable: {error}", kind="config") from None
+    with handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                if os.fstat(handle.fileno()).st_size == 0:
+                    handle.write(b"\0")
+                    handle.flush()
+                handle.seek(0)
+                while True:
+                    try:
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as error:
+                        if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                            raise
+                        time.sleep(0.1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            if path.exists():
+                state = json.loads(path.read_text(encoding="utf-8"))
+                fields = ("last_monotonic", "next_monotonic", "next_wall")
+                if (not isinstance(state, dict) or state.get("version") != 2
+                        or type(state.get("pending")) is not bool
+                        or any(type(state.get(k)) not in (int, float) or not math.isfinite(state[k])
+                               for k in fields)
+                        or state["next_monotonic"] < state["last_monotonic"]):
+                    raise ValueError("invalid Semantic Scholar timing state")
+                if state["pending"]:
+                    raise BackendError("An earlier Semantic Scholar request did not finalize. "
+                                       "Stop other workers and review its outcome and provider cooldown "
+                                       f"before resetting {path}", kind="config")
+                now = _shared_monotonic()
+                # Monotonic clocks are shared across local processes. After a
+                # reboot resets that clock, retain any wall-clock cooldown.
+                remaining = (state["next_monotonic"] - now if now >= state["last_monotonic"]
+                             else state["next_wall"] - time.time())
+                # Older completed state may have reserved only one second.
+                remaining += max(0.0, _S2_REQUEST_INTERVAL
+                                 - (state["next_monotonic"] - state["last_monotonic"]))
+                if remaining > _MAX_RETRY_WAIT:
+                    raise BackendError(f"Semantic Scholar cooldown: retry after {math.ceil(remaining)} seconds",
+                                       kind="rate", code=429)
+                if remaining > 0:
+                    time.sleep(remaining)
+            # A reservation must be writable before issuing any HTTP request.
+            _write_request_clock(path, _S2_REQUEST_INTERVAL, pending=True)
+        except (OSError, ValueError) as error:
+            raise BackendError(f"Semantic Scholar pacing state unavailable: {error}", kind="config") from None
+        try:
+            yield slot
+        finally:
+            try:
+                # Keep the lock through the operation: queued requests cannot
+                # bunch together after a delayed worker or a slow response.
+                _write_request_clock(path, max(_S2_REQUEST_INTERVAL, slot["delay"]))
+            except OSError as error:
+                raise BackendError(f"Semantic Scholar pacing state unavailable: {error}", kind="config") from None
+
+
+class _ProviderRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, newurl):
+        if "semanticscholar" in (_contact_provider(request.full_url), _contact_provider(newurl)):
+            # Automatic redirect requests happen inside urllib and would skip
+            # admission. Keep the failure visible; use the intended API URL explicitly.
+            fp.close()
+            raise BackendError("API redirect involving Semantic Scholar was not followed; "
+                               "configure the documented endpoint explicitly", kind="query", code=code)
+        return super().redirect_request(request, fp, code, message, headers, newurl)
+
+
+def _open_http(request, *, timeout):
+    return urllib.request.build_opener(_ProviderRedirectHandler()).open(request, timeout=timeout)
+
+
 def _get(url: str, headers: dict | None = None, tries: int = 3,
          timeout: float | None = None) -> bytes:
-    hdr = {"User-Agent": f"scitech-librarian/{VERSION} (mailto:{CONTACT})", **(headers or {})}
+    provider = _contact_provider(url)
+    contact = contact_for(provider) if provider else ""
+    agent = f"scitech-librarian/{VERSION}" + (f" (mailto:{contact})" if contact else "")
+    hdr = {"User-Agent": agent, **(headers or {})}
     secrets = [v.removeprefix("Bearer ") for k, v in hdr.items()
                if re.search("authorization|token|key", k, re.I) and v]
     secrets.extend(v for k, v in urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query)
-                   if re.search("token|key|password", k, re.I) and v)
+                   if _private_param(k) and v)
+    secrets.extend(v for v in (CONTACT, contact) if v)
     tmo = timeout or TIMEOUT
     last, last_kind, last_code = None, "network", None
     for attempt in range(tries):
         if attempt:
             print(f" retry {attempt+1}/{tries}...", end="", flush=True)
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=tmo) as r:
-                return r.read()
+            request = urllib.request.Request(url)
+            for key, value in hdr.items():
+                if key.casefold() in ("accept", "accept-language", "accept-encoding", "content-type"):
+                    request.add_header(key, value)
+                else:
+                    # Provider identity and credentials apply to this endpoint,
+                    # not a different host selected by an HTTP redirect.
+                    request.add_unredirected_header(key, value)
+            with _request_slot(provider) as slot:
+                try:
+                    with _open_http(request, timeout=tmo) as r:
+                        return r.read()
+                except urllib.error.HTTPError as error:
+                    if error.code in _RETRYABLE_HTTP:
+                        slot["delay"] = max(_retry_delay(attempt), _retry_after(error.headers))
+                    try:
+                        body = _redact(error.read().decode("utf-8", "replace"), secrets)[:400]
+                    finally:
+                        error.close()
+                    raise
+                except BackendError:
+                    raise
+                except Exception:
+                    slot["delay"] = _retry_delay(attempt, network=True)
+                    raise
         except urllib.error.HTTPError as e:
-            body = _redact(e.read().decode("utf-8", "replace"), secrets)[:400]
             last = f"HTTP {e.code}: {body}"
             last_kind, last_code = _http_kind(e.code), e.code
             if e.code in (401, 403):
                 raise BackendError(
                     f"{last}\n      -> Check the API key, provider entitlement and any institutional network requirements.",
                     kind="auth", code=e.code) from None
-            if e.code == 429 and "budget" in body.lower():
+            if provider == "openalex" and e.code == 429 and "budget" in body.lower():
                 raise BackendError(
                     f"{last}\n      -> OpenAlex daily free budget exhausted (resets at midnight UTC). "
                     f"Set OPENALEX_API_KEY in the environment or .env (free key, prepaid "
                     f"credits raise the "
                     f"budget: https://openalex.org/pricing) or rerun tomorrow.",
                     kind="rate", code=e.code) from None
-            if e.code in (429, 500, 502, 503):
-                time.sleep(5 * (attempt + 1))
-                continue
-            raise BackendError(last, kind=last_kind, code=e.code) from None
+            if e.code not in _RETRYABLE_HTTP:
+                raise BackendError(last, kind=last_kind, code=e.code) from None
+            delay = max(_retry_delay(attempt), _retry_after(e.headers))
+            if delay > _MAX_RETRY_WAIT:
+                raise BackendError(f"{last}\n      -> Retry deferred for {math.ceil(delay)} seconds (Retry-After).",
+                                   kind=last_kind, code=e.code) from None
+        except BackendError:
+            raise
         except Exception as e:  # noqa: BLE001
             last = f"{type(e).__name__}: {_redact(str(e), secrets)}"
             last_kind, last_code = "network", None
-        time.sleep(max(3 if url.startswith("https://export.arxiv.org/") else 0, 2 * (attempt + 1)))
+            delay = max(3 if url.startswith("https://export.arxiv.org/") else 0,
+                        _retry_delay(attempt, network=True))
+        if attempt + 1 < tries:
+            time.sleep(delay)
     raise BackendError(f"failed after {tries} tries: {last}", kind=last_kind, code=last_code)
 
 
@@ -368,15 +579,189 @@ def is_junk(rec: dict) -> bool:
     return bool(JUNK_VENUE.search(j) or JUNK_VENUE_CASED.search(j))
 
 
-def _rec(title, year, doi, journal, authors, url, abstract="", cited=0, issn="") -> dict:
+def _provider_citations(row):
+    """Keep a provider's negative observation alongside an unknown usable count."""
+    value = row.get("cited_by")
+    if value is None or (type(value) is int and value >= 0):
+        return row
+    if value == "":
+        return dict(row, cited_by=None)
+    count = int(value)
+    if count < 0 or (isinstance(value, float) and value < 0):
+        return dict(row, cited_by=None, reported_cited_by=value)
+    return dict(row, cited_by=count)
+
+
+def _rec(title, year, doi, journal, authors, url, abstract="", cited=None, issn="") -> dict:
     if isinstance(issn, list):
-        issn = issn[0] if issn else ""
+        issn = next((s for s in issn if isinstance(s, str) and s.strip()), "")
     doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", (doi or "").strip(), flags=re.I)
-    return {"title": (title or "").strip(), "year": str(year or ""),
-            "doi": doi,
-            "journal": (journal or "").strip(), "authors": [a for a in (authors or []) if a],
-            "url": url or "", "abstract": (abstract or "").strip(), "cited_by": int(cited or 0),
-            "issn": (issn or "").strip()}
+    row = {"title": (title or "").strip(), "year": str(year or ""), "doi": doi,
+           "journal": (journal or "").strip(), "authors": [a for a in (authors or []) if a],
+           "url": url or "", "abstract": (abstract or "").strip(), "cited_by": cited,
+           "issn": (issn or "").strip()}
+    return _provider_citations(row)
+
+
+BIBLIOGRAPHY_TEXT_FIELDS = ("publication_type", "container_title", "volume", "issue", "pages", "publisher",
+               "isbn", "institution", "genre", "number")
+BIBLIOGRAPHY_NAME_FIELDS = ("author_names", "editor_names")
+BIBLIOGRAPHY_FIELDS = (*BIBLIOGRAPHY_TEXT_FIELDS, "editors", *BIBLIOGRAPHY_NAME_FIELDS)
+_CSL_NAME_TEXT_FIELDS = ("literal", "family", "given", "non-dropping-particle", "dropping-particle", "suffix")
+_CSL_NAME_BOOL_FIELDS = ("comma-suffix", "static-ordering", "parse-names")
+_BIBLIOGRAPHY_ALIASES = {"journal-article": "article-journal", "journal article": "article-journal",
+            "book-chapter": "chapter", "book-section": "chapter", "incollection": "chapter",
+            "inbook": "chapter", "proceedings-article": "paper-conference",
+            "conference-paper": "paper-conference", "inproceedings": "paper-conference",
+            "edited-book": "book", "monograph": "book", "dissertation": "thesis",
+            "technical-report": "report"}
+_BIBLIOGRAPHY_BIB_TYPES = {"article-journal": "article", "article": "misc", "book": "book",
+             "chapter": "incollection", "paper-conference": "inproceedings", "proceedings": "proceedings",
+             "report": "techreport", "thesis": "misc", "document": "misc"}
+_BIBLIOGRAPHY_CSL_TYPES = {"article-journal": "article-journal", "article": "article", "book": "book",
+             "chapter": "chapter", "paper-conference": "paper-conference", "proceedings": "book",
+             "report": "report", "thesis": "thesis", "document": "document"}
+_BIBLIOGRAPHY_RIS_TYPES = {"article-journal": "JOUR", "article": "GEN", "book": "BOOK", "chapter": "CHAP",
+             "paper-conference": "CPAPER", "proceedings": "CONF", "report": "RPRT", "thesis": "THES",
+             "document": "GEN"}
+
+
+def _bibliography_metadata(record):
+    """Return supplied fields only; an absent field never acquires a default."""
+    result = {}
+    for field in BIBLIOGRAPHY_TEXT_FIELDS:
+        value = record.get(field)
+        if value is None:
+            continue
+        if type(value) is int and field in ("volume", "issue", "pages", "number"):
+            value = str(value)
+        if not isinstance(value, str):
+            raise ValueError(f"expected {field} as text")
+        if value.strip():
+            result[field] = value.strip()
+    if "publication_type" in result:
+        value = result["publication_type"]
+        result["publication_type"] = _BIBLIOGRAPHY_ALIASES.get(value.casefold(), value)
+    editors = record.get("editors")
+    if editors is not None:
+        if isinstance(editors, str):
+            editors = [part.strip() for part in re.split(r";|\band\b", editors) if part.strip()]
+        if not isinstance(editors, (list, tuple)) or any(not isinstance(name, str) for name in editors):
+            raise ValueError("expected editor names as text")
+        names = [name.strip() for name in editors if name.strip()]
+        if names:
+            result["editors"] = names
+    for field in BIBLIOGRAPHY_NAME_FIELDS:
+        if field in record:
+            _validate_name_details(record[field])
+            if record[field]:
+                result[field] = record[field]
+    for field in ("bibliography_conflicts", "bibliography_evidence"):
+        if field in record:
+            _validate_bibliography_conflicts(record[field])
+            result[field] = record[field]
+    return result
+
+
+def _validate_bibliography_conflicts(conflicts):
+    if not isinstance(conflicts, dict):
+        raise ValueError("invalid bibliography_conflicts")
+    for field, observations in conflicts.items():
+        if field not in BIBLIOGRAPHY_FIELDS or not isinstance(observations, list):
+            raise ValueError("invalid bibliography_conflicts")
+        for observation in observations:
+            if not isinstance(observation, dict) or not isinstance(observation.get("source"), str):
+                raise ValueError("invalid bibliography_conflicts observation")
+            value = observation.get("value")
+            if field == "editors":
+                valid = isinstance(value, list) and all(isinstance(name, str) for name in value)
+            elif field in BIBLIOGRAPHY_NAME_FIELDS:
+                _validate_name_details(value)
+                valid = True
+            else:
+                valid = isinstance(value, str)
+            if not valid:
+                raise ValueError("invalid bibliography_conflicts value")
+
+
+def _validate_name_details(details):
+    if not isinstance(details, list):
+        raise ValueError("expected structured names as an array")
+    for person in details:
+        if (not isinstance(person, dict) or not isinstance(person.get("display"), str)
+                or not person["display"].strip()
+                or not any(person.get(field) for field in ("literal", "family", "given"))
+                or any(field not in (*_CSL_NAME_TEXT_FIELDS, *_CSL_NAME_BOOL_FIELDS, "display") for field in person)
+                or any(not isinstance(person[field], str) for field in (*_CSL_NAME_TEXT_FIELDS, "display") if field in person)
+                or any(type(person[field]) is not bool for field in _CSL_NAME_BOOL_FIELDS if field in person)):
+            raise ValueError("invalid structured name")
+
+
+def _csl_name(person):
+    """Render only explicitly supplied name parts, including both particle kinds."""
+    family = " ".join(filter(None, (person.get("non-dropping-particle"), person.get("family"))))
+    given = " ".join(filter(None, (person.get("given"), person.get("dropping-particle"))))
+    return person.get("literal") or ", ".join(filter(None, (family, given, person.get("suffix"))))
+
+
+def _bibliography_name_metadata(record):
+    result = {}
+    for field, byline in zip(BIBLIOGRAPHY_NAME_FIELDS, ("authors", "editors")):
+        if field in record:
+            _validate_name_details(record[field])
+            if record[field] and [person["display"] for person in record[field]] == (record.get(byline) or []):
+                result[field] = record[field]
+    return result
+
+
+def _crossref_name_details(items):
+    result = []
+    for person in items or []:
+        if not isinstance(person, dict):
+            continue
+        display = person.get("literal") or person.get("name") or f"{person.get('given') or ''} {person.get('family') or ''}".strip()
+        if display:
+            if person.get("literal") or person.get("name"):
+                details = {"literal": person.get("literal") or person["name"]}
+            else:
+                details = {field: person[field] for field in (*_CSL_NAME_TEXT_FIELDS, *_CSL_NAME_BOOL_FIELDS) if field in person}
+            result.append(dict(details, display=display))
+    return result
+
+
+def _csl_people(names, details=None):
+    """Use source name identity when available; retain legacy string handling."""
+    if details is not None:
+        _validate_name_details(details)
+        if [person["display"] for person in details] == list(names):
+            return [{field: value for field, value in person.items() if field != "display"} for person in details]
+        # Corrected/reordered display names cannot reuse stale structured identity.
+        return [{"literal": name.strip()} for name in names if name.strip()]
+    result = []
+    for name in names:
+        name = name.strip()
+        family, _, given = name.partition(", ")
+        if family and given and name.count(",") == 1:
+            result.append({"family": family, "given": given})
+        elif name:
+            result.append({"literal": name})
+    return result
+
+
+def _require_reference(row):
+    """Require at least one bibliographic field supplied by the provider."""
+    if not isinstance(row, dict):
+        raise ValueError("expected a record object")
+    for key in ("title", "year", "doi", "journal", "authors", "url", "abstract", "issn"):
+        value = row.get(key)
+        if key == "year" and type(value) is int and value > 0:
+            return row
+        if key == "doi" and isinstance(value, str):
+            value = doi_key(value)
+        values = value if isinstance(value, (list, tuple)) else (value,)
+        if any(isinstance(v, str) and v.strip() for v in values):
+            return row
+    raise ValueError("no bibliographic fields")
 
 
 # ---------------------------------------------------------------------------
@@ -402,25 +787,68 @@ class ProviderPage(NamedTuple):
     rows: list
     response: object
     error: str = ""
+    returned: int | None = None  # Response entries before a cap or counts-only mode omits them.
+    entry_digest: bytes | None = None  # Ordered source entries, before normalization or a retrieval cap.
+    repeat_of: int | None = None
+
+    def failure(self) -> BackendError | None:
+        returned = len(self.rows) if self.returned is None else self.returned
+        hits = _reported_total(self.total)
+        if hits == 0 and returned:
+            message = f"Provider reported 0 hits despite returning records on this page (n = {returned})."
+            if self.error:
+                message += " " + self.error
+            return BackendError(message, kind="count_mismatch")
+        if self.error or hits is None:
+            return BackendError(self.error or "Provider response has no valid hit total",
+                                kind="repeated_page" if self.repeat_of is not None else "other")
+        return None
+
+
+def _page_digest(entries, *, archived=False):
+    payload = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if archived and b"[redacted]" in payload:
+        return None
+    return hashlib.sha256(payload).digest()
+
+
+def _atom_entry_text(entries):
+    return [ET.tostring(entry, encoding="unicode").rstrip() for entry in entries]
 
 
 def _paged_backend(pages):
     """Keep the historical (total, records) API and expose pages to archive writers."""
     def fetch(query, want):
         total, records = None, []
-        for page in pages(query, want):
+        for page in fetch.pages(query, want):
             total = page.total
             records.extend(page.rows)
-            if page.error:
-                raise BackendError(page.error)
-            if total is None:
-                raise BackendError("Provider response has no valid hit total")
+            error = page.failure()
+            if error:
+                raise error
         return total, records
-    fetch.pages = pages
+    fetch._provider_pages = pages
+    fetch.pages = lambda query, want: _search_pages(fetch, query, want)
     return fetch
 
 
 _arxiv_last_request = None
+
+
+def _arxiv_record(entry):
+    row = _rec((entry.findtext(f"{_ATOM}title") or "").replace("\n", " "),
+               (entry.findtext(f"{_ATOM}published") or "")[:4],
+               entry.findtext(f"{_ARX}doi"), entry.findtext(f"{_ARX}journal_ref"),
+               [a.findtext(f"{_ATOM}name") for a in entry.findall(f"{_ATOM}author")],
+               entry.findtext(f"{_ATOM}id"), (entry.findtext(f"{_ATOM}summary") or "").replace("\n", " "))
+    _require_reference(row)
+    row["journal"] = row["journal"] or "arXiv preprint"
+    identifier = re.fullmatch(r"https?://(?:www\.)?arxiv\.org/abs/"
+                              r"([0-9]{4}\.[0-9]{4,5}|[a-z.-]+/[0-9]{7})(?:v[1-9][0-9]*)?",
+                              row["url"], flags=re.I)
+    if identifier:
+        row["provider_record_id"] = identifier[1]
+    return row
 
 
 @_paged_backend
@@ -444,19 +872,9 @@ def bk_arxiv(q, want):
         entries = root.findall(f"{_ATOM}entry")
         if entries and "/api/errors" in (entries[0].findtext(f"{_ATOM}id") or ""):
             raise BackendError(entries[0].findtext(f"{_ATOM}summary") or "arXiv returned an error", kind="query")
-        recs = []
-        for e in entries[:n if want else 0]:
-            doi_el = e.find(f"{_ARX}doi")
-            jr = e.find(f"{_ARX}journal_ref")
-            recs.append(_rec(
-                (e.findtext(f"{_ATOM}title") or "").replace("\n", " "),
-                (e.findtext(f"{_ATOM}published") or "")[:4],
-                doi_el.text if doi_el is not None else "",
-                jr.text if jr is not None else "arXiv preprint",
-                [a.findtext(f"{_ATOM}name") for a in e.findall(f"{_ATOM}author")],
-                e.findtext(f"{_ATOM}id"),
-                (e.findtext(f"{_ATOM}summary") or "").replace("\n", " ")))
-        yield ProviderPage(total, recs, response.decode("utf-8", "replace"))
+        recs, error = _parse_page(enumerate(entries[:n if want else 0], 1), _arxiv_record)
+        digest = _page_digest(_atom_entry_text(entries)) if recs else None
+        yield ProviderPage(total, recs, response.decode("utf-8", "replace"), error, len(entries), digest)
         start += len(recs)
         if not recs or total is None or start >= min(want, total):
             return
@@ -482,7 +900,8 @@ def read_oa_cache(path):
 
 def unpaywall_cached(dois, cfile: Path, progress=None, sleep: float = 0.1, *, errors=None) -> dict:
     """Cache successful OA lookups. Failed or interrupted DOIs remain retryable."""
-    if not CONTACT:
+    contact = contact_for("unpaywall")
+    if not contact:
         raise RuntimeError(NO_CONTACT_MSG)
     errors = {} if errors is None else errors
     cache = read_oa_cache(cfile)
@@ -516,22 +935,25 @@ def unpaywall_cached(dois, cfile: Path, progress=None, sleep: float = 0.1, *, er
                 errors.setdefault(doi, {"kind": "interrupted", "code": None})
     if pending or not cfile.exists():
         checkpoint()
-    return cache
+    # A legacy cached link can still echo the contact. Scrub the copy used by new records.
+    return {doi: _safe_response(row, tuple(v for v in (CONTACT, contact) if v), prose=True) for doi, row in cache.items()}
 
 
 def unpaywall(doi: str) -> dict:
     """Return a confirmed open/closed answer and the best legal link, if present."""
     if not doi:
         return {}
-    query = urllib.parse.urlencode({"email": CONTACT})
+    contact = contact_for("unpaywall")
+    if not contact:
+        raise RuntimeError(NO_CONTACT_MSG)
+    query = urllib.parse.urlencode({"email": contact})
     d = _json(f"https://api.unpaywall.org/v2/{urllib.parse.quote(doi)}?{query}")
     if not isinstance(d, dict) or not isinstance(d.get("is_oa"), bool):
         raise BackendError("Unpaywall response lacked a boolean is_oa", kind="response")
     loc = d.get("best_oa_location") or {}
-    return {"is_oa": bool(d.get("is_oa")),
-            "oa_pdf": loc.get("url_for_pdf") or "",
-            "oa_url": loc.get("url") or "",
-            "oa_version": loc.get("version") or ""}
+    return _safe_response({"is_oa": d["is_oa"], "oa_pdf": loc.get("url_for_pdf") or "",
+                           "oa_url": loc.get("url") or "", "oa_version": loc.get("version") or ""},
+                          tuple(v for v in (CONTACT, contact) if v), prose=True)
 
 
 # ---------------------------------------------------------------------------
@@ -541,6 +963,7 @@ def unpaywall(doi: str) -> dict:
 #   syntax   how to render the structural query in this engine's grammar
 #   request  url, param templates ({q} query, {n} page size, {page}/{start}/
 #            {cursor} pagination, {contact} CONTACT_EMAIL), paging style
+#            offset_base adjusts zero-based offsets for APIs such as IEEE
 #   auth     env var + header template; "optional": true = use if present
 #   parse    dotted paths for total / items / record fields
 # Field path DSL: dots descend, [0] indexes, [] maps over a list, "a|b" tries
@@ -570,6 +993,9 @@ DEFAULT_BACKENDS: dict[str, dict] = {
         "parse": {"total": "meta.count", "items": "results",
                   "fields": {"title": "display_name", "year": "publication_year",
                              "doi": "doi",
+                             "publication_type": "type", "volume": "biblio.volume", "issue": "biblio.issue",
+                             "first_page": "biblio.first_page", "last_page": "biblio.last_page",
+                             "container_title": "primary_location.source.display_name",
                              "journal": "primary_location.source.display_name",
                              "issn": "primary_location.source.issn_l",
                              "authors": "authorships[].author.display_name",
@@ -594,7 +1020,7 @@ DEFAULT_BACKENDS: dict[str, dict] = {
                              "doi": "metadata.dois[0].value",
                              "journal": {"path": "metadata.publication_info[0].journal_title",
                                          "default": "INSPIRE record"},
-                             "authors": {"path": "metadata.authors[].full_name", "limit": 12},
+                             "authors": "metadata.authors[].full_name",
                              "url": {"path": "links.json",
                                      "template": "https://inspirehep.net/literature/{id}",
                                      "vars": {"id": "id"}}}},
@@ -629,6 +1055,12 @@ DEFAULT_BACKENDS: dict[str, dict] = {
                   "fields": {"title": {"path": "title", "join": " "},
                              "year": "issued.date-parts[0][0]", "doi": "DOI",
                              "journal": {"path": "container-title", "join": " "},
+                             "publication_type": "type", "volume": "volume", "issue": "issue", "pages": "page",
+                             "publisher": "publisher", "isbn": "ISBN[0]",
+                             "container_title": {"path": "container-title", "join": " "},
+                             "editors": {"path": "editor[]", "transform": "given_family_literal"},
+                             "author_names": {"path": "author[]", "transform": "crossref_name_details"},
+                             "editor_names": {"path": "editor[]", "transform": "crossref_name_details"},
                              "issn": "ISSN[0]",
                              "authors": {"path": "author[]", "transform": "given_family"},
                              "url": "URL", "abstract": "abstract",
@@ -694,6 +1126,22 @@ DEFAULT_BACKENDS: dict[str, dict] = {
                              "url": "prism:url", "abstract": "dc:description",
                              "cited": "citedby-count"}},
     },
+    "ieee": {
+        "syntax": {},
+        "auth": {"env": "IEEE_API_KEY", "param": "apikey",
+                 "hint": "approved metadata key at https://developer.ieee.org/getting_started; "
+                         "a 403 Developer Inactive response requires account activation or provider approval"},
+        "request": {"url": "https://ieeexploreapi.ieee.org/api/v1/search/articles",
+                    "params": {"querytext": "{q}", "format": "json", "max_records": "{n}",
+                               "start_record": "{start}", "sort_field": "article_number", "sort_order": "asc"},
+                    "paging": {"style": "offset", "offset_base": 1, "size": 200, "sleep": 0.35}},
+        "parse": {"total": "total_records", "items": "articles", "record_id": "article_number",
+                  "fields": {"title": "title", "year": {"path": "publication_year", "first4": True},
+                             "doi": "doi", "journal": "publication_title", "issn": "issn",
+                             "authors": "authors.authors[].full_name",
+                             "url": "html_url|abstract_url", "abstract": "abstract",
+                             "cited": "citing_paper_count"}},
+    },
     "wos": {
         "syntax": {"outer": "TS=({q})"},
         "auth": {"env": "WOS_STARTER_KEY", "header": "X-ApiKey",
@@ -707,7 +1155,7 @@ DEFAULT_BACKENDS: dict[str, dict] = {
                              "issn": "identifiers.issn|identifiers.eissn",
                              "authors": "names.authors[].displayName",
                              "url": "links.record",
-                             "cited": {"path": "citations[0].count", "default": 0}}},
+                             "cited": "citations[0].count"}},
     },
 }
 
@@ -751,20 +1199,27 @@ TRANSFORMS = {
         w for w, _ in sorted(((w, p) for w, ps in inv.items() for p in ps),
                              key=lambda x: x[1]))
                                      if isinstance(inv, dict) and inv else "",
-    "given_family": lambda items: [f"{a.get('given', '')} {a.get('family', '')}".strip()
+    "given_family": lambda items: [a.get("literal") or a.get("name") or f"{a.get('given') or ''} {a.get('family') or ''}".strip()
                                    for a in (items or []) if isinstance(a, dict)],
+    "given_family_literal": lambda items: [a.get("literal") or a.get("name") or
+        f"{a.get('given') or ''} {a.get('family') or ''}".strip()
+        for a in (items or []) if isinstance(a, dict)],
+    "crossref_name_details": _crossref_name_details,
 }
 
 
-def _field(item: dict, spec):
+def _field(item: dict, spec, *, defaults=True):
     if isinstance(spec, str):
         return _extract(item, spec)
     val = _extract(item, spec["path"]) if "path" in spec else None
     if "transform" in spec:
         val = TRANSFORMS[spec["transform"]](val)
     if not val and "template" in spec:
-        vars_ = {k: (_extract(item, p) or "") for k, p in spec.get("vars", {}).items()}
-        val = spec["template"].format(**vars_)
+        vars_ = {k: _extract(item, p) for k, p in spec.get("vars", {}).items()}
+        if all(type(v) in (str, int) and str(v).strip() for v in vars_.values()):
+            rendered = spec["template"].format(**vars_)
+            if defaults or (vars_ and rendered != spec["template"]):
+                val = rendered
     if val and spec.get("first4"):
         val = str(val)[:4]
     if isinstance(val, list) and "join" in spec:
@@ -775,7 +1230,7 @@ def _field(item: dict, spec):
         val = val[:spec["limit"]]
     if spec.get("int"):
         val = int(val or 0)
-    if val in (None, "", []):
+    if defaults and val in (None, "", []):
         val = spec.get("default", val)
     return val
 
@@ -790,20 +1245,20 @@ def _auth_headers(entry: dict) -> dict:
     hdr.update(auth.get("static", {}))
     specs = [auth] + list(auth.get("extra", []))
     for a in specs:
-        if a.get("param"):                 # sent as a query parameter, see _auth_params
-            continue
         val = os.environ.get(a["env"], "")
         if not val:
             if a.get("optional"):
                 continue
             raise BackendError(f"{a['env']} not set in the environment or .env"
                                f" -- {a.get('hint', 'see .env.example')}", kind="config")
+        if a.get("param"):                 # required query keys are validated before contact, too
+            continue
         hdr[a["header"]] = a.get("value", "{key}").format(key=val)
     return hdr
 
 
 def _auth_params(entry: dict) -> dict:
-    """Auth specs with "param" are query parameters (OpenAlex api_key)."""
+    """Auth specs with "param" are query parameters (OpenAlex api_key, IEEE apikey)."""
     auth = entry.get("auth") or {}
     out = {}
     for a in [auth] + list(auth.get("extra", [])) if auth else []:
@@ -812,26 +1267,145 @@ def _auth_params(entry: dict) -> dict:
     return out
 
 
-def _parse_page(items, fields):
+# Public work identifiers from the built-in endpoints. Prior archives can replay
+# their original provider definitions with the same request and parse settings.
+_WORK_ID_PATHS = {DEFAULT_BACKENDS[name]["request"]["url"]: path for name, path in (
+    ("openalex", "id"), ("inspire", "id"), ("semanticscholar", "paperId"), ("core", "id"),
+    ("ads", "bibcode"), ("scopus", "eid|dc:identifier"), ("wos", "uid"), ("crossref", "DOI"))}
+
+
+def _json_record(item, fields, record_id_path=None):
+    if not isinstance(item, dict):
+        raise ValueError("expected a record object")
+    f = {k: _field(item, spec, defaults=False) for k, spec in fields.items()}
+    _require_reference(f)
+    # Display defaults may enrich a real record, but cannot establish that one exists.
+    for k, spec in fields.items():
+        if f[k] in (None, "", []) and isinstance(spec, dict) and ("default" in spec or "template" in spec):
+            f[k] = _field(item, spec)
+    row = _rec(f.get("title"), f.get("year"), f.get("doi"), f.get("journal"),
+               f.get("authors"), f.get("url"), f.get("abstract"), f.get("cited"), f.get("issn"))
+    if not f.get("pages") and f.get("first_page") not in (None, ""):
+        first, last = f["first_page"], f.get("last_page")
+        if type(first) not in (str, int) or last is not None and type(last) not in (str, int):
+            raise ValueError("expected page labels as text")
+        f["pages"] = str(first)
+        if last not in (None, "") and str(last) != str(first):
+            f["pages"] += "-" + str(last)
+    row.update(_bibliography_metadata(f))
+    if record_id_path:
+        identifier = _extract(item, record_id_path)
+        if type(identifier) in (str, int) and str(identifier).strip():
+            row["provider_record_id"] = str(identifier).strip()
+    return row
+
+
+def _parse_page(numbered_items, parse_record, *args):
     records, problems = [], []
-    for i, item in enumerate(items, 1):
+    for i, item in numbered_items:
         try:
-            if not isinstance(item, dict):
-                raise ValueError("expected a record object")
-            f = {k: _field(item, spec) for k, spec in fields.items()}
-            records.append(_rec(f.get("title"), f.get("year"), f.get("doi"),
-                                f.get("journal"), f.get("authors"), f.get("url"),
-                                f.get("abstract"), f.get("cited"), f.get("issn")))
+            records.append(_provider_citations(parse_record(item, *args)))
         except (TypeError, ValueError, AttributeError, KeyError) as e:
             problems.append(f"row {i}: {e}")
     error = "Malformed provider records: " + ", ".join(problems) if problems else ""
     return records, error
 
 
-def _make_fetch(entry: dict):
+def _numbered_entries(items, parse):
+    if not isinstance(items, list):
+        return None
+    return [(i, row) for i, row in enumerate(items, 1)
+            if not (parse.get("drop_error_items") and isinstance(row, dict) and "error" in row)]
+
+
+def _archived_replay_spans(directory, block, backend, definition, call):
+    """Locate repeated entry batches in a formerly successful call, in original occurrence order."""
+    seen, spans, offset = {}, [], 0
+    limit = call["requested_limit"]
+    for number, path in enumerate(sorted(directory.glob("*.json")), 1):
+        page = json.loads(path.read_text(encoding="utf-8"))
+        if (path.name != f"{number:06d}.json" or page["page"] != number
+                or page["block"] != block or page["backend"] != backend or offset >= limit):
+            return []
+        body = page["response"]
+        if definition.get("driver") == "arxiv":
+            entries = _atom_entry_text(ET.fromstring(body).findall(f"{_ATOM}entry"))
+        else:
+            parse = definition["parse"]
+            numbered = _numbered_entries(_extract(body, parse["items"]), parse)
+            if numbered is None:
+                return []
+            entries = [item for _, item in numbered]
+        size = min(len(entries), limit - offset)
+        digest = _page_digest(entries, archived=True) if entries else None
+        if digest is not None:
+            if digest in seen:
+                first, start = seen[digest]
+                spans.append((number, first, offset, start, size))
+            else:
+                seen[digest] = number, offset
+        offset += size
+    return spans if offset == call["retrieved"] else []
+
+
+def archived_replays(run, meta, kept, dropped):
+    """Reconcile old checkpoints only when their positions agree with the archived records."""
+    omit, issues = set(), {}
+    if meta.get("checked_repeated_pages") or not isinstance(meta.get("acquisition"), dict):
+        return omit, issues
+    directories = {p.parent.name: p.parent for p in (run / "pages").glob("*/000002.json")}
+    if not directories:
+        return omit, issues
+    try:
+        definitions = json.loads((run / "backends.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return omit, issues
+    by_call = defaultdict(dict)
+    fields = ("title", "doi", "year", "authors", "journal", "issn", "abstract", "url", "cited_by")
+    for rows, retained in ((kept, True), (dropped, False)):
+        for r in rows:
+            by_call[r.get("block"), r.get("backend")][r.get("occurrence_id")] = (
+                tuple(r.get(k) for k in fields), retained)
+    for block, calls in meta["acquisition"].items():
+        if not isinstance(calls, dict):
+            continue
+        for backend, call in calls.items():
+            stem = f"{block}_{backend}"
+            if (stem not in directories or not isinstance(call, dict)
+                    or call.get("stop_reason") not in ("requested_limit", "reported_total_reached")):
+                continue
+            try:
+                spans = _archived_replay_spans(directories[stem], block, backend, definitions[backend], call)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, ET.ParseError):
+                # Missing, corrupt or unsupported evidence cannot justify omitting records.
+                continue
+            if not spans:
+                continue
+            key = (block, backend)
+            issues[key] = " ".join(f"Archived page {n} repeats page {first}." for n, first, *_ in spans)
+            prefix = f"{meta.get('run_id') or run.name}/{stem}/"
+            pairs = [(prefix + str(offset + i), prefix + str(start + i))
+                     for _, _, offset, start, size in spans for i in range(size)]
+            observations = by_call[key]
+            if (len(observations) != call["retrieved"]
+                    or any(a not in observations or observations[a] != observations.get(b) for a, b in pairs)):
+                issues[key] += " The stored records disagree with the checkpoints. Verify the retrieval totals."
+                continue
+            omit.update(a for a, _ in pairs)
+            call["retrieved"] -= len(pairs)
+            call["retained"] = sum(retained for _, retained in observations.values()) - sum(
+                observations[a][1] for a, _ in pairs)
+            # Preserve the historical reason the driver stopped, even if it fetched later pages.
+            call["archived_stop_reason"] = call["stop_reason"]
+            call["stop_reason"] = "archived_repeated_page"
+    return omit, issues
+
+
+def _make_fetch(entry: dict, provider_name: str | None = None):
     """Compile one declarative backend entry into a (query, want) -> (total,
     records) function -- the same contract the hand-written backends had."""
     req, parse = entry["request"], entry["parse"]
+    record_id_path = parse.get("record_id", _WORK_ID_PATHS.get(req["url"]))
     paging = req.get("paging", {"style": "none"})
     style = paging.get("style", "none")
     size = paging.get("size", 100)
@@ -846,25 +1420,30 @@ def _make_fetch(entry: dict):
         while True:
             if want and style == "offset":
                 n = min(size, want - acquired)
-            subst = {"q": q, "n": n, "contact": CONTACT,
-                     "cursor": cursor, "page": page, "start": start}
-            params = {k: str(v).format(**subst) for k, v in req["params"].items()}
+            provider = _contact_provider(req["url"]) or provider_name
+            contact = contact_for(provider) if provider else CONTACT
+            subst = {"q": q, "n": n, "contact": contact,
+                     "cursor": cursor, "page": page, "start": start + paging.get("offset_base", 0)}
+            params = {k: str(v).format(**subst) for k, v in req["params"].items()
+                      if contact or str(v) != "{contact}"}
             params.update(_auth_params(entry))
             d = _json(req["url"] + "?" + urllib.parse.urlencode(params), hdr)
             total_path = parse["total"]
             if isinstance(total_path, dict):
                 total_path = total_path["path"]
             total = _reported_total(_extract(d, total_path))
-            items = (_extract(d, parse["items"]) or []) if want else []
-            if parse.get("drop_error_items") and isinstance(items, list):
-                items = [i for i in items if not isinstance(i, dict) or "error" not in i]
-            if isinstance(items, list):
-                recs, error = _parse_page(items[:want - acquired], parse["fields"])
+            items = (_extract(d, parse["items"]) or []) if want or total == 0 else []
+            numbered = _numbered_entries(items, parse)
+            if not want:
+                recs, error = [], ""
+            elif numbered is not None:
+                recs, error = _parse_page(numbered[:want - acquired], _json_record, parse["fields"], record_id_path)
             else:
                 recs, error = [], "Malformed provider response: expected a list of records"
-            yield ProviderPage(total, recs, d, error)
+            digest = _page_digest([item for _, item in numbered]) if recs else None
+            yield ProviderPage(total, recs, d, error, len(numbered) if numbered is not None else None, digest)
             acquired += len(recs)
-            if not want or total is None or not items or acquired >= min(want, total):
+            if not want or total is None or not numbered or acquired >= min(want, total):
                 break
             if style == "cursor":
                 next_cursor = _extract(d, paging["next"])
@@ -920,7 +1499,7 @@ def compile_backends(cfg: dict[str, dict]) -> dict:
     """-> {name: (fetch_fn, query_fn, required_env_or_None)}"""
     out = {}
     for name, entry in cfg.items():
-        fetch = DRIVERS[entry["driver"]](entry) if "driver" in entry else _make_fetch(entry)
+        fetch = DRIVERS[entry["driver"]](entry) if "driver" in entry else _make_fetch(entry, name)
         qfn = (lambda syn: lambda g, blk=None: build_query(g, syn, blk))(entry.get("syntax", {}))
         auth = entry.get("auth") or {}
         env = auth.get("env") if not auth.get("optional") else None
@@ -1006,15 +1585,22 @@ def _private_param(name):
                                "contactemail", "cookie")))
 
 
-def _redact(text, secrets=(), *, templates=False):
+def _redact(text, secrets=(), *, templates=False, prose=False):
     for secret in secrets:
         for value in {secret, urllib.parse.quote(secret, safe=""), urllib.parse.quote_plus(secret)}:
-            # A short key must not rewrite every matching letter in a
-            # hostname or a parser path in a saved provider definition.
-            if templates and len(value) < 8:
-                text = re.sub(r"(?<![\w{])" + re.escape(value) + r"(?![\w}])", "[redacted]", text)
-            else:
+            bounded = len(value) < 8 and (templates or prose)
+            escaped = value != secret and "%" in value and "%" in text
+            if not bounded and not escaped:
                 text = text.replace(value, "[redacted]")
+                continue
+            pattern = re.escape(value)
+            if escaped:
+                # Percent escapes allow either hex case. The credential itself is case-sensitive.
+                pattern = re.sub(r"%[0-9A-F]{2}", lambda m: f"(?i:{m[0]})", pattern)
+            if bounded:
+                word = r"[\w{}]" if templates else r"\w"
+                pattern = rf"(?<!{word}){pattern}(?!{word})"
+            text = re.sub(pattern, "[redacted]", text)
     def param(m):
         if templates and m[3] == "{contact}":
             return m[0]
@@ -1022,7 +1608,9 @@ def _redact(text, secrets=(), *, templates=False):
                 if _private_param(urllib.parse.unquote_plus(m[2])) else m[0])
     text = re.sub(r"""([?&])([^?&=\s"'#]+)=([^&#\s"']+)""", param, text)
     text = re.sub(r"(?i)(https?://)[^/@?#\s]+@", r"\1[redacted]@", text)
-    bearer = r"(?i)(\bBearer +)([^\s\"',;]+)"
+    # In a title or an abstract, "bearer" can also be an ordinary word.
+    prefix = r"\bAuthorization\s*:\s*Bearer +" if prose else r"\bBearer +"
+    bearer = rf"(?i)({prefix})([^\s\"',;]+)"
     return re.sub(bearer, lambda m: m[0] if templates and m[2] == "{key}" else m[1] + "[redacted]", text)
 
 
@@ -1046,10 +1634,11 @@ def _private_settings(entry):
             yield params, name
 
 
-def _provider_secrets(entry):
+def _provider_secrets(entry, provider_name=None):
     auth = entry.get("auth") or {}
     specs = [auth, *auth.get("extra", [])]
-    values = [CONTACT, *(os.environ.get(a.get("env", "")) for a in specs)]
+    provider = _contact_provider(entry.get("request", {}).get("url", "")) or entry.get("driver") or provider_name
+    values = [CONTACT, contact_for(provider) if provider else "", *(os.environ.get(a.get("env", "")) for a in specs)]
     for mapping, key in _private_settings(entry):
         literal = str(mapping[key])
         values.extend((literal, literal.removeprefix("Bearer ").removeprefix("Basic ")))
@@ -1061,12 +1650,12 @@ def _provider_secrets(entry):
     return tuple(sorted({v for v in values if v}, key=len, reverse=True))
 
 
-def _archived_backend(entry):
+def _archived_backend(entry, provider_name=None):
     definition = copy.deepcopy(entry)
     for mapping, key in _private_settings(definition):
         mapping[key] = "[redacted]"
     # A URL, hint or filter may repeat a credential declared elsewhere.
-    secrets = _provider_secrets(entry)
+    secrets = _provider_secrets(entry, provider_name)
     def scrub(value, name=None):
         if isinstance(value, dict):
             return {k: scrub(v, k) for k, v in value.items()}
@@ -1078,23 +1667,57 @@ def _archived_backend(entry):
     return scrub(definition)
 
 
-def _safe_response(value, secrets):
+def _safe_response(value, secrets, *, prose=False):
     if isinstance(value, str):
-        return _redact(value, secrets)
-    if isinstance(value, list):
-        return [_safe_response(v, secrets) for v in value]
+        return _redact(value, secrets, prose=prose and not value.lower().startswith(("http://", "https://")))
+    if isinstance(value, (list, tuple)):
+        return [_safe_response(v, secrets, prose=prose) for v in value]
     if isinstance(value, dict):
-        return {k: _safe_response(v, secrets) for k, v in value.items()}
+        result = {}
+        for key, item in value.items():
+            # Raw responses can use content as keys, e.g. the words of an OpenAlex abstract.
+            # Parsed record keys, in contrast, belong to Librarian's schema.
+            name = key if prose or not isinstance(key, str) else _redact(key, secrets, prose=True)
+            if name != key:
+                base, n = name, 1
+                while name in value or name in result:
+                    n += 1
+                    name = f"{base} ({n})"
+            result[name] = _safe_response(item, secrets, prose=prose)
+        return result
     return value
 
 
 def _search_pages(fetch, query, want):
-    if hasattr(fetch, "pages"):
-        yield from fetch.pages(query, want)
+    read_pages = getattr(fetch, "_provider_pages", None) or getattr(fetch, "pages", None)
+    if read_pages:
+        pages = read_pages(query, want)
     else:
         # External Python drivers using the original single-response interface.
         total, rows = fetch(query, want)
-        yield ProviderPage(total, rows, None)
+        pages = (ProviderPage(total, rows, None),)
+    seen = {}
+    for number, page in enumerate(pages, 1):
+        if want and read_pages and page.rows:
+            # Python drivers can expose an opaque response or just the supplied rows.
+            digest = page.entry_digest
+            if digest is None:
+                digest = _page_digest([page.response, page.rows])
+            if page.response is None:
+                page = page._replace(response=page.rows)
+            if digest in seen:
+                first = seen[digest]
+                message = f"Page {number} repeats page {first}. Retrieval stopped before counting it again."
+                yield page._replace(rows=[], repeat_of=first, error=" ".join(filter(None, (page.error, message))),
+                                    returned=len(page.rows) if page.returned is None else page.returned)
+                return
+            seen[digest] = number
+        valid, error = _parse_page(enumerate(page.rows, 1), _require_reference)
+        if error or (page.response is None and any("reported_cited_by" in r for r in valid)):
+            page = page._replace(error=" ".join(filter(None, [page.error, error])),
+                                 returned=len(page.rows) if page.returned is None else page.returned,
+                                 response=page.rows if page.response is None else page.response)
+        yield page._replace(rows=valid)
 
 
 def _outcome(entry, want, hits, retrieved, retained, error):
@@ -1109,7 +1732,7 @@ def _outcome(entry, want, hits, retrieved, retained, error):
     elif paging.get("style") == "none" and "size" in paging:
         effective_limit = min(want, paging["size"])
     if error:
-        reason = error["kind"] if error["kind"] in ("interrupted", "not_attempted") else "incomplete"
+        reason = error["kind"] if error["kind"] in ("interrupted", "not_attempted", "repeated_page") else "incomplete"
     elif not want:
         reason = "counts_only"
     elif hits > want:
@@ -1117,7 +1740,10 @@ def _outcome(entry, want, hits, retrieved, retained, error):
     else:
         reason = "reported_total_reached"
     params = request.get("params", {})
-    ordering = next((params[k] for k in ("sort", "sortField", "sortBy") if k in params), "provider default")
+    ordering = next((params[k] for k in ("sort", "sortField", "sortBy", "sort_field") if k in params),
+                    "provider default")
+    if "sort_field" in params and params.get("sort_order"):
+        ordering = f"{ordering} {params['sort_order']}"
     return {"reported_hits": hits if isinstance(hits, int) else None, "retrieved": retrieved,
             "retained": retained, "requested_limit": want, "effective_limit": effective_limit,
             "ordering": ordering, "stop_reason": reason}
@@ -1127,7 +1753,7 @@ def _acquire(run, started, block, backend, query, want, keep_junk, counts, junk)
     """Commit one page before asking for the next. Disk errors leave the run open."""
     fetch = BACKENDS[backend][0]
     pages = _search_pages(fetch, query, want)
-    secrets = _provider_secrets(BACKENDS_CFG.get(backend, {}))
+    secrets = _provider_secrets(BACKENDS_CFG.get(backend, {}), backend)
     stem = f"{block}_{backend}"
     kept, total, retrieved, page = [], None, 0, 1
     error = None
@@ -1151,15 +1777,24 @@ def _acquire(run, started, block, backend, query, want, keep_junk, counts, junk)
         hits = _reported_total(result.total)
         if total is None:  # preserve the first reported count for this search
             total = hits
+        error = result.failure()
         checkpoint = {"block": block, "backend": backend, "page": page, "reported_hits": hits}
-        if result.response is not None and want:
+        if result.repeat_of is not None:
+            checkpoint["repeat_of"] = result.repeat_of
+        if result.response is not None and (want or (error and error.kind == "count_mismatch")):
             checkpoint["response"] = _safe_response(result.response, secrets)
         atomic_json(run / "pages" / stem / f"{page:06d}.json", checkpoint, indent=None)
         for row in result.rows:
-            r = dict(row, block=block, backend=backend, member=run.name, member_date=started,
+            r = _safe_response(row, secrets, prose=True)
+            if r.get("doi") != row.get("doi"):
+                r["doi"] = ""  # A masked DOI cannot identify a paper or support an OA lookup.
+            if "provider_record_id" in r:
+                identifier = r["provider_record_id"]
+                if (not isinstance(identifier, str) or not identifier.strip() or "[redacted]" in identifier
+                        or identifier != row["provider_record_id"]):
+                    del r["provider_record_id"]
+            r.update(block=block, backend=backend, member=run.name, member_date=started,
                      occurrence_id=f"{run.name}/{stem}/{retrieved}")
-            if r.get("url"):
-                r["url"] = _redact(r["url"], secrets)
             retrieved += 1
             if keep_junk or not is_junk(r):
                 kept.append(r)
@@ -1171,8 +1806,7 @@ def _acquire(run, started, block, backend, query, want, keep_junk, counts, junk)
             atomic_json(run / "junk.json", junk, indent=1)
         counts[block][backend] = total if total is not None else "ERR"
         atomic_json(run / "counts.json", counts)
-        if result.error or hits is None:
-            error = BackendError(result.error or "Provider response has no valid hit total")
+        if error:
             break
         page += 1
 
@@ -1191,14 +1825,42 @@ def write_ris(recs, path: Path):
         for r in recs:
             # UNPB (unpublished work) for a preprint, as BibTeX (@misc) and
             # CSL (article) already distinguish; JOUR for everything else.
-            f.write("TY  - UNPB\n" if _is_preprint(r) else "TY  - JOUR\n")
+            publication_type = r.get("publication_type")
+            kind = _BIBLIOGRAPHY_RIS_TYPES.get(publication_type, "GEN") if publication_type else ("UNPB" if _is_preprint(r) else "JOUR")
+            f.write(f"TY  - {kind}\n")
             for a in r["authors"]:
                 f.write(f"AU  - {a}\n")
+            for editor in r.get("editors") or []:
+                f.write(f"A2  - {editor}\n")
             f.write(f"TI  - {r['title']}\n")
             if r["year"]:
                 f.write(f"PY  - {r['year']}\n")
-            if r["journal"]:
+            if r.get("journal"):
                 f.write(f"JO  - {r['journal']}\n")
+            if r.get("container_title"):
+                f.write(f"T2  - {r['container_title']}\n")
+            elif r.get("journal") and publication_type in ("chapter", "paper-conference"):
+                f.write(f"T2  - {r['journal']}\n")
+            issn = (r.get("issn") or "").strip()
+            if issn:
+                f.write(f"SN  - {issn}\n")
+            if r.get("isbn"):
+                f.write(f"SN  - {r['isbn']}\n")
+            for field, tag in (("volume", "VL"), ("issue", "IS"), ("pages", "SP"),
+                               ("publisher", "PB"), ("genre", "M3")):
+                if r.get(field):
+                    f.write(f"{tag}  - {r[field]}\n")
+            extension = {field: r[field] for field in ("institution", "number") if r.get(field)}
+            extension.update(_bibliography_name_metadata(r))
+            if publication_type and (publication_type not in _BIBLIOGRAPHY_RIS_TYPES or publication_type == "article"):
+                extension["publication_type"] = publication_type
+            # SN cannot distinguish simultaneous ISBN and ISSN, nor a conference
+            # paper's book identifier. The extension retains explicit evidence.
+            if ((r.get("isbn") and (issn or publication_type not in ("book", "chapter", "proceedings")))
+                    or (issn and publication_type in ("book", "chapter", "proceedings"))):
+                extension.update(isbn=r.get("isbn", ""), issn=issn)
+            if extension:
+                f.write("N1  - librarian:" + json.dumps(extension, ensure_ascii=False) + "\n")
             if r.get("block"):
                 f.write(f"KW  - block:{r['block']}\n")
             if r["doi"]:
@@ -1225,11 +1887,14 @@ def _bib_key(r: dict, seen: set) -> str:
 
 _BIB_ESC = {"\\": r"\textbackslash{}", "&": r"\&", "%": r"\%", "$": r"\$", "#": r"\#",
             "_": r"\_", "~": r"\textasciitilde{}", "^": r"\^{}"}
+# Balanced TeX commands also work for an unmatched brace in abstract text.
+_BIB_ABSTRACT_ESC = str.maketrans({**_BIB_ESC, "{": r"\textbraceleft{}", "}": r"\textbraceright{}",
+                                   "^": r"\textasciicircum{}"})
 
 
 def _bib_esc(s) -> str:
-    """LaTeX-special characters escaped; braces dropped (they would unbalance the field)."""
-    return "".join(_BIB_ESC.get(ch, ch) for ch in str(s).replace("{", "").replace("}", ""))
+    """Escape literal text without losing braces or decoding an escape twice."""
+    return str(s).translate(_BIB_ABSTRACT_ESC)
 
 
 def _is_preprint(r: dict) -> bool:
@@ -1242,20 +1907,54 @@ def write_bibtex(recs, path: Path):
     seen = set()
     with path.open("w", encoding="utf-8") as f:
         for r in recs:
-            kind = "article" if r["journal"] and not _is_preprint(r) else "misc"
+            publication_type = r.get("publication_type")
+            kind = _BIBLIOGRAPHY_BIB_TYPES.get(publication_type, "misc") if publication_type else (
+                "article" if r["journal"] and not _is_preprint(r) else "misc")
+            if publication_type == "thesis":
+                kind = {"PhD thesis": "phdthesis", "Master's thesis": "mastersthesis"}.get(r.get("genre"), "misc")
             f.write(f"@{kind}{{{_bib_key(r, seen)},\n  title = {{{esc(r['title'])}}},\n")
-            if r["authors"]:
-                f.write("  author = {" + " and ".join(esc(a) for a in r["authors"]) + "},\n")
-            if r["journal"]:
-                f.write(f"  journal = {{{esc(r['journal'])}}},\n")
+            name_metadata = _bibliography_name_metadata(r)
+            for role, names in (("author", r["authors"]), ("editor", r.get("editors") or [])):
+                if names:
+                    details = name_metadata.get(role + "_names") or []
+                    aligned = [person["display"] for person in details] == names
+                    people = ["{" + esc(name) + "}" if re.search(r"\s+and\s+", name) or
+                              aligned and details[index].get("literal") else esc(name)
+                              for index, name in enumerate(names)]
+                    f.write(f"  {role} = {{" + " and ".join(people) + "},\n")
+            for field in BIBLIOGRAPHY_NAME_FIELDS:
+                if name_metadata.get(field):
+                    f.write(f"  librarian_{field} = {{{esc(json.dumps(name_metadata[field], ensure_ascii=False))}}},\n")
+            journal = r.get("journal") or r.get("container_title")
+            if journal and (not publication_type or publication_type in ("article-journal", "article")):
+                f.write(f"  journal = {{{esc(journal)}}},\n")
+            if publication_type in ("chapter", "paper-conference") and (r.get("container_title") or r.get("journal")):
+                f.write(f"  booktitle = {{{esc(r.get('container_title') or r['journal'])}}},\n")
+            for field, bib_field in (("volume", "volume"), ("pages", "pages"),
+                                     ("publisher", "publisher"), ("isbn", "isbn"), ("issn", "issn"),
+                                     ("institution", "school" if publication_type == "thesis" else "institution"),
+                                     ("genre", "type"), ("container_title", "librarian_container_title")):
+                if r.get(field):
+                    f.write(f"  {bib_field} = {{{esc(r[field])}}},\n")
+            number_field = "number" if publication_type in ("report", "thesis") else "issue"
+            if r.get(number_field):
+                f.write(f"  number = {{{esc(r[number_field])}}},\n")
+            other_field = "issue" if number_field == "number" else "number"
+            if r.get(other_field):
+                f.write(f"  librarian_{other_field} = {{{esc(r[other_field])}}},\n")
+            if publication_type and (publication_type not in _BIBLIOGRAPHY_BIB_TYPES or kind == "misc"):
+                f.write(f"  librarian_type = {{{esc(publication_type)}}},\n")
             if r["year"]:
-                f.write(f"  year = {{{r['year']}}},\n")
+                f.write(f"  year = {{{esc(r['year'])}}},\n")
             if r["doi"]:
-                f.write(f"  doi = {{{r['doi']}}},\n")
+                f.write(f"  doi = {{{esc(r['doi'])}}},\n")
             if r["url"]:
-                f.write(f"  url = {{{r['url']}}},\n")
+                f.write(f"  url = {{{esc(r['url'])}}},\n")
+            abstract = (r.get("abstract") or "").strip()
+            if abstract:
+                f.write(f"  abstract = {{{abstract.translate(_BIB_ABSTRACT_ESC)}}},\n")
             if r.get("block"):
-                f.write(f"  keywords = {{block:{r['block']}}},\n")
+                f.write(f"  keywords = {{block:{esc(r['block'])}}},\n")
             f.write("}\n\n")
 
 
@@ -1263,20 +1962,37 @@ def write_csl(recs, path: Path):
     """CSL-JSON (what Zotero, pandoc and citeproc consume)."""
     items = []
     for i, r in enumerate(recs, 1):
-        it = {"id": r["doi"] or f"rec{i}", "type": "article" if _is_preprint(r) else "article-journal",
+        publication_type = r.get("publication_type")
+        kind = _BIBLIOGRAPHY_CSL_TYPES.get(publication_type, "document") if publication_type else (
+            "article" if _is_preprint(r) else "article-journal")
+        it = {"id": r["doi"] or f"rec{i}", "type": kind,
               "title": r["title"]}
-        au = []
-        for a in r["authors"]:
-            if "," in a:
-                fam, giv = a.split(",", 1)
-            else:
-                parts = a.split()
-                fam, giv = (parts[-1], " ".join(parts[:-1])) if parts else (a, "")
-            au.append({"family": fam.strip(), "given": giv.strip()})
+        au = _csl_people(r["authors"], r.get("author_names"))
         if au:
             it["author"] = au
-        if r["journal"]:
-            it["container-title"] = r["journal"]
+        if r.get("editors"):
+            it["editor"] = _csl_people(r["editors"], r.get("editor_names"))
+        container = r.get("container_title") or r.get("journal")
+        if container:
+            it["container-title"] = container
+        for field, csl_field in (("volume", "volume"), ("issue", "issue"), ("pages", "page"),
+                                 ("publisher", "publisher"), ("isbn", "ISBN"), ("issn", "ISSN"),
+                                 ("genre", "genre"), ("number", "number")):
+            if r.get(field):
+                it[csl_field] = r[field]
+        extension = _bibliography_name_metadata(r)
+        if publication_type and kind != publication_type:
+            extension["publication_type"] = publication_type
+        if r.get("institution"):
+            if publication_type in ("thesis", "report") and not r.get("publisher"):
+                it["publisher"] = r["institution"]
+            else:
+                extension["institution"] = r["institution"]
+        if publication_type in ("thesis", "report") and r.get("publisher"):
+            extension["publisher"] = r["publisher"]
+            extension["institution"] = r.get("institution", "")
+        if extension:
+            it["custom"] = {"librarian": extension}
         if r["year"] and r["year"].isdigit():
             it["issued"] = {"date-parts": [[int(r["year"])]]}
         if r["doi"]:
@@ -1292,12 +2008,23 @@ def write_csl(recs, path: Path):
 
 
 def write_csv(recs, path: Path):
+    columns = ("block", "backend", "year", "cited_by", "title", "journal", "doi", "url")
+    recs = list(recs)
+    # Keep the legacy header for legacy records; rich exports add optional cells.
+    rich = any(any(record.get(field) for field in BIBLIOGRAPHY_FIELDS) for record in recs)
+    extra = (*BIBLIOGRAPHY_TEXT_FIELDS, "editors_json", *(field + "_json" for field in BIBLIOGRAPHY_NAME_FIELDS)) if rich else ()
     with path.open("w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["block", "backend", "year", "cited_by", "title", "journal", "doi", "url"])
+        w.writerow((*columns, "authors_json", *extra))
         for r in recs:
-            w.writerow([r.get("block", ""), r.get("backend", ""), r["year"], r["cited_by"],
-                        r["title"], r["journal"], r["doi"], r["url"]])
+            row = [r.get(column) for column in columns]
+            row.append(json.dumps(r.get("authors") or [], ensure_ascii=False))
+            if rich:
+                row.extend(r.get(field, "") for field in BIBLIOGRAPHY_TEXT_FIELDS)
+                row.append(json.dumps(r.get("editors") or [], ensure_ascii=False))
+                name_metadata = _bibliography_name_metadata(r)
+                row.extend(json.dumps(name_metadata.get(field) or [], ensure_ascii=False) for field in BIBLIOGRAPHY_NAME_FIELDS)
+            w.writerow(row)
 
 
 HISTORY_FIELDS = ["timestamp", "block", "backend", "count", "run_id"]
@@ -1459,13 +2186,86 @@ def reserve_run(outdir: Path, stamp: str) -> Path:
         return run
 
 
+def retry_settings(meta):
+    """Settings that affect which provider records the attempt can retrieve or keep."""
+    counts_only, limit, keep_junk = (meta.get(k) for k in ("counts_only", "limit", "keep_junk"))
+    if type(counts_only) is not bool or type(keep_junk) is not bool or type(limit) is not int or limit < 0:
+        raise ValueError("missing or invalid retrieval settings")
+    return {"counts_only": counts_only, "limit": 0 if counts_only else limit, "keep_junk": keep_junk}
+
+
+def retry_lineage(runs_dir, parent_id, *, queries, definitions, settings):
+    """Verify every partial ancestor against this search without changing any archive."""
+    seen, roots, purposes = set(), set(), set()
+    current = parent_id
+    while True:
+        if (not isinstance(current, str) or not (RUN_ID.fullmatch(current) or _valid_stamp(current))
+                or not _valid_stamp(current[:15])):
+            raise ValueError("expected a run ID in this project's runs directory")
+        if current in seen:
+            raise ValueError(f"{current}: cyclic retry lineage")
+        seen.add(current)
+        run = runs_dir / current
+        if runs_dir.is_symlink() or run.is_symlink():
+            raise ValueError(f"{current}: retry archive must be inside this project's runs directory")
+
+        def read_evidence(name):
+            path = run / name
+            try:
+                if path.is_symlink():
+                    raise ValueError("linked archive evidence")
+                if not path.is_file():
+                    raise ValueError("missing archive evidence")
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("expected a JSON object")
+                return data
+            except (OSError, ValueError) as error:
+                raise ValueError(f"{current}/{name}: {error}") from error
+
+        if read_evidence("state.json").get("status") != "partial":
+            raise ValueError(f"{current}: only a finalized partial run can be retried")
+        meta = read_evidence("meta.json")
+        if (meta.get("archive_version") != 2 or type(meta.get("junk_count")) is not int
+                or meta["junk_count"] < 0):
+            raise ValueError(f"{current}: incomplete or unsupported finalized archive metadata")
+        if meta.get("run_id") != current:
+            raise ValueError(f"{current}: archive identity does not match its directory")
+        for field, expected in (("blocks", queries), ("backends", definitions)):
+            names = meta.get(field)
+            if (not isinstance(names, list) or not all(isinstance(v, str) for v in names)
+                    or len(names) != len(expected) or set(names) != set(expected)):
+                raise ValueError(f"{current}: retry must select the same {field}")
+        if read_evidence("queries.json") != queries:
+            raise ValueError(f"{current}: exact queries differ from the requested retry")
+        if read_evidence("backends.json") != definitions:
+            raise ValueError(f"{current}: provider definitions differ from the requested retry")
+        if retry_settings(meta) != settings:
+            raise ValueError(f"{current}: retrieval settings differ from the requested retry")
+        exploratory = meta.get("exploratory", False)
+        if type(exploratory) is not bool:
+            raise ValueError(f"{current}: invalid exploratory designation")
+        purposes.add(exploratory)
+        root = meta.get("search_id", current if "retry_of" not in meta else None)
+        if not isinstance(root, str):
+            raise ValueError(f"{current}: missing or invalid retry search ID")
+        roots.add(root)
+        if "retry_of" not in meta:
+            if roots != {current} or len(purposes) != 1:
+                raise ValueError(f"{current}: inconsistent search ID or exploratory designation in retry lineage")
+            return current, exploratory
+        current = meta["retry_of"]
+
+
 def _source_identity() -> dict:
     """Fingerprint the installed runtime, including local edits and standalone copies."""
     source = {}
     digest = hashlib.sha256()
     try:
-        for module in ("librarian", "project", "report", "render", "i18n", "journals", "wos_manual"):
-            path = HERE / (module + ".py")
+        for module in ("librarian", "project", "report", "render", "i18n", "journals", "wos_manual",
+                       "librarian_audit", "review_decisions", "report_archive", "citation_search", "pdf_downloads",
+                       "bibliography", "provider_contacts", "doi_verification", "screening_assistance"):
+            path = Path(__file__) if module == "librarian" else HERE / (module + ".py")
             if path.is_file():
                 digest.update(module.encode("ascii") + b"\0" + hashlib.sha256(path.read_bytes()).digest())
         source["source_sha256"] = digest.hexdigest()
@@ -1490,7 +2290,7 @@ def run_meta(stamp: str, args, backends: list, t_start: float, interrupted: bool
         _ensure_backends()
     cfg = {}
     for b in backends:
-        e = definitions[b] if definitions is not None else _archived_backend(BACKENDS_CFG.get(b, {}))
+        e = definitions[b] if definitions is not None else _archived_backend(BACKENDS_CFG.get(b, {}), b)
         auth = e.get("auth") or {}
         cfg[b] = {"url": e.get("request", {}).get("url", "(driver: %s)" % e.get("driver", "?")),
                   "auth": auth.get("env", "none"),
@@ -1501,6 +2301,7 @@ def run_meta(stamp: str, args, backends: list, t_start: float, interrupted: bool
             "query_file": query_file_label(),
             "blocks": list(args.blocks), "backends": list(backends),
             "counts_only": bool(args.counts_only), "limit": args.limit, "timeout": getattr(args, "timeout", TIMEOUT),
+            "exploratory": getattr(args, "exploratory", False),
             "pdf_blocks": list(getattr(args, "pdf_blocks", None) or args.blocks) if args.pdfs else [],
             "keep_junk": bool(args.keep_junk), "pdfs": bool(args.pdfs),
             "interrupted": interrupted, "backend_config": cfg, "backend_config_file": "backends.json",
@@ -1571,25 +2372,30 @@ def diagnose(counts: dict, errors: dict, backends: list, blocks: list,
     cfg = DEFAULT_BACKENDS if cfg is None else cfg
     blocks = [n for n in blocks if n in counts]
     db = [b for b in backends if not str(b).startswith("manual:")]
+    disputed = {(n, b) for n in blocks for b, error in (errors.get(n) or {}).items()
+                if error and error.get("kind") == "count_mismatch"}
     out: list[dict] = []
 
     def hint(b):
         entry = cfg.get(b) or {}
         value = (entry.get("auth") or {}).get("hint", "")
-        return _redact(value, _provider_secrets(entry), templates=True) if value else ""
+        return _redact(value, _provider_secrets(entry, b), templates=True) if value else ""
 
     def val(n, b):
         return (counts.get(n) or {}).get(b)
 
     def num(n, b):
         v = val(n, b)
-        return v if isinstance(v, int) else None
+        return v if isinstance(v, int) and (n, b) not in disputed else None
 
     # --- failures, grouped per backend so one outage is one message ---------
     failed_all = set()
     for b in db:
-        bad = [(n, (errors.get(n) or {}).get(b) or {}) for n in blocks
-               if val(n, b) == "ERR" or (errors.get(n) or {}).get(b)]
+        bad = []
+        for n in blocks:
+            error = (errors.get(n) or {}).get(b) or {}
+            if (n, b) not in disputed and error.get("kind") != "repeated_page" and (val(n, b) == "ERR" or error):
+                bad.append((n, error))
         if not bad:
             continue
         causes = [e.get("kind") or "other" for _n, e in bad]
@@ -1607,7 +2413,7 @@ def diagnose(counts: dict, errors: dict, backends: list, blocks: list,
     for b in db:
         got = [num(n, b) for n in blocks]
         alive = any(v for v in got if v)
-        if alive or not prev.get(b):
+        if alive or not prev.get(b) or any((n, b) in disputed for n in blocks):
             continue
         out.append({"kind": "regression", "backend": b, "prev": prev[b], "when": when,
                     "failed": b in failed_all})
@@ -1714,6 +2520,10 @@ def main() -> int:
     ap.add_argument("--skip", nargs="+", default=[],
                     help="backends to exclude (e.g. --skip arxiv when it is misbehaving)")
     ap.add_argument("--counts-only", action="store_true", help="skip record fetch")
+    ap.add_argument("--exploratory", action="store_true",
+                    help="archive this pilot search and omit it from formal project totals")
+    ap.add_argument("--retry-of", metavar="RUN_ID",
+                    help="rerun a finalized partial search in a new archive linked to that attempt")
     ap.add_argument("--limit", type=int, default=300, help="max records per block/backend")
     ap.add_argument("--list", action="store_true", help="show blocks and backend status, then exit")
     ap.add_argument("--selftest", action="store_true",
@@ -1744,8 +2554,13 @@ def main() -> int:
     except ImportError:
         _project = None
         ap.add_argument("--outdir", default=None, help="research directory (default ./lit)")
+        ap.add_argument("--who", help="researcher or authorized agent running the search")
+        ap.add_argument("--reason", help="reason for this search")
     args = ap.parse_args()
 
+    if args.retry_of is not None and (args.selftest or args.list or args.init_backends or args.publish_history):
+        print("--retry-of applies only to an acquisition.", file=sys.stderr)
+        return 2
     if args.publish_history is not None:
         return _publish_or_report(args.publish_history.resolve())
 
@@ -1791,7 +2606,7 @@ def main() -> int:
                 state += "  (no Boolean search support)"
             print(f"  {b:16s} {state}")
         print(f"  {'unpaywall (--pdfs)':16s} "
-              + ("ready" if CONTACT else "MISSING CONTACT_EMAIL in environment or .env"))
+              + ("ready" if contact_for("unpaywall") else "MISSING UNPAYWALL_EMAIL or CONTACT_EMAIL in environment or .env"))
         return 0
 
     args.blocks = args.blocks or list(BLOCKS)
@@ -1843,7 +2658,7 @@ def main() -> int:
                 print(f"\r  {b:16s} OK       {total:>8,} hits   ({time.time()-t0:.1f}s)")
                 ok.append(b)
             except Exception as e:  # noqa: BLE001
-                msg = _redact(str(e), _provider_secrets(BACKENDS_CFG[b])).replace("\n", " ")[:150]
+                msg = _redact(str(e), _provider_secrets(BACKENDS_CFG[b], b)).replace("\n", " ")[:150]
                 if b in ("scopus", "wos") and getattr(e, "kind", "") in ("auth", "network"):
                     msg += " " + INSTITUTIONAL_ACCESS_HINT
                 print(f"\r  {b:16s} FAIL     {msg}")
@@ -1862,14 +2677,14 @@ def main() -> int:
         elif "openalex" in probes:
             print(f"  {'openalex key':16s} none     keyless daily budget; set OPENALEX_API_KEY "
                   f"for cursor pages after page one (https://openalex.org/settings/api)")
-        if args.pdfs and CONTACT:
+        if args.pdfs and contact_for("unpaywall"):
             print(f"  {'unpaywall':16s} ...", end="", flush=True)
             try:
                 r = unpaywall("10.1103/PhysRevLett.62.2747")
                 print(f"\r  {'unpaywall':16s} OK       is_oa={r.get('is_oa')}")
                 ok.append("unpaywall")
             except Exception as e:  # noqa: BLE001
-                message = _redact(str(e), (CONTACT,))[:120]
+                message = _redact(str(e), tuple(v for v in (CONTACT, contact_for("unpaywall")) if v))[:120]
                 print(f"\r  {'unpaywall':16s} FAIL     {message}")
                 bad.append(("unpaywall", message))
         elif args.pdfs:
@@ -1887,13 +2702,42 @@ def main() -> int:
 
     args.counts_only = args.counts_only or args.limit == 0
     want = 0 if args.counts_only else args.limit
+    queries = {n: {b: BACKENDS[b][1](BLOCKS[n]["groups"], BLOCKS[n]) for b in backends}
+               for n in args.blocks}
+    definitions = {b: _archived_backend(BACKENDS_CFG[b], b) for b in backends}
+    search_id = None
+    if args.retry_of is not None:
+        try:
+            search_id, exploratory = retry_lineage(OUTDIR / "runs", args.retry_of, queries=queries,
+                                                   definitions=definitions, settings=retry_settings(vars(args)))
+            if args.exploratory and not exploratory:
+                raise ValueError("cannot designate a retry of a formal search as exploratory")
+            args.exploratory = exploratory
+        except ValueError as error:
+            print(f"Cannot link retry: {error}", file=sys.stderr)
+            if _project:
+                _project.close_logging(logging.getLogger("librarian"))
+            return 2
     t_start = time.time()
     start = time.localtime(t_start)
     stamp = time.strftime("%Y%m%dT%H%M%S", start)
     started = time.strftime("%Y-%m-%d %H:%M:%S", start)
     try:
+        import librarian_audit as audit
+    except ImportError:  # A standalone search also archives its operator and reason.
+        who = (args.who or os.environ.get("LIBRARIAN_ACTOR", "")).strip() or None
+        reason = (args.reason or os.environ.get("LIBRARIAN_REASON", "")).strip() or None
+    else:
+        who, reason = audit.identity(args)
+    try:
         run = reserve_run(OUTDIR, stamp)
-        atomic_json(run / "state.json", {"status": "running"})
+        state = {"status": "running", "started": datetime.fromtimestamp(t_start, timezone.utc).isoformat(),
+                 "who": who, "reason": reason, "run_id": run.name, "search_id": search_id or run.name,
+                 "blocks": args.blocks, "backends": backends, "limit": args.limit, "counts_only": args.counts_only,
+                 "keep_junk": args.keep_junk, "exploratory": args.exploratory, "pdfs": args.pdfs}
+        if args.retry_of is not None:
+            state["retry_of"] = args.retry_of
+        atomic_json(run / "state.json", state)
         (run / "records").mkdir()
         (run / "ris").mkdir()
     except OSError as e:
@@ -1901,8 +2745,9 @@ def main() -> int:
         if _project:
             _project.close_logging(logging.getLogger("librarian"))
         return 1
-    log_lines, counts, queries, everything, junk_all = [], {}, {}, [], []
-    errors: dict = {}                 # block -> backend -> {kind, code, message}
+    log_lines, everything, junk_all = [], [], []
+    counts = {n: {} for n in args.blocks}
+    errors = {n: {} for n in args.blocks}  # block -> backend -> {kind, code, message}
 
     _audit = logging.getLogger("librarian")
 
@@ -1914,6 +2759,10 @@ def main() -> int:
                 h.emit(logging.LogRecord("librarian", logging.INFO, "", 0, s, None, None))
 
     log(f"scitech-librarian run {run.name}")
+    if args.retry_of is not None:
+        log(f"Retry of {args.retry_of} for search {search_id}.")
+    if args.exploratory:
+        log("Exploratory search. Project PRISMA totals omit this run.")
     log(f"blocks:   {' '.join(args.blocks)}")
     log(f"backends: {' '.join(backends)}")
     log(f"mode:     {'counts only' if args.counts_only else f'full fetch (limit {args.limit})'}")
@@ -1921,13 +2770,8 @@ def main() -> int:
     interrupted = False
     record_files = {}
     acquisition = {n: {} for n in args.blocks}
-    for name in args.blocks:
-        blk = BLOCKS[name]
-        queries[name] = {bk: BACKENDS[bk][1](blk["groups"], blk) for bk in backends}
-        counts[name], errors[name] = {}, {}
     atomic_json(run / "queries.json", queries)
     atomic_json(run / "blocks.json", {n: BLOCKS[n] for n in args.blocks})
-    definitions = {b: _archived_backend(BACKENDS_CFG[b]) for b in backends}
     atomic_json(run / "backends.json", definitions)
     for name in args.blocks:
         blk = BLOCKS[name]
@@ -1971,7 +2815,7 @@ def main() -> int:
         cache_error = ""
         if interrupted:
             failures = {d: {"kind": "interrupted", "code": None} for d in pool}
-        elif pool and not CONTACT:
+        elif pool and not contact_for("unpaywall"):
             log(f"\nUnpaywall: {NO_CONTACT_MSG}")
             failures = {d: {"kind": "missing_contact", "code": None} for d in pool}
         elif pool:
@@ -2042,12 +2886,14 @@ def main() -> int:
             uniq = _project.merge(everything)
         else:
             by_key = {}
-            for r in sorted(everything, key=lambda x: -x["cited_by"]):
+            for r in sorted(everything, key=lambda x: x["cited_by"] if x.get("cited_by") is not None else -1,
+                            reverse=True):
                 key = r["doi"].casefold()
                 title = " ".join(r["title"].casefold().split())
                 authors = tuple(" ".join(a.casefold().split()) for a in r["authors"] if a.strip())
                 if not key:
-                    if title and re.fullmatch(r"\d{4}", r["year"]) and authors:
+                    if (title and re.fullmatch(r"\d{4}", r["year"]) and authors
+                            and not any("[redacted]" in v for v in (title, *authors))):
                         key = (title, r["year"], authors)
                     else:
                         key = r["occurrence_id"]
@@ -2069,13 +2915,21 @@ def main() -> int:
     atomic_json(run / "all_records.json", uniq, indent=1)
     log(f"\n{len(everything) + len(junk_all)} records retrieved, {len(junk_all)} venue removals, "
         f"{len(uniq)} unique retained records")
+    negative_citations = Counter((r["block"], r["backend"]) for r in chain(everything, junk_all)
+                                 if "reported_cited_by" in r)
+    for (block, backend), number in negative_citations.items():
+        log(f"    {block}/{backend}: negative citation counts on {number} record(s). "
+            "Citations are unknown for those observations. See the archived provider pages.")
 
     (run / "run.log").write_text("\n".join(log_lines), encoding="utf-8")
     meta = run_meta(stamp, args, backends, t_start, interrupted, run.name, definitions)
-    meta.update(archive_version=2, record_files=record_files, junk_count=len(junk_all), acquisition=acquisition)
+    partial = interrupted or oa_partial or bool(negative_citations) or any(errors.values())
+    state.update(status="partial" if partial else "complete",
+                 finished=datetime.fromtimestamp(time.time(), timezone.utc).isoformat())
+    meta.update(state, started=started, recorded_at=state["started"], archive_version=2, record_files=record_files,
+                junk_count=len(junk_all), acquisition=acquisition, checked_repeated_pages=True)
     atomic_json(run / "meta.json", meta)
-    partial = interrupted or oa_partial or any(errors.values())
-    atomic_json(run / "state.json", {"status": "partial" if partial else "complete"})
+    atomic_json(run / "state.json", state)
     status = _publish_or_report(run)
     if partial:
         details = ["errors.json"] if any(errors.values()) else []
@@ -2089,9 +2943,7 @@ def main() -> int:
         try:
             import report
             report.write_reports(run, args.report_level, args.report_format,
-                                 lang=args.report_lang)
-        except ImportError:
-            print("report.py not found next to librarian.py -- no report written")
+                                 lang=args.report_lang, who=who, reason=reason)
         except Exception as e:  # noqa: BLE001
             print(f"Report generation failed: {e}. Retry with: python report.py \"{run}\"", file=sys.stderr)
             status = status or 1

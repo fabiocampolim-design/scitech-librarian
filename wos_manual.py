@@ -25,13 +25,15 @@ Typical session
 3. `python wos_manual.py walk` -- for each block it puts the query on your
    clipboard. Ctrl-V into WoS, run it, type the hit count back into the script,
    then Export -> RIS -> save into lit/manual_wos/ris/<BLOCK>.ris
-4. `python wos_manual.py ingest`
+4. Run `python wos_manual.py ingest` before replacing the RIS with the next
+   batch. Combined JSON and CSV exports include all archived, included batches.
 
 Stdlib only.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import re
 import shutil
@@ -39,15 +41,21 @@ import tempfile
 import uuid
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
+if __name__ == "__main__":
+    # Resolve companions from this installation, never from the working directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import librarian_audit as audit
 try:
     import librarian
 except ImportError:                       # drop-in installs may keep the old name
     import litscan as librarian           # type: ignore
 OUTDIR, load_blocks, q_wos, q_wos_bare, write_csv = (
     librarian.OUTDIR, librarian.load_blocks, librarian.q_wos, librarian.q_wos_bare, librarian.write_csv)
-from project import (close_logging, file_lock, ingest as project_ingest, load_project, member_records,
+from project import (add_common_args, close_logging, file_lock, ingest as project_ingest, load_project, manual_inputs, member_records,
                      members, merge, read_json, resolve_outdir, setup_logging, write_json, _is_date)
 from project import parse_ris as _parse_ris
 
@@ -165,6 +173,11 @@ def _count(value):
     raise ValueError(f"invalid reported hit count {value!r}")
 
 
+def _check_block(block, path):
+    if not block or Path(block).name != block or "\\" in block or block in (".", ".."):
+        raise ValueError(f"{path}: invalid block ID {block!r}")
+
+
 def _search_evidence(block, value, path):
     if not isinstance(value, dict):
         value = {"reported_hits": value}
@@ -174,11 +187,14 @@ def _search_evidence(block, value, path):
         if day != "" and not _is_date(day):
             raise ValueError(f"invalid search date {day!r}")
         token, query = value.get("search_id", ""), value.get("query", "")
+        if "exploratory" in value and not isinstance(value["exploratory"], bool):
+            raise ValueError("invalid exploratory designation")
         if not isinstance(token, str) or not isinstance(query, str):
             raise ValueError("expected text for the search ID and query")
     except (ValueError, KeyError) as e:
         raise ValueError(f"{path}: {block}: {e}") from e
-    info = dict(reported_hits=hits, search_date=day, acquisition_id=token, search_query=query)
+    info = dict(reported_hits=hits, search_date=day, acquisition_id=token, search_query=query,
+                exploratory=value.get("exploratory"))
     if value.get("separate_export_dir"):
         if not re.fullmatch(r"[a-zA-Z0-9-]+", token):
             raise ValueError(f"{path}: invalid export directory for {block}")
@@ -191,8 +207,7 @@ def _evidence():
     path = BASE / "counts.json"
     result = {}
     for block, value in read_json(path, {}).items():
-        if not block or Path(block).name != block or "\\" in block or block in (".", ".."):
-            raise ValueError(f"{path}: invalid block ID {block!r}")
+        _check_block(block, path)
         earlier = value.get("previous_searches", []) if isinstance(value, dict) else []
         if not isinstance(earlier, list):
             raise ValueError(f"{path}: invalid previous searches for {block}")
@@ -200,7 +215,8 @@ def _evidence():
     return result
 
 
-def walk(new_search=False) -> None:
+def walk(new_search=False, exploratory=False, *, who=None, reason=None) -> None:
+    who, reason = audit.identity(argparse.Namespace(who=who, reason=reason))
     prep()
     cfile = BASE / "counts.json"
     counts = read_json(cfile, {})
@@ -209,7 +225,10 @@ def walk(new_search=False) -> None:
     print("Enter = copy next query.  s = skip.  q = quit (progress is saved).\n")
     for name, blk in BLOCKS.items():
         if name in counts and not new_search:
-            print(f"  {name:4s} already recorded: {evidence[name][-1]['reported_hits']} hits — skipping")
+            session = evidence[name][-1]
+            purpose = "exploratory" if session.get("exploratory") else "formal"
+            print(f"  {name:4s} already recorded: {session['reported_hits']} hits ({purpose}). "
+                  "Use --new-search for a separate search.")
             continue
         print(f"\n--- Block {name}: {blk['title']}")
         cmd = input("    [Enter=tagged / b=bare / s=skip / q=quit] ").strip().lower()
@@ -232,7 +251,9 @@ def walk(new_search=False) -> None:
             if day and not _is_date(day):
                 raise ValueError(f"invalid search date {day!r}")
             token = str(uuid.uuid4())
-            record = {"reported_hits": hits, "search_date": day, "search_id": token, "query": q}
+            record = {"reported_hits": hits, "search_date": day, "search_id": token, "query": q,
+                      "exploratory": exploratory, "who": who, "reason": reason,
+                      "recorded_at": datetime.now(timezone.utc).isoformat()}
             destination = RDIR / (name + ".ris")
             if new_search:
                 # A previous export can remain in place without becoming evidence
@@ -259,7 +280,11 @@ _ORIGIN = "Web of Science Core Collection, web UI export"
 _NOTE = "manual UI run via wos_manual.py"
 
 
-def _archive(block, file, info, previous):
+def _from_wos_helper(src):
+    return src.get("origin") == _ORIGIN and src.get("note") == _NOTE
+
+
+def _archive(block, file, info, previous, who, reason):
     # Snapshot the bytes once for the hash check, archive and parsed exports.
     with tempfile.TemporaryDirectory(prefix=".wos-", dir=BASE) as tmp:
         snapshot = None
@@ -271,10 +296,11 @@ def _archive(block, file, info, previous):
         prior = ""
         for m in previous:
             src = m["source"]
-            if src.get("block") != block or src.get("origin") != _ORIGIN or src.get("note") != _NOTE:
+            if src.get("block") != block or not _from_wos_helper(src):
                 continue
-            inputs = src.get("inputs", [])
-            same_bytes = (not file and not inputs) or any(item.get("sha256") == digest for item in inputs)
+            inputs = manual_inputs(m)
+            same_bytes = (any(item["sha256"] == digest for item in inputs) if file else
+                          src.get("n_records") == 0 and not src.get("files") and not inputs)
             token = info["acquisition_id"]
             if token:
                 same_search = token == src.get("acquisition_id")
@@ -285,15 +311,20 @@ def _archive(block, file, info, previous):
                                and src.get("reported_hits") in (None, info["reported_hits"])
                                and src.get("search_date", "") in ("", info["search_date"]))
             if same_search:
+                if info.get("exploratory") is not None and info["exploratory"] != src.get("exploratory", False):
+                    raise ValueError(f"{block}: exploratory designation disagrees with archived import {m['id']}")
                 prior = src.get("import_id") or m["id"]
                 if (same_bytes and "reported_hits" in src
                         and src["reported_hits"] == info["reported_hits"]
                         and src.get("search_date", "") == info["search_date"]
                         and src.get("search_query", "") == info["search_query"]):
+                    audit.operation(OUTDIR, "wos_import_reused", prior, prior, prior, who, reason,
+                                    evidence={"block": block, "acquisition_id": token or None,
+                                              "input_sha256": digest or None})
                     print(f"  {block}: export already archived as {prior}")
                     return m
         src = project_ingest(OUTDIR, [snapshot] if snapshot else [], f"wos-{block}", block=block,
-                             kind="ris", origin=_ORIGIN, method="database", note=_NOTE,
+                             kind="ris", origin=_ORIGIN, method="database", note=_NOTE, who=who, reason=reason,
                              same_search_as=prior, **info)
         return {"id": src["import_id"], "kind": "manual", "date": src["ingested"], "source": src,
                 "path": OUTDIR / "manual" / src["import_id"]}
@@ -316,9 +347,51 @@ def _export_files(directory, known_blocks):
     return files
 
 
-def ingest(search_id="") -> None:
+def _write_exports(archived, excluded):
+    """Rebuild from included imports linked to a search recorded by this helper."""
+    search_blocks = {}
+    for m in archived:
+        src = m["source"]
+        if _from_wos_helper(src):
+            block = src.get("block", "")
+            _check_block(block, m["path"] / "source.json")
+            search_blocks[src.get("search_id") or m["id"]] = block
+    if not search_blocks:
+        print("No archived Web of Science batches to combine.")
+        return
+
+    by_block = {block: [] for block in search_blocks.values()}
+    seen = set()
+    for m in archived:
+        search = m["source"].get("search_id") or m["id"]
+        if search not in search_blocks or m["id"] in excluded or m["source"].get("exploratory"):
+            continue
+        block = search_blocks[search]
+        for row in member_records(m):
+            # One occurrence per row of a given export within the same search.
+            occurrence = row["occurrence_id"]
+            if occurrence not in seen:
+                seen.add(occurrence)
+                row.update(block=block, backend="wos_manual")
+                by_block[block].append(row)
+
+    allrecs = [row for rows in by_block.values() for row in rows]
+    unique = merge(allrecs)
+    with tempfile.TemporaryDirectory(prefix=".wos-exports-", dir=BASE) as tmp:
+        staging = Path(tmp)
+        for block, rows in by_block.items():
+            write_json(staging / f"{block}_wos.json", rows, indent=1)
+        write_json(staging / "all_wos.json", unique, indent=1)
+        write_csv(unique, staging / "all_wos.csv")
+        for file in staging.iterdir():
+            file.replace(BASE / file.name)
+    print(f"{len(allrecs)} retrieved records, {len(unique)} unique -> {BASE / 'all_wos.json'}")
+
+
+def ingest(search_id="", *, who=None, reason=None) -> None:
+    who, reason = audit.identity(argparse.Namespace(who=who, reason=reason))
     evidence = _evidence()
-    if not RDIR.exists() and not evidence:
+    if not RDIR.exists() and not evidence and not (OUTDIR / "manual").is_dir():
         if search_id:
             raise ValueError(f"unknown search ID: {search_id}")
         print(f"No {RDIR} — run `prep` first, then export RIS files there.")
@@ -331,14 +404,11 @@ def ingest(search_id="") -> None:
         evidence[block] = [dict(reported_hits=None, search_date="", acquisition_id="", search_query="")]
     sessions = [(block, info) for block, history in evidence.items() for info in history
                 if not search_id or info["acquisition_id"] == search_id]
-    if not sessions:
-        if search_id:
-            raise ValueError(f"unknown search ID: {search_id}")
-        print(f"No .ris files in {RDIR}. Export from WoS as RIS, named <BLOCK>.ris")
-        return
+    if search_id and not sessions:
+        raise ValueError(f"unknown search ID: {search_id}")
     with file_lock(BASE / "ingest.json"):
-        previous = [m for m in members(OUTDIR, dict(load_project(OUTDIR), exclude=[])) if m["kind"] == "manual"]
-        by_block = {}
+        archived = {m["id"]: m for m in members(OUTDIR, dict(load_project(OUTDIR), exclude=[]))
+                    if m["kind"] == "manual"}
         for block, session in sessions:
             info = dict(session)
             expected = info.pop("ris_path", None)
@@ -346,22 +416,11 @@ def ingest(search_id="") -> None:
             if file is None and info["reported_hits"] != 0:
                 print(f"  {block} {info['acquisition_id']}: {info['reported_hits']} reported hits, RIS export pending")
                 continue
-            member = _archive(block, file, info, previous)
-            previous.append(member)
-            recs = member_records(member)
-            for r in recs:
-                r.update(block=block, backend="wos_manual")
-            by_block.setdefault(block, []).extend(recs)
+            member = _archive(block, file, info, archived.values(), who, reason)
+            archived[member["id"]] = member
             print(f"  {block}: reported hits {info['reported_hits'] if info['reported_hits'] is not None else 'unknown'}, "
-                  f"retrieved {len(recs)}")
-        if not search_id and by_block:
-            for block, recs in by_block.items():
-                write_json(BASE / f"{block}_wos.json", recs, indent=1)
-            allrecs = [r for recs in by_block.values() for r in recs]
-            unique = merge(allrecs)
-            write_json(BASE / "all_wos.json", unique, indent=1)
-            write_csv(unique, BASE / "all_wos.csv")
-            print(f"{len(allrecs)} retrieved records, {len(unique)} unique -> {BASE / 'all_wos.json'}")
+                  f"retrieved {member['source']['n_records']} in this batch")
+        _write_exports(archived.values(), set(load_project(OUTDIR)["exclude"]))
 
 
 def status() -> None:
@@ -375,27 +434,28 @@ def status() -> None:
             ris = _export_files(expected.parent, {name}).get(name) if expected else files.get(name)
             print(f"{name:6s} {str(info.get('reported_hits', '-')):>8s}  "
                   f"{info.get('search_date') or 'unknown':11s}  {'yes' if ris else 'no'}  "
-                  f"{info.get('acquisition_id') or '-'}")
+                  f"{info.get('acquisition_id') or '-'}{' [exploratory]' if info.get('exploratory') else ''}")
 
 
 def main() -> int:
     global BASE, QDIR, RDIR, BLOCKS, OUTDIR
-    import argparse
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", nargs="?", default="prep", choices=("prep", "walk", "ingest", "status"))
     ap.add_argument("--new-search", action="store_true",
                     help="in walk, record a separate search, including for previously searched blocks")
-    ap.add_argument("--search-id", default="", help="ingest only this saved search ID (see status)")
+    ap.add_argument("--exploratory", action="store_true",
+                    help="in walk, mark the search and its exports as exploratory")
+    ap.add_argument("--search-id", default="",
+                    help="ingest files for this saved search ID (see status), then refresh the combined exports")
     ap.add_argument("--queries", default=None, help="query JSON (default: queries.json)")
-    ap.add_argument("--outdir", default=None, help="research directory (default: ./lit)")
-    ap.add_argument("--verbose", "-v", action="store_true")
-    ap.add_argument("--quiet", "-q", action="store_true")
-    ap.add_argument("--log-dir", default=None)
+    add_common_args(ap)
     ap.add_argument("--version", action="version", version=f"scitech-librarian {librarian.VERSION}")
     args = ap.parse_args()
     if args.new_search and args.cmd != "walk":
         ap.error("--new-search applies to walk")
+    if args.exploratory and args.cmd != "walk":
+        ap.error("--exploratory applies to walk")
     if args.search_id and args.cmd != "ingest":
         ap.error("--search-id applies to ingest")
     outdir = resolve_outdir(args.outdir)
@@ -408,9 +468,9 @@ def main() -> int:
     OUTDIR = outdir
     try:
         if args.cmd == "walk":
-            walk(args.new_search)
+            walk(args.new_search, args.exploratory, who=args.who, reason=args.reason)
         elif args.cmd == "ingest":
-            ingest(args.search_id)
+            ingest(args.search_id, who=args.who, reason=args.reason)
         else:
             {"prep": prep, "status": status}[args.cmd]()
     except (OSError, ValueError) as e:

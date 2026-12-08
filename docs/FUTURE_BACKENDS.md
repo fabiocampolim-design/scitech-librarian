@@ -86,13 +86,27 @@ source loads. Use the four probes above to check live search behaviour.
 Note `journalInfo.journal.title` — there is **no** `journalTitle` key in a
 `resultType=core` record, whatever an older version of this file said.
 
-## Ready to configure — free key, no institution
+## IEEE Xplore (built-in)
+
+IEEE Xplore now ships as `ieee`. Set `IEEE_API_KEY` in the environment or a private `.env` beside the scripts, then select it explicitly:
+
+```sh
+python librarian.py --selftest --backends ieee
+python librarian.py --queries study/lit/queries.json --outdir study/lit --backends ieee --limit 201
+```
+
+The [metadata API](https://developer.ieee.org/docs/read/Searching_the_IEEE_Xplore_Metadata_API) requires a key on every request. [Apply through the developer portal](https://developer.ieee.org/getting_started); account approval, permitted use and quotas depend on IEEE's licence and your account. HTTP 403 may indicate an inactive key or missing approval. This integration has been verified with offline fixtures; the recovered prototype's saved access attempts ended with “Developer Inactive,” so live access remains unverified.
+
+The backend sends the full Boolean query in `querytext`, requests JSON, and sorts by article number. IEEE documents [AND/OR/NOT](https://developer.ieee.org/docs/read/metadata_api_details/Leveraging_Boolean_Logic), [pages of up to 200 records beginning at record 1](https://developer.ieee.org/docs/read/metadata_api_details/Sorting_and_Paging_Parameters), and the [returned bibliographic fields](https://developer.ieee.org/docs/read/Metadata_API_responses). The shared engine's `paging.offset_base: 1` translates its internal zero-based offset without changing retrieval limits. Counts-only requests ask for one record and add no retrievals. Archives retain the provider's reported total separately from retrieved and unique records, preserve article numbers and full returned author lists, and flag failures or repeated pages. Missing citation counts stay unknown.
+
+Adding this backend does not change a study's approved databases. Agree on IEEE coverage with the researcher before selecting it for a search. Saved results remain subject to the [IEEE API terms](https://developer.ieee.org/API_Terms_of_Use2); do not put them in public samples.
+
+## Ready to configure — other keyed providers
 
 *CORE v3 left this table in 3.5.0: it ships as the `core` backend, key optional.*
 
 | Backend | Key | Endpoint | Notes |
 |---|---|---|---|
-| **IEEE Xplore** | free metadata key | `https://ieeexploreapi.ieee.org/api/v1/search/articles` | The conference literature in electrical engineering and computing that Scopus indexes thinly and arXiv not at all. Full text needs a subscription; metadata does not. Returned 403 without a key, as expected. |
 | **Springer Nature Meta** | free non-commercial key | `https://api.springernature.com/meta/v2/json` | Real boolean grammar, but largely redundant against OpenAlex and Crossref. Low marginal value — add last, if at all. Returned 401 without a key, as expected. |
 
 ## Config-only, but `"default_exclude": true`
@@ -179,15 +193,17 @@ Recorded so the same mistakes are not re-derived:
   pre-tagged.
 - **Post-hoc de-duplication rule for repeated searches** — collapse runs with
   identical query strings in PRISMA "identified" instead of summing them
-  (today: `project.py exclude` the reconnaissance run by hand).
+  (pilots can already be marked with `--exploratory`; an older pilot can be
+  omitted with `project.py exclude ID`).
 
-- **OA PDF downloading** — the Unpaywall pass already collects `oa_pdf` URLs;
-  a `--download-pdfs` flag fetching them (plus arXiv PDFs by id) into
-  `lit/runs/<stamp>/pdfs/` is legal and stdlib-doable. Never fetch publisher
-  paywalled PDFs.
-- **Snowballing** — OpenAlex `referenced_works`/`cited_by` and Semantic
-  Scholar `references`/`citations` endpoints are free; a `--snowball <DOI>`
-  (with `--depth`) feeding results back through the normal record pipeline.
+- **OA PDF downloading is implemented locally** — `project.py download-pdfs`
+  follows saved positive OA PDF links and preserves validated files, attributed
+  outcomes and retry history. It does not guess links or bypass access controls.
+  [Usage and validation scope](PDF_DOWNLOADS.md)
+- **Snowballing is implemented locally** — `project.py snowball` follows one
+  generation from explicit seed DOIs using OpenAlex or Semantic Scholar. It
+  preserves citation provenance, per-page evidence and partial coverage. Recursive
+  expansion remains outside this implementation. [Usage and verification](CITATION_SEARCH.md)
 - **Citation graphs** — with snowball data in hand, emit edges among the
   result set as DOT/GraphML from the same run directory.
 

@@ -1,0 +1,15 @@
+# Citation searching
+
+Fabio approved recovery item 3 on 2026-12-05, with proper testing. Recover the forward/backward citation-search capability from the old research helpers, retaining current Librarian evidence and accounting rules.
+
+Use `project.py snowball --seeds DOI ... --backends openalex semanticscholar --direction both --limit 300 --outdir DIR`. Selection is explicit; existing database approvals and screening decisions are not modified. The limit applies separately to each seed, source and direction. Support a single direction and exploratory acquisition. Runtime remains Python 3.9+ and standard library only.
+
+Keep one dated acquisition under `citation_searches/<id>/`. Save settings, operator, reason, provider definitions, seed lookups and every response before requesting another page. Keep malformed rows, repeated pages, missing totals and transport failures visible. Preserve usable rows after failure or interruption. A finalized export embeds the response evidence and normalized records in one JSON file, then uses the existing atomic manual-import pipeline with `method=citation`. This avoids introducing another formal project-member type. An alternative was to extend automated database runs with another identification route; that would change substantially more counting and screening code.
+
+Seed lookups are evidence, not retrieved references. Keep repeated finds across seeds, directions and sources as retrieval occurrences; existing project deduplication determines unique references. Each occurrence records its seed, direction and provider work ID. Merged records retain all citation links. Do not truncate returned authors or abstracts or turn an unknown citation count into zero.
+
+OpenAlex uses a DOI lookup followed by `cited_by` (backward) or `referenced_works` (forward) filters with cursor paging. These are indexed citation links, not every printed reference. Semantic Scholar uses DOI lookup plus paged references/citations endpoints. Only these two sources are implemented; there is no automatic fallback or query expansion.
+
+`project.py snowball --publish ID` publishes saved evidence without contacting providers, including after an abrupt process exit. Publication is serialized and idempotent. An unfinished acquisition is not included in formal reports. Its history remains inspectable. Imports contain a checksum-protected original export with the acquisition evidence and summary; reports display per-call observed totals and failures without adding them to database-hit totals. Screening stages remain unknown until a reviewer supplies evidence.
+
+Validate inputs before contact. Redact credentials in URLs, responses, records and messages. Use synthetic provider fixtures and block external networking in tests. Cover pagination/caps, repeated responses/cursors, unknown totals, malformed records, partial results, graceful and abrupt interruption, idempotent publication, merged provenance, mixed-route PRISMA counts, moved projects and report replay. Live provider access is a separate verification limit.

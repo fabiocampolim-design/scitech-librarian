@@ -3,26 +3,27 @@ title: "scitech-librarian — Benutzerhandbuch"
 subtitle: "Version 3.6.1"
 date: "2026-09-07"
 lang: "de"
-source-digest: "25eab9eec181dbb1"
+source-digest: "c4cf4991909d7640"
 ---
 
 [English](USER_MANUAL.md) · [Português (Brasil)](USER_MANUAL.pt-BR.md) · [Español](USER_MANUAL.es.md) · **Deutsch** · [Français](USER_MANUAL.fr.md)
 
 # 1. Recherche einrichten
 
-Führen Sie die Skripte mit Python ab Version 3.9 im geklonten Repository aus. Verwenden Sie pro Projekt ein Forschungsverzeichnis. Die Beispiele nutzen den Standard `lit/`. Für einen anderen Speicherort geben Sie bei jedem Befehl dasselbe `--outdir` an.
+Nutzen Sie Python 3.9+ im geklonten Repository und einen Ordner pro Projekt. Standard ist `lit/`. Andere Pfade geben Sie mit `--outdir` bei jedem Befehl an.
 
-Kopieren Sie `queries.example.json` nach `queries.json` und bearbeiten Sie die Kopie. Hinterlegen Sie Zugangsdaten in der Umgebung oder in der optionalen Datei `.env` neben den Skripten. Umgebungsvariablen haben Vorrang. `--list` zeigt konfigurierte Quellen an. `--selftest` sendet echte Anfragen.
+Kopieren und bearbeiten Sie `queries.example.json` als `queries.json`. Zugangsdaten kommen aus der Umgebung oder der Datei `.env` neben den Skripten. Die Umgebung hat Vorrang. `--list` zeigt die Quellen, `--selftest` sendet Anfragen. Geben Sie Ihren Namen (`LIBRARIAN_ACTOR` oder `--who`) und den Grund an.
+
+Wenn Software und Forschungsdaten in getrennten Ordnern liegen sollen, folgen Sie dem [Schnellstart für CLI und Agenten](CLI_AND_AGENT_QUICKSTART.md).
 
 ```sh
-python project.py init --name "Solar cell review"
+python project.py init --name "Solar cell review" --who Reviewer --reason "Protocol setup"
 python librarian.py --list
 ```
 
 # 2. Suche formulieren und ausführen
 
-Jeder Block enthält eine ID, einen Titel und Gruppen von Suchbegriffen. Librarian verknüpft Begriffe innerhalb einer Gruppe mit OR und die Gruppen mit AND. Das Beispiel sucht nach Solarzellen UND Feuchtigkeit. Jeder Anbieter erhält die Abfrage in seiner eigenen Syntax.
-Speichern Sie das Beispiel als `queries.json`, um die beiden folgenden Befehle auszuführen.
+Speichern Sie den Block mit ID, Titel und Begriffsgruppen als `queries.json`. Innerhalb einer Gruppe gilt OR, zwischen Gruppen AND. Librarian übersetzt die Abfrage für jeden Anbieter.
 
 ```json
 {
@@ -33,20 +34,21 @@ Speichern Sie das Beispiel als `queries.json`, um die beiden folgenden Befehle a
 }
 ```
 
-Wählen Sie die Quellen ausdrücklich aus. Ein Lauf mit reiner Trefferzählung hilft, Wortwahl und Abdeckung zu prüfen. Entfernen Sie `--counts-only`, um Datensätze abzurufen. `--limit` begrenzt den Abruf je Block und Anbieter in der Reihenfolge des Anbieters. Eine geringe Trefferzahl allein belegt keine Forschungslücke.
+Mit `--exploratory` bleibt eine Testsuche im Archiv und außerhalb der formalen Projektzahlen. Ergänzen Sie `--counts-only` für reine Trefferzahlen. `--limit` begrenzt die Datensätze je Block und Anbieter in Lieferreihenfolge. Wenige Treffer allein belegen keine Forschungslücke.
 
 ```sh
-python librarian.py --queries queries.json --blocks SOLAR --backends arxiv --counts-only
+python librarian.py --queries queries.json --blocks SOLAR --backends arxiv \
+  --counts-only --exploratory
 python librarian.py --queries queries.json --blocks SOLAR --backends arxiv --limit 50
 ```
 
 # 3. Belege finden
 
-Öffnen Sie das am Ende ausgegebene Laufverzeichnis. `queries.json` enthält die gesendeten Abfragen, `counts.json` die gemeldeten Trefferzahlen und `errors.json` fehlgeschlagene Aufrufe. Unter `records/` liegen die abgerufenen Datensätze nach dem Quellenfilter. Entfernte Datensätze stehen gegebenenfalls in `junk.json`. Öffnen Sie `all_records.ris` in Zotero, Mendeley oder EndNote. Prüfen Sie vor der Auswertung `state.json`. Bei einem Teilergebnis bleiben die empfangenen Seiten erhalten. Abruffehler stehen in `errors.json`, ungeklärte Unpaywall-Abfragen bei angeforderter Abfrage in `oa.json`.
+Prüfen Sie im angegebenen Laufordner `state.json` und `errors.json`. Bei Teilergebnissen bleiben empfangene Seiten erhalten. Suchanfragen stehen in `queries.json`, gemeldete Treffer in `counts.json` und angeforderte Unpaywall-Ergebnisse in `oa.json`. Übernommene Datensätze liegen in `records/`, nach Publikationsort verworfene in `junk.json`. Öffnen Sie `all_records.ris` in Ihrer Literaturverwaltung.
 
-`meta.json` führt eine Lauf-ID aus Zeitstempel und UUID. Der vollständige Ordnername identifiziert den Lauf auch nach einem Umzug. Ältere Archive mit reinem Zeitstempel bleiben lesbar. In `counts_history.csv` gibt `timestamp` den Startzeitpunkt an, `run_id` unterscheidet gleichzeitige Suchen.
+`meta.json` speichert die Lauf-ID aus Zeitstempel und UUID, die auch den Ordner benennt. Alte IDs bleiben gültig. In `counts_history.csv` steht `timestamp` für den Startzeitpunkt, `run_id` unterscheidet gleichzeitige Läufe. Für einen neuen Versuch ergänzen Sie `--retry-of RUN_ID`. Beide Archive bleiben erhalten. Wiederholte Treffer derselben Suche zählen einmal.
 
-Schlägt das Speichern des Verlaufs fehl, beheben Sie den gemeldeten Fehler. Ersetzen Sie unten `RUN_DIR` durch den Archivpfad. Der Befehl liest die gespeicherten Trefferzahlen offline und kann wiederholt werden.
+Bei einem Verlaufsfehler beheben Sie die Ursache und übernehmen die gespeicherten Zahlen offline. Ersetzen Sie `RUN_DIR` durch den Archivpfad.
 
 ```sh
 python librarian.py --publish-history RUN_DIR
@@ -56,27 +58,31 @@ python librarian.py --publish-history RUN_DIR
 
 Exportieren Sie RIS, BibTeX, CSV oder JSON aus Ihrer Literaturverwaltung. `--name` bezeichnet die Quelle. Jeder Import erhält eine dauerhafte ID und bewahrt die Originaldateien, auch wenn Sie denselben Namen verwenden. Nutzen Sie `--method citation` für Literaturverzeichnisse und `--method database` für Datenbankexporte. `project.py status` zeigt die ID.
 
-Für einen weiteren Export derselben Suche verwenden Sie `--same-search-as ID`. Identische Dateien zählen für diese Suche einmal zum Abruf. Eine Korrektur kennzeichnen Sie mit `--supersedes ID --who NAME`. Beide Originale bleiben im Archiv.
+Für einen weiteren Export derselben Suche verwenden Sie `--same-search-as ID`. Identische Dateien zählen für diese Suche einmal zum Abruf. Eine Korrektur kennzeichnen Sie mit `--supersedes ID --who NAME --reason TEXT`. Beide Originale bleiben im Archiv.
+
+Unterstützte Publikationstypen, bibliografische Felder und Grenzen des Datenaustauschs beschreibt der [Bibliografieleitfaden](BIBLIOGRAPHY_METADATA.md).
 
 ```sh
 python project.py ingest references.ris --name references-01 --method citation
 python project.py status
 ```
 
-Hat die Datenbank 37 Treffer gemeldet, geben Sie beim Import der exportierten Datensätze die Trefferzahl und das Suchdatum an. Der Bericht weist gemeldete Treffer und tatsächlich importierte Datensätze getrennt aus.
+Geben Sie Suchdatum und gemeldete Trefferzahl an. Der Bericht weist die importierten Datensätze gesondert aus.
 
 ```sh
 python project.py ingest wos.ris --method database \
   --reported-hits 37 --search-date 2026-11-30
 ```
 
-Für Web of Science nutzt `wos` einen berechtigten Schlüssel der Starter API. Für die manuelle Suche bereitet `wos_manual.py prep` die Abfragen vor, `walk` führt durch die Eingabe und `ingest` importiert die exportierte RIS-Datei.
+Web of Science unterstützt einen berechtigten Starter-API-Schlüssel oder den manuellen Ablauf mit `wos_manual.py prep`, `walk` und `ingest`. Für Testsuchen nutzen Sie `walk --exploratory`, für Pilotexporte `project.py ingest --exploratory`. Verknüpfte Importe übernehmen die Kennzeichnung.
+
+Um zitierte Referenzen oder zitierende Arbeiten zu finden, verwenden Sie `project.py snowball` mit ausdrücklich gewählten Ausgangs-DOIs, Anbietern, Suchrichtung und Abrufgrenze. Der Befehl folgt einer Generation und archiviert einen Zitationsimport. [Ablauf der Zitationssuche](CITATION_SEARCH.md)
 
 # 5. Bericht erstellen und aktualisieren
 
 Mit `--latest` wählen Sie den jüngsten automatischen Lauf, mit `--project` führen Sie die einbezogenen Läufe und manuellen Quellen zusammen. Verfügbar sind `simple`, `intermediate` und `full` sowie Markdown, HTML, Text, LaTeX und PDF. `--lang` legt die Berichtssprache fest. Datensätze und Suchanfragen behalten ihren Originaltext.
 
-Die folgende Aktualisierung listet Nachweise auf, die im gesamten Projekt erstmals im Februar auftauchten. Die Abrufzahlen enthalten auch im Februar erneut gefundene Datensätze. Ein früherer manueller Import bestimmt ebenfalls das Datum des Erstfunds.
+`--diff` zeigt die Erstfunde im Februar. Frühere Importe bestimmen den Erstfund mit. Erneut gefundene Datensätze zählen zum Abruf.
 
 ```sh
 python report.py --latest --level simple --format md
@@ -84,8 +90,18 @@ python report.py --project --level intermediate --format html pdf
 python report.py --project --since 2026-02-01 --until 2026-02-28 --diff
 ```
 
-Tragen Sie beobachtete Screeningzahlen für einen Lauf in `prisma.json` oder projektweit in `screening.json` ein. Erstellen Sie den ungefilterten Bericht für diese Population erneut. In gefilterten Berichten bleiben die Screeningzahlen unbekannt.
+Erfassen Sie beobachtete Zahlen mit `project.py aggregate FIELD N --who NAME --reason TEXT`. Sie gelten für alle einbezogenen formalen Suchen. Mit `--members` wählen Sie andere Archive. Alte Formulare bleiben lesbar: `prisma.json` für einen Lauf und `screening.json` für das Projekt. Prüfen Sie `members` anhand des Screeningprotokolls. Eine gefilterte Auswahl braucht eigene Belege.
 
-Mit `project.py oa` und `CONTACT_EMAIL` finden Sie Open-Access-Links. `journals.py fetch` ruft Zeitschriftenkennzahlen ab. Lizenzierte JCR-Daten können Sie importieren. Nennen Sie zu jeder zitierten Kennzahl den Anbieter und das Jahr.
+Für Einzelentscheidungen zeigt `project.py records` die Schlüssel. Verwenden Sie `screen KEY title include` oder `screen KEY fulltext exclude` mit Namen und Grund. Agenten brauchen eine Freigabe mit `authorize NAME` und nutzen `--agent`. Wiederholen Sie den Befehl zur Korrektur. `history` zeigt Original und Korrektur. `reconcile` klärt Widersprüche, `link-study` ordnet Publikationen einer Studie zu. Mit `report.py --replay ID --out DIR` stellen Sie einen zitierten Bericht wieder her.
+
+Die optionalen Befehle `project.py suggest-screening` und `project.py sample-screening` speichern Vorschläge anhand selbst verfasster Regeln sowie reproduzierbare Stichproben zur Prüfung. Die Prüfenden erfassen die eigentlichen Entscheidungen separat. [Screening-Unterstützung](SCREENING_ASSISTANCE.md)
+
+Mit `project.py oa` und `UNPAYWALL_EMAIL` finden Sie Open-Access-Links. Wenn `UNPAYWALL_EMAIL` nicht gesetzt ist, dient `CONTACT_EMAIL` weiterhin als Ersatz; ein ausdrücklich leerer Wert für `UNPAYWALL_EMAIL` verhindert die Abfrage. [Kontakteinstellungen je Anbieter](PROVIDER_CONTACTS.md)
+
+Mit `project.py download-pdfs` laden Sie bereits gespeicherte positive Open-Access-PDF-Links innerhalb der gewählten Auswahl und Abrufgrenze herunter. Erfassen Sie Entscheidungen zum Volltextabruf und Screening getrennt von den Download-Ergebnissen. [PDF-Downloads](PDF_DOWNLOADS.md)
+
+Verwenden Sie `project.py verify-dois` mit ausdrücklich gewählten Anbietern für datierte Beobachtungen zu Metadaten und Publikationsstatus. DOI-Kandidaten benötigen die Zustimmung einer prüfenden Person und ersetzen keine gespeicherten Datensätze. [DOI-Prüfung](DOI_VERIFICATION.md)
+
+`journals.py fetch` ruft Zeitschriftenkennzahlen ab. Lizenzierte JCR-Daten können Sie importieren. Nennen Sie zu jeder zitierten Kennzahl den Anbieter und das Jahr.
 
 [Befehls- und Dateireferenz](../AGENTS.md) · [JCR-Import](JCR_IMPORT.md) · [Recherchebeispiel](WALKTHROUGH.md) · [Bekannte Einschränkungen](CODE_REVIEW_v3.6.1.md)

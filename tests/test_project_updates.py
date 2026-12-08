@@ -47,6 +47,30 @@ class ProjectUpdateTests(unittest.TestCase):
                        check=True, capture_output=True, text=True)
         return (dest / "report.md").read_text(encoding="utf-8")
 
+    def test_pilot_discoveries_survive_and_latest_selects_the_last_formal_run(self):
+        early = self.run_archive(JAN, "ads", "AC")
+        save(early / "meta.json", {"exploratory": True})
+        self.run_archive(FEB, "scopus", "AB")
+        late = self.run_archive("20260301T000000", "ads", "D")
+        save(late / "meta.json", {"exploratory": True})
+        md = self.report("--latest", "--diff")
+        self.assertIn("#### Paper B\n", md)
+        self.assertNotIn("#### Paper A\n", md)
+        self.assertNotIn("#### Paper D\n", md)
+        self.assertIn("| Records identified from databases | 2 |", md)
+        self.assertIn("| Records retrieved (downloaded / ingested) | 2 |", md)
+        form = json.loads((self.out / "screening.json").read_text())
+        self.assertIsNone(form["members"])  # A discoveries-only report cannot confirm screening totals.
+        md = self.report("--until", "2026-01-31")
+        self.assertIn(early.name, md)
+        self.assertNotIn(late.name, md)
+        self.assertIn("| Records retrieved (downloaded / ingested) | 0 |", md)
+        # An old, unscoped screening log may include pilots. A confirmed formal list is unambiguous.
+        save(self.out / "screening.json", {"records_screened": 2})
+        self.assertIn("| Records screened | -- |", self.report())
+        save(self.out / "screening.json", {"members": [f"runs/{FEB}"], "records_screened": 2})
+        self.assertIn("| Records screened | 2 |", self.report())
+
     def test_february_retrievals_discoveries_and_duplicates(self):
         self.run_archive(JAN, "ads", "A")
         self.run_archive(FEB, "scopus", "AB")

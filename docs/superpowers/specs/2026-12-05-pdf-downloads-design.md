@@ -1,0 +1,21 @@
+# Downloads from saved open-access PDF links
+
+Fabio approved recovery item 4, including stable filenames, PDF validation, saved outcomes, retries and proper testing. This implements that scope in the existing Python 3.9+ standard-library CLI.
+
+## Approach
+
+Add `project.py download-pdfs` and a focused `pdf_downloads.py` module. This keeps downloads usable for both automatic runs and manual imports. Adding network downloads to search finalization would couple optional files to bibliographic acquisition; the separate project command uses the already archived OA evidence and existing member/record identities. This implementation choice is the maintainer agent's call within the approved scope.
+
+Use included formal members by default. Explicit `--members` can select included pilots. Optional `--keys` uses portable keys from `project.py records`; unknown member IDs or keys fail before contact. Merge duplicate occurrences using existing bibliographic rules. Skip missing, closed or conflicting OA evidence visibly. Select at most `--limit N` eligible records (default 25), ordered by stable key. Follow only saved direct `oa_pdf` links, including alternative positive observations for the same record. Do not search for papers, guess URLs, use title matching or bypass access controls.
+
+Store each invocation in `pdfs/downloads/<id>/state.json`, with actor/reason, source members, selection, OA evidence, limits, per-URL attempts, failures and file checksums. Use the existing versioned audit writer for checkpoint history. This leaves interrupted work visible even before final publication. Log a final operation summary. Downloads do not change bibliographic archives, screening decisions or PRISMA record counts.
+
+Stream HTTP(S) bodies to private temporary files with a timeout and a default 100 MiB per-file ceiling. Follow HTTP(S) redirects, validating each destination and recording the chain. Reject embedded credentials and masked links. Send an honest tool User-Agent without provider API keys. Redact private URL parameters from persisted outcomes. Record status, MIME type, observed bytes, declared length, final URL and SHA-256; reject inconsistent lengths, HTML/login pages and unsupported encodings.
+
+Validation is a structural download check, not full PDF conformance or content review: require a PDF header, final `startxref`/`%%EOF`, and a plausible cross-reference table or stream at the specified offset. Support classic, stream and incrementally updated PDFs. MIME alone cannot establish a PDF. Reject truncated files before publication.
+
+Verified files use `pdfs/files/<record-key-sha256>-<content-sha256>.pdf`. Identity is independent of titles and ordering; content versions coexist. Reuse a file only when a successful/prepared outcome matches the current record and saved URL, and the file revalidates by checksum and structure. Preserve damaged cache files under `pdfs/corrupt/` when repairing a known destination. Path validation prevents archive metadata and symlinks from escaping the project.
+
+One OS lock serializes download/cache publication across processes. Checkpoint a fully verified temporary file as `prepared` before publishing it, so interruption before or after rename can be recovered without downloading it again. `--retry ID` creates a new attributed invocation linked to the old one and selects only failed/pending/prepared records or damaged/missing prior successes. Re-resolve links only for those original keys in the original member set. Missing evidence becomes an explicit failure. Earlier attempts remain available. An active worker retains the lock; retry waits for it rather than consuming incomplete state.
+
+Tests use synthetic PDFs and fake transports plus a loopback HTTP server, with external requests blocked. Cover positive/negative OA selection, collisions, alternative saved links, HTTP redirects/errors, length/size limits, classic and stream PDFs, HTML/truncation, cache integrity, malformed manifests, source exclusion, interrupted/abrupt processes, prepared publication, concurrent workers, retry scope, copied projects, audit attribution and unchanged report/screening counts. Run all existing checks and citation regressions, Python 3.9 and 3.13 compatibility, lint and a scoped fresh review. Do not contact live research sites for verification.

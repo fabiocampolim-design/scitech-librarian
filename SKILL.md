@@ -16,20 +16,48 @@ current directory contains the scripts and the research project uses `study/lit`
    to `study/lit/queries.json`. Edit the copy with the researcher. Reuse the
    project directory for updates. Term groups are joined by AND, terms within
    each group by OR.
-3. A counts-only run can help refine a query. For the full run, omit
-   `--counts-only`. Record the databases, exact queries, retrieval limits and
+3. For an agreed vocabulary trial, use `--exploratory` in the study's research
+   directory. Add `--counts-only` if only counts are needed. For formal retrieval,
+   omit both flags. Record the databases, exact queries, retrieval limits and
    failures. A count or citation ranking alone cannot establish a research gap.
-4. Import external references with their origin and method. Save the import ID.
+   If arXiv repeatedly returns HTTP 429, stop querying arXiv for the rest of
+   the session. In the search summary, mark coverage for the affected arXiv
+   queries as pending and report any counts or records already received.
+   When a researcher authorizes retrying a partial run, repeat its search options
+   with `--retry-of RUN_ID`. Keep both attempt IDs. An independent search uses a new run without this flag.
+4. Import external references with their origin and method. Mark pilot exports
+   with `project.py ingest --exploratory` or start a guided pilot with
+   `wos_manual.py walk --exploratory`. Save the import ID. Linked batches inherit the designation.
    Use `--same-search-as ID` when the researcher identifies a repeat export from the same search. Review the retrieved
    titles and abstracts, including recent work. When reference lists lead to
-   foundational papers, record that route as citation searching.
+   foundational papers, record that route as citation searching. For automated
+   citation searching, agree on seed DOIs, providers, direction and a per-call
+   retrieval cap before running `project.py snowball`. It follows one generation
+   and never expands seeds automatically. Report partial coverage and preserve
+   its acquisition ID. After the worker exits, `snowball --publish ID` publishes
+   saved pages offline without repeating the search.
+   When local OA copies are requested, agree on members, record keys and a cap
+   before using `project.py download-pdfs`. It follows saved positive PDF links
+   and records failures. Use `--retry DOWNLOAD_ID` for unfinished files. Record
+   full-text and screening decisions separately from download outcomes.
+   For requested metadata/status checks, select `verify-dois --backends` explicitly.
+   Inspect dated notices and disagreements. DOI candidates remain unassigned until
+   a reviewer checks them. For optional rule suggestions or false-negative QA,
+   use `suggest-screening` and `sample-screening`; keep their artifact IDs and
+   finalize actual decisions with the attributed screening commands.
 5. Use a date-bounded project `--diff` to report first discoveries. Include the
    retrieval total so the researcher can also see repeat finds. Supply known screening totals
-   from their evidence. Leave unknown values for the researcher to resolve.
+   from their evidence. Check the project form’s `members` list against the
+   researcher’s screening log before applying totals to a selection. Leave
+   unknown values for the researcher to resolve.
+6. Attribute project changes with `--who` and the actual `--reason`. For screening,
+   act as an agent only after the researcher runs `project.py authorize NAME`.
+   Use your own name and `--agent`. Read the decision history before correcting an entry.
+   Preserve a report's receipt ID so the researcher can recover the version they cited.
 
 ```sh
-python project.py init --outdir study/lit --name Study
-python librarian.py --queries study/lit/queries.json --outdir study/lit --backends openalex --counts-only
+python project.py init --outdir study/lit --name Study --who Reviewer --reason Protocol
+python librarian.py --queries study/lit/queries.json --outdir study/lit --backends openalex --counts-only --exploratory
 python librarian.py --queries study/lit/queries.json --outdir study/lit --backends openalex
 python project.py ingest references.ris --outdir study/lit --name snowball --method citation
 python report.py --project --outdir study/lit --level full --format md
@@ -41,4 +69,4 @@ For Web of Science, use the licensed API or the manual export workflow.
 Access databases through documented APIs, and look up legal open-access links
 through Unpaywall. Keep credentials and research exports private.
 
-[CLI and file reference](AGENTS.md) · [Researcher's manual](docs/USER_MANUAL.md)
+[CLI and file reference](AGENTS.md) · [Researcher's manual](docs/USER_MANUAL.md) · [Citation searching](docs/CITATION_SEARCH.md) · [PDF downloads](docs/PDF_DOWNLOADS.md)

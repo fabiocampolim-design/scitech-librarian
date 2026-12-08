@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Offline journal quartile and report metric selection regressions."""
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -75,6 +77,81 @@ class JournalMetricTests(unittest.TestCase):
     def metrics_cli(self, *args):
         return subprocess.run([sys.executable, str(ROOT / "journals.py"), *args,
                                "--outdir", str(self.root)], capture_output=True, text=True)
+
+    def test_scopus_serial_lookups_send_configured_credentials_as_headers(self):
+        response = b'{"serial-metadata-response":{"entry":[{"dc:title":"Sample Journal"}]}}'
+        for lookup in ({"issn": "2434-561X"}, {"name": "Sample Journal"}):
+            for token in (None, "fixture-institution"):
+                env = {"SCOPUS_API_KEY": "fixture-key"}
+                if token:
+                    env["SCOPUS_INSTTOKEN"] = token
+                with self.subTest(lookup=lookup, token=bool(token)), patch.dict(os.environ, env, clear=True), \
+                        patch.object(journals.librarian, "_get", return_value=response) as transport:
+                    self.assertEqual(journals.fetch_scopus(**lookup)["dc:title"], "Sample Journal")
+                    url, headers = transport.call_args.args
+                    self.assertNotIn("fixture-", url)
+                    headers = {k.lower(): v for k, v in headers.items()}
+                    self.assertEqual(headers["x-els-apikey"], "fixture-key")
+                    self.assertEqual(headers["accept"], "application/json")
+                    self.assertEqual(headers.get("x-els-insttoken"), token)
+
+    def test_scopus_serial_lookup_requires_api_key_even_with_institutional_token(self):
+        with patch.dict(os.environ, {"SCOPUS_INSTTOKEN": "fixture-institution"}, clear=True), \
+                patch.object(journals.librarian, "_get") as transport:
+            with self.assertRaisesRegex(RuntimeError, "SCOPUS_API_KEY"):
+                journals.fetch_scopus(issn="2434-561X")
+            transport.assert_not_called()
+
+    def test_homonymous_venues_keep_their_own_counts_values_and_history(self):
+        rows = [{"title": f"Paper {n}", "doi": f"10.1234/{n}", "journal": name, "issn": issn,
+                 "backend": "ads", "block": "A"} for n, (name, issn) in enumerate([
+                     ("Shared journal", "2434-561X"), ("Abbreviated title", "1234-5679"),
+                     ("Shared journal", "2049-3630"), ("Shared journal", "")])]
+        project.write_json(self.run / "records" / "A_ads.json", rows)
+        project.write_json(self.run / "all_records.json", rows)
+        project.write_json(self.run / "counts.json", {"A": {"ads": 4}})
+        store = {}
+        first = journals._entry(store, "Shared journal", ["2434-561X", "1234-5679"])
+        journals.put(first, "jcr_if", "2024", 3)
+        journals.put(first, "jcr_if", "2025", 4.2, "Q1")
+        for both_measured in (False, True):
+            if both_measured:
+                second = journals._entry(store, "Shared journal", ["2049-3630"])
+                journals.put(second, "jcr_if", "2024", 1)
+                journals.put(second, "jcr_if", "2025", 1.5, "Q3")
+            journals.save_store(self.root, store)
+            for data in (report.load_run(self.run), report.load_project(self.root)):
+                with self.subTest(both_measured=both_measured, project=bool(data.get("project"))):
+                    _, nodes = report.build(data, level="intermediate", metric="jcr_if")
+                    tables = {tuple(n[1]): n[2] for n in nodes if n[0] == "table"}
+                    a = "Shared journal (ISSN 2434-561X)"
+                    b = "Shared journal (ISSN 2049-3630)"
+                    self.assertCountEqual(tables["Venue", "Records", "JCR Impact Factor"], [
+                        [a, "2", "4.2 (2025)"], [b, "1", "1.5 (2025)" if both_measured else ""],
+                        ["Shared journal", "1", ""]])
+                    ranked = [[a, "2", "4.2", "2025", "Q1"]]
+                    history = [[a, "3", "4.2", "2024, 2025"]]
+                    if both_measured:
+                        ranked.append([b, "1", "1.5", "2025", "Q3"])
+                        history.append([b, "1", "1.5", "2024, 2025"])
+                    self.assertEqual(tables["Venue", "Records", "JCR Impact Factor", "Year", "Q"], ranked)
+                    self.assertCountEqual(tables["Venue", "y1", "y2", "Years"], history)
+                    report.apply_filters(data, metric="jcr_if", min_metric=4)
+                    self.assertCountEqual([r["title"] for r in data["unique"]], ["Paper 0", "Paper 1"])
+
+    def test_name_only_metric_needs_one_unambiguous_venue(self):
+        store = {}
+        entry = journals._entry(store, "Shared", [])
+        journals.put(entry, "jcr_if", "2025", 2)
+        anonymous = {"journal": "Shared"}
+        first = {"journal": "Shared", "issn": "2434-561X"}
+        second = {"journal": "Shared", "issn": "2049-3630"}
+        for records, expected in (([anonymous, first], 2), ([anonymous, first, second], None),
+                                  ([second, first, anonymous], None)):
+            data = {"journals": store, "unique": records}
+            for record in records:
+                self.assertEqual(report._metric_of(data, record, "jcr_if")[0], expected)
+        self.assertEqual(entry["issn"], [])  # Reporting leaves the stored evidence intact.
 
     def test_jcr_year_selects_its_value_and_quartile_in_any_column_order(self):
         csv_path = self.root / "multi.csv"

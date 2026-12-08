@@ -278,7 +278,7 @@ def build_one(src: Path, out_html: Path, out_pdf: Path, lang: str = "en") -> Non
     engine = next((e for e in ENGINES if shutil.which(e)), None)
     if shutil.which("pandoc") and engine:
         ok = _run(["pandoc", src.name, f"--pdf-engine={engine}",
-                   "-V", "geometry:margin=2.2cm", "-V", "colorlinks=true", "-V", "mainfont=",
+                   "-V", "geometry:margin=1.8cm", "-V", "colorlinks=true", "-V", "mainfont=",
                    "-o", out_pdf.name], HERE)
         print(f"{out_pdf.name} via pandoc+{engine}" if ok else f"{out_pdf.name} via pandoc FAILED")
     else:

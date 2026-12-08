@@ -136,6 +136,30 @@ def missing(lang: str) -> list:
 # ---------------------------------------------------------------------------
 
 _C = {
+    "Seed DOI": ("DOI de partida", "DOI inicial", "Ausgangs-DOI", "DOI de départ"),
+    "Direction": ("Direção", "Dirección", "Richtung", "Direction"),
+    "Reported hits": ("Resultados informados", "Resultados declarados", "Gemeldete Treffer", "Résultats annoncés"),
+    "Received rows": ("Linhas recebidas", "Filas recibidas", "Empfangene Zeilen", "Lignes reçues"),
+    "Citation searches follow indexed links from explicit seed DOIs for one generation. "
+    "Received rows include unusable and repeated responses; retrieved records retain "
+    "repeat finds across seeds, directions and providers. Unknown reported totals are --. "
+    "These records belong to the citation-searching route, outside database hit totals.": (
+        "A busca por citações segue vínculos indexados de DOIs de partida explícitos por uma geração. "
+        "As linhas recebidas incluem respostas inutilizáveis e repetidas; os registros recuperados mantêm "
+        "achados repetidos entre DOIs, direções e fontes. Totais informados desconhecidos aparecem como --. "
+        "Esses registros pertencem à rota de citações, fora dos totais de resultados das bases.",
+        "La búsqueda por citas sigue enlaces indexados desde DOI iniciales explícitos durante una generación. "
+        "Las filas recibidas incluyen respuestas inutilizables y repetidas; los registros recuperados conservan "
+        "hallazgos repetidos entre DOI, direcciones y fuentes. Los totales declarados desconocidos son --. "
+        "Estos registros pertenecen a la ruta de citas, fuera de los totales de las bases de datos.",
+        "Die Zitationssuche folgt indexierten Verknüpfungen expliziter Ausgangs-DOIs für eine Generation. "
+        "Empfangene Zeilen enthalten unbrauchbare und wiederholte Antworten; abgerufene Datensätze behalten "
+        "wiederholte Funde über DOIs, Richtungen und Anbieter bei. Unbekannte gemeldete Summen erscheinen als --. "
+        "Diese Datensätze gehören zur Zitationssuche und nicht zu den Datenbank-Treffersummen.",
+        "La recherche de citations suit les liens indexés de DOI de départ explicites sur une génération. "
+        "Les lignes reçues incluent les réponses inutilisables et répétées ; les notices récupérées conservent "
+        "les découvertes répétées entre DOI, directions et fournisseurs. Les totaux annoncés inconnus sont --. "
+        "Ces notices relèvent de la voie des citations, hors des totaux des bases de données."),
     "The built-in Crossref search uses the first term in each group. "
     "Its reported hits describe the archived query sent to Crossref.": (
         "A busca padrão do Crossref usa o primeiro termo de cada grupo. O total se refere à consulta arquivada enviada ao Crossref.",
@@ -145,6 +169,26 @@ _C = {
     "Effective limit": ("Limite efetivo", "Límite efectivo", "Wirksame Obergrenze", "Limite effective"),
     "Ordering": ("Ordenação", "Ordenación", "Reihenfolge", "Ordre"),
     "Stop reason": ("Motivo da parada", "Motivo de finalización", "Endgrund", "Motif d’arrêt"),
+    "Imports disagree on the hit count for search {search} ({observations}). "
+    "This draft leaves the affected totals unknown.": (
+        "As importações registram números de resultados diferentes para a busca {search} ({observations}). "
+        "Os totais afetados ficam indeterminados neste rascunho.",
+        "Las importaciones registran distintos números de resultados para la búsqueda {search} ({observations}). "
+        "Los totales afectados quedan indeterminados en este borrador.",
+        "Die Importe enthalten unterschiedliche Trefferzahlen für die Suche {search} ({observations}). "
+        "Die betroffenen Summen bleiben in diesem Entwurf unbestimmt.",
+        "Les imports indiquent des nombres de résultats différents pour la recherche {search} ({observations}). "
+        "Les totaux concernés restent indéterminés dans ce brouillon."),
+    "Search {search} has 0 hits recorded in {zeros}. Exported rows by import ({rows}). "
+    "Check the database count and export.": (
+        "A busca {search} tem 0 resultados registrados em {zeros}. Linhas exportadas por importação ({rows}). "
+        "Confira a contagem na base e o arquivo exportado.",
+        "La búsqueda {search} tiene 0 resultados registrados en {zeros}. Filas exportadas por importación ({rows}). "
+        "Compruebe el recuento en la base de datos y el archivo exportado.",
+        "Für die Suche {search} sind in {zeros} 0 Treffer erfasst. Exportierte Zeilen je Import ({rows}). "
+        "Prüfen Sie die Trefferzahl der Datenbank und die Exportdatei.",
+        "La recherche {search} compte 0 résultat enregistré dans {zeros}. Lignes exportées par import ({rows}). "
+        "Vérifiez le nombre indiqué par la base et le fichier exporté."),
     "Provisional screening figure in {file}: {conflict}.": (
         "Contagem de triagem provisória em {file}: {conflict}.",
         "Cifra de cribado provisional en {file}: {conflict}.",
@@ -201,6 +245,48 @@ _C = {
         "Manuelle Importe",
         "Imports manuels"),
     "Run status": ("Estado da execução", "Estado de la ejecución", "Laufstatus", "État de l’exécution"),
+    "Project context": ("Contexto do projeto", "Contexto del proyecto", "Projektkontext", "Contexte du projet"),
+    "Retry evidence links {key} to multiple possible references ({matches}). Review decisions for this key require verification.": (
+        "Os dados da nova tentativa associam {key} a várias referências possíveis ({matches}). Verifique as decisões de revisão relativas a essa chave.",
+        "Los datos del reintento asocian {key} con varias referencias posibles ({matches}). Verifique las decisiones de revisión relativas a esa clave.",
+        "Die Daten der Wiederholung ordnen {key} mehreren möglichen Referenzen zu ({matches}). Prüfentscheidungen zu diesem Schlüssel müssen überprüft werden.",
+        "Les données de la reprise associent {key} à plusieurs références possibles ({matches}). Les décisions de sélection relatives à cette clé sont à vérifier."),
+    "Search {search} / {block} / {backend} returned provider ID {native} with different DOIs ({dois}). Distinct works are retained.": (
+        "Em {search} / {block} / {backend}, o provedor devolveu o ID {native} com DOIs diferentes ({dois}). Os trabalhos permanecem separados.",
+        "En {search} / {block} / {backend}, el proveedor devolvió el ID {native} con distintos DOI ({dois}). Se conservan las obras separadas.",
+        "Bei {search} / {block} / {backend} trug die Anbieter-ID {native} verschiedene DOIs ({dois}). Die Werke bleiben getrennt.",
+        "Pour {search} / {block} / {backend}, le fournisseur a renvoyé l’identifiant {native} avec plusieurs DOI ({dois}). Les publications restent distinctes."),
+    "Project-wide records excluded": ("Registros excluídos no projeto inteiro", "Registros excluidos en todo el proyecto",
+                                     "Im gesamten Projekt ausgeschlossene Datensätze", "Notices exclues dans tout le projet"),
+    "Retry of {parent} (search {search})": ("Nova tentativa de {parent} (busca {search})",
+        "Reintento de {parent} (búsqueda {search})", "Wiederholung von {parent} (Suche {search})",
+        "Reprise de {parent} (recherche {search})"),
+    "Invalid retry link for {member}. Its attempt is counted separately. {reason}": (
+        "Vínculo inválido para {member}. A tentativa é contada separadamente. {reason}",
+        "Enlace de reintento no válido para {member}. El intento se cuenta por separado. {reason}",
+        "Ungültiger Wiederholungsverweis für {member}. Der Versuch wird getrennt gezählt. {reason}",
+        "Lien de reprise invalide pour {member}. La tentative est comptée séparément. {reason}"),
+    "Retry attempts disagree on reported hits for {search} / {block} / {backend} "
+    "({observations}). The search hit count is unknown.": (
+        "As tentativas registraram totais diferentes para {search} / {block} / {backend} ({observations}). O total é desconhecido.",
+        "Los intentos registraron totales distintos para {search} / {block} / {backend} ({observations}). El total es desconocido.",
+        "Abweichende Trefferzahlen für {search} / {block} / {backend} ({observations}). Die Trefferzahl ist unbekannt.",
+        "Les décomptes divergent pour {search} / {block} / {backend} ({observations}). Le total est inconnu."),
+    "Each attempt shows the records it retrieved. Project totals count matching retrievals and agreeing hit counts once per search, block and provider.": (
+        "Cada tentativa mostra os registros recuperados. Os totais do projeto contam uma vez os registros reencontrados e as contagens concordantes por busca, bloco e provedor.",
+        "Cada intento muestra los registros recuperados. Los totales del proyecto cuentan una sola vez los registros repetidos y los recuentos coincidentes por búsqueda, bloque y proveedor.",
+        "Jeder Versuch zeigt seine abgerufenen Datensätze. Die Projektsummen zählen wiederholt abgerufene Datensätze und übereinstimmende Trefferzahlen je Suche, Block und Anbieter einmal.",
+        "Chaque tentative indique les notices récupérées. Les totaux du projet comptent une fois les notices retrouvées et les décomptes concordants par recherche, bloc et fournisseur."),
+    "Exploratory search. Project PRISMA totals omit this run.": (
+        "Busca exploratória. Os totais PRISMA do projeto excluem esta busca.",
+        "Búsqueda exploratoria. Los totales PRISMA del proyecto excluyen esta búsqueda.",
+        "Explorative Suche. Die PRISMA-Zahlen des Projekts schließen diesen Suchlauf aus.",
+        "Recherche exploratoire. Les totaux PRISMA du projet excluent cette recherche."),
+    "Exploratory searches omitted from project PRISMA totals: {members}.": (
+        "Buscas exploratórias excluídas dos totais PRISMA do projeto: {members}.",
+        "Búsquedas exploratorias excluidas de los totales PRISMA del proyecto: {members}.",
+        "Von den PRISMA-Zahlen des Projekts ausgeschlossene explorative Suchen: {members}.",
+        "Recherches exploratoires exclues des totaux PRISMA du projet : {members}."),
     "Partial": ("Parcial", "Parcial", "Teilweise", "Partiel"),
     "Complete": ("Completa", "Completa", "Vollständig", "Complet"),
     "{n} (partial retrieval)": ("{n} (recuperação parcial)", "{n} (recuperación parcial)",
@@ -474,25 +560,21 @@ _C = {
     "Reports of included studies": ("Relatos dos estudos incluídos", "Informes de los estudios incluidos",
                                     "Berichte eingeschlossener Studien", "Rapports des études incluses"),
     "Stage": ("Etapa", "Etapa", "Stufe", "Étape"),
-    "Automation stages are computed from the data; '--' marks manual stages not yet recorded in "
-    "{file}. Note that 'identified' counts hits reported by each database while 'retrieved' is what "
-    "was downloaded within `--limit`, so the two differ on large blocks.": (
-        "As etapas automáticas são calculadas a partir dos dados; '--' marca etapas manuais ainda não "
-        "registradas em {file}. Note que 'identificados' conta os acertos informados por cada base, "
-        "enquanto 'recuperados' é o que foi baixado dentro de `--limit`; por isso os dois diferem em "
-        "blocos grandes.",
-        "Las etapas automáticas se calculan a partir de los datos; '--' marca etapas manuales aún no "
-        "registradas en {file}. Nótese que 'identificados' cuenta los aciertos informados por cada "
-        "base, mientras que 'recuperados' es lo descargado dentro de `--limit`; por eso ambos difieren "
-        "en bloques grandes.",
-        "Automatische Stufen werden aus den Daten berechnet; '--' markiert manuelle Stufen, die noch "
-        "nicht in {file} erfasst sind. 'Identifiziert' zählt die von jeder Datenbank gemeldeten "
-        "Treffer, 'abgerufen' das innerhalb von `--limit` Heruntergeladene; bei großen Blöcken "
-        "unterscheiden sich beide.",
-        "Les étapes automatiques sont calculées à partir des données ; « -- » marque les étapes "
-        "manuelles non encore renseignées dans {file}. « Identifiées » compte les résultats annoncés "
-        "par chaque base, « récupérées » ce qui a été téléchargé dans la limite de `--limit` ; les "
-        "deux diffèrent donc sur les gros blocs."),
+    "Manual figures come from {file}. '--' marks an unknown or provisional count. "
+    "Identified counts are database-reported hits. Retrieved counts include records "
+    "downloaded up to `--limit` and records imported manually.": (
+        "As contagens manuais vêm de {file}. '--' indica uma contagem desconhecida ou provisória. "
+        "Os resultados identificados são os informados pelas bases. Os registros recuperados incluem os baixados "
+        "até o limite definido por `--limit` e os importados manualmente.",
+        "Las cifras manuales proceden de {file}. '--' indica un recuento desconocido o provisional. "
+        "Los resultados identificados son los comunicados por las bases de datos. Los registros recuperados incluyen "
+        "los descargados hasta el límite fijado por `--limit` y los importados manualmente.",
+        "Die manuell erfassten Zahlen stammen aus {file}. '--' kennzeichnet eine unbekannte oder vorläufige Zahl. "
+        "Als identifiziert gelten die von den Datenbanken gemeldeten Treffer. Abgerufene Datensätze umfassen "
+        "Downloads bis zur mit `--limit` festgelegten Grenze und manuelle Importe.",
+        "Les chiffres saisis manuellement proviennent de {file}. « -- » indique un nombre inconnu ou provisoire. "
+        "Les résultats identifiés sont ceux annoncés par les bases. Les notices récupérées comprennent les notices "
+        "téléchargées dans la limite fixée par `--limit` et les notices importées manuellement."),
     "PRISMA-S search-reporting checklist": ("Lista de verificação PRISMA-S para relato da busca",
                                             "Lista de verificación PRISMA-S para el informe de la búsqueda",
                                             "PRISMA-S-Checkliste zur Berichterstattung der Suche",
@@ -635,6 +717,8 @@ _C = {
                                "Block {n} ({k} eindeutig)", "Bloc {n} ({k} uniques)"),
     "(no authors)": ("(sem autores)", "(sin autores)", "(keine Autoren)", "(sans auteurs)"),
     "Cited by {k}.": ("Citado por {k}.", "Citado por {k}.", "Zitiert von {k}.", "Cité par {k}."),
+    "Citation count unknown.": ("Número de citações desconhecido.", "Número de citas desconocido.",
+                                "Zitationszahl unbekannt.", "Nombre de citations inconnu."),
     "New project references": ("Novas referências no projeto", "Nuevas referencias en el proyecto",
                                "Neue Referenzen im Projekt", "Nouvelles références dans le projet"),
     " First seen in project on {date}.": (
@@ -976,6 +1060,11 @@ _C = {
     # --- diagnostics (3.6.0) --------------------------------------------------
     # Backend names, flags, HTTP codes and the hints that come from
     # backends.json are data: they appear verbatim inside these sentences.
+    "Older imports with no verifiable copy of the parsed records: {ids}.": (
+        "Importações antigas sem cópia verificável dos registros processados: {ids}.",
+        "Importaciones antiguas sin copia verificable de los registros procesados: {ids}.",
+        "Ältere Importe ohne überprüfbare Kopie der eingelesenen Datensätze: {ids}.",
+        "Importations anciennes sans copie vérifiable des notices analysées : {ids}."),
     "Earlier evidence is unreadable. Affected first-discovery dates and new-record counts are unknown.": (
         "Há evidências anteriores ilegíveis. As datas de primeira ocorrência e as contagens de registros novos afetadas são desconhecidas.",
         "Hay evidencia anterior ilegible. Se desconocen las fechas de primera aparición y los recuentos de registros nuevos afectados.",
@@ -1149,5 +1238,10 @@ _C = {
         "Hay observaciones contradictorias de acceso abierto para {records}. El estado es desconocido.",
         "Widersprüchliche Open-Access-Angaben für {records}. Der Status ist unbekannt.",
         "Indications contradictoires sur le libre accès pour {records}. Le statut est inconnu."),
+    "{n} records had negative citation counts. These observations are shown as unknown.": (
+        "Em {n} registros, o número de citações era negativo. Essas contagens aparecem como desconhecidas.",
+        "En {n} registros, el número de citas era negativo. Esos recuentos figuran como desconocidos.",
+        "Bei {n} Datensätzen war die Zitationszahl negativ. Diese Angaben werden als unbekannt ausgewiesen.",
+        "Pour {n} notices, le nombre de citations était négatif. Ces valeurs sont indiquées comme inconnues."),
 
 }

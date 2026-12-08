@@ -46,14 +46,71 @@ class ReportingTests(unittest.TestCase):
         data = report.load_project(self.root)
         self.assertIsNone(report.prisma_numbers(data, report.stats(data))["screened"])
         for file in (self.root / "screening.json", run / "prisma.json"):
-            save(file, {"records_screened": 3, "studies_included": 1})
+            save(file, {"records_screened": 1, "studies_included": 1})
         for data in (report.load_project(self.root, since="2026-02-01"),
                      report.apply_filters(report.load_run(run), blocks=["Z"])):
             numbers = report.prisma_numbers(data, report.stats(data))
             self.assertIsNone(numbers["screened"])
             self.assertIsNone(numbers["studies_included"])
         full = report.load_project(self.root)
-        self.assertEqual(3, report.prisma_numbers(full, report.stats(full))["screened"])
+        self.assertEqual(1, report.prisma_numbers(full, report.stats(full))["screened"])
+
+    def test_project_screening_form_follows_the_confirmed_archives(self):
+        first = self.archive("20260101T000000", {"A": {"ads": 1}}, paper("A", "ads"))
+        excluded = self.archive("20260201T000000", {"A": {"ads": 1}}, paper("A", "ads"))
+        extra = self.root / "papers.csv"
+        extra.write_text("title,doi\nSecond paper,10.1234/second\n", encoding="utf-8")
+        imported = project.ingest(self.root, [extra], method="database")
+        save(self.root / "project.json", {"exclude": [excluded.name]})
+        dest = self.root / "draft"
+        path = self.root / "screening.json"
+
+        def draft(*options):
+            result = self.cli("--project", "--out", dest, *options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return (dest / "report.md").read_text(encoding="utf-8")
+
+        draft()
+        form = json.loads(path.read_text(encoding="utf-8"))
+        expected = [f"runs/{first.name}", "manual/" + imported["import_id"]]
+        self.assertCountEqual(form["members"], expected)
+        save(path, dict(form, members=expected, records_screened=2, records_excluded=0))
+        confirmed = path.read_bytes()
+        for options in ((), ("--since", "0001-01-01")):
+            md = draft(*options)
+            self.assertIn("| Records screened | 2 |", md)
+            self.assertIn("| Records excluded at screening | 0 |", md)
+        for options in (("--sources", "auto"), ("--latest",), ("--blocks", "A"), ("--diff",),
+                        ("--records", str(extra))):
+            self.assertIn("| Records screened | -- |", draft(*options))
+        save(self.root / "project.json", {"exclude": []})
+        self.assertIn("| Records screened | -- |", draft())  # The added member has the same paper.
+        save(self.root / "project.json", {"exclude": [excluded.name]})
+        self.assertIn("| Records screened | 2 |", draft())
+        project.ingest(self.root, [extra], method="database")
+        self.assertIn("| Records screened | -- |", draft())
+        self.assertEqual(path.read_bytes(), confirmed)
+
+    def test_legacy_unconfirmed_and_invalid_project_screening_scopes(self):
+        run = self.archive("20260101T000000", {"A": {"ads": 1}}, paper("A", "ads"))
+        other = self.archive("20260201T000000", {"A": {"ads": 1}}, paper("A", "ads"))
+        save(self.root / "project.json", {"exclude": [other.name]})
+        path = self.root / "screening.json"
+        dest = self.root / "draft"
+        result = self.cli("--project", "--year-from", "2025", "--out", dest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(json.loads(path.read_text())["members"])
+        for scope in ({}, {"members": None}, {"members": []}, {"members": ["manual/" + run.name]},
+                      {"members": ["runs/" + run.name] * 2}, {"members": run.name}, {"members": [1]}):
+            with self.subTest(scope=scope):
+                save(path, dict(scope, records_screened=1))
+                data = report.load_project(self.root)
+                self.assertIsNone(report.prisma_numbers(data, report.stats(data))["screened"])
+        self.assertIn("members", " ".join(report.diagnostics(data)))
+        save(path, {"members": ["runs/" + run.name], "records_screened": 1})
+        for options in ({"latest": True}, {"sources": "auto"}, {"until": "2026-01-31"}):
+            data = report.load_project(self.root, **options)
+            self.assertEqual(report.prisma_numbers(data, report.stats(data))["screened"], 1)
 
     def test_single_run_requires_one_occurrence_matching_both_filters(self):
         run = self.archive("20260101T000000", {"A": {"ads": 1}, "B": {"scopus": 1}},
@@ -114,6 +171,32 @@ class ReportingTests(unittest.TestCase):
         report.apply_filters(data, blocks=["A"])
         self.assertEqual(0, report.stats(data)["n_identified"])
 
+    def test_older_zero_hit_run_warns_without_changing_archive_or_blending_block_aliases(self):
+        run = self.archive("20260101T000000", {"A": {"ads": 0}, "B": {"ads": 1}, "C": {"ads": 0}},
+                           paper("B", "ads"))
+        save(run / "junk.json", [paper("C", "ads")])
+        before = {f: f.read_bytes() for f in run.rglob("*.json")}
+        settings = project.load_project(self.root)
+        settings["block_aliases"] = {"A": "Merged", "B": "Merged", "C": "Renamed"}
+        project.save_project(self.root, settings, who="Reviewer", reason="Update fixture settings")
+        for data, block in ((report.load_run(run), "C"), (report.load_project(self.root), "Renamed")):
+            errors = report.stats(data)["errors"]
+            self.assertEqual(errors, [(block, "ads")])
+            self.assertIn("0 hits", " ".join(report.diagnostics(data)))
+        self.assertEqual(before, {f: f.read_bytes() for f in run.rglob("*.json")})
+
+    def test_older_empty_provider_record_is_flagged_and_omitted_on_reread(self):
+        blank = {"block": "A", "backend": "openalex", "authors": [" "], "cited_by": 5}
+        sparse = {"block": "B", "backend": "openalex", "doi": "10.1234/sparse"}
+        run = self.archive("20260101T000000", {"A": {"openalex": 1}, "B": {"openalex": 1}}, blank, sparse)
+        before = {f: f.read_bytes() for f in run.rglob("*.json")}
+        for data in (report.load_run(run), report.load_project(self.root)):
+            stats = report.stats(data)
+            self.assertEqual((stats["n_identified"], stats["n_retrieved"], stats["n_unique"]), (2, 1, 1))
+            self.assertEqual([r["doi"] for r in data["unique"]], ["10.1234/sparse"])
+            self.assertIn("no bibliographic fields", " ".join(report.diagnostics(data)))
+        self.assertEqual(before, {f: f.read_bytes() for f in run.rglob("*.json")})
+
     def test_malformed_search_metadata_is_identified_in_a_project_draft(self):
         run = self.archive("20260101T000000", {"Q": {"ads": 4}})
         save(run / "meta.json", {"blocks": "wrong", "backends": ["ads"]})
@@ -125,6 +208,59 @@ class ReportingTests(unittest.TestCase):
         self.assertEqual(0, draft.returncode, draft.stderr)
         text = next(self.root.glob("reports/*/report.md")).read_text(encoding="utf-8")
         self.assertIn(str(run / "meta.json"), text)
+
+    def test_old_negative_citations_read_as_unknown_without_modifying_archives(self):
+        bad = dict(paper("A", "ads"), cited_by=-1)
+        known = dict(paper("B", "wos"), cited_by=0)
+        run = self.archive("20260101T000000", {"A": {"ads": 2}, "B": {"wos": 1}}, bad, known)
+        save(run / "junk.json", [dict(paper("A", "ads"), title="Filtered", cited_by=-2)])
+        save(run / "all_records.json", [bad])
+        before = {f: f.read_bytes() for f in run.rglob("*.json")}
+        for data in (report.load_run(run), report.load_project(self.root)):
+            self.assertEqual(data["unique"][0]["cited_by"], 0)
+            self.assertIsNone(data["junk"][0]["cited_by"])
+            self.assertIn("negative citation", " ".join(report.diagnostics(data)).lower())
+            report.apply_filters(data, backends=["ads"])
+            self.assertIsNone(data["unique"][0]["cited_by"])
+        with patch.multiple(report, _project=None, _lib=None):
+            standalone = report.load_run(run)
+            self.assertIsNone(standalone["unique"][0]["cited_by"])
+            self.assertIn("negative citation", " ".join(report.diagnostics(standalone)).lower())
+        self.assertEqual(before, {f: f.read_bytes() for f in run.rglob("*.json")})
+
+    def test_old_complete_replay_is_reconciled_from_pages_without_editing_archive(self):
+        run = self.archive("20260101T000000", {"A": {"scopus": 6}})
+        entries = [{"dc:title": "Paper", "eid": "one"}, {"dc:title": "Venue filtered", "eid": "two"}]
+        rows = [dict(title=entries[i % 2]["dc:title"], block="A", backend="scopus",
+                     occurrence_id=f"{run.name}/A_scopus/{i}") for i in range(4)]
+        rows += [dict(title=f"Later {i}", block="A", backend="scopus",
+                      occurrence_id=f"{run.name}/A_scopus/{i}") for i in (4, 5)]
+        save(run / "records/A_scopus.json", [rows[i] for i in (0, 2, 4, 5)])
+        save(run / "junk.json", [rows[1], rows[3]])
+        save(run / "all_records.json", [rows[i] for i in (0, 2, 4, 5)])
+        save(run / "meta.json", {"acquisition": {"A": {"scopus": {"requested_limit": 6, "retrieved": 6,
+             "retained": 4, "reported_hits": 6, "stop_reason": "reported_total_reached"}}}})
+        save(run / "backends.json", {"scopus": {"parse": {"items": "search-results.entry"}}})
+        later = [{"dc:title": "Later 4"}, {"dc:title": "Later 5"}]
+        for number, items in enumerate([entries, entries, later], 1):
+            save(run / "pages/A_scopus" / f"{number:06d}.json", {
+                "page": number, "block": "A", "backend": "scopus",
+                "response": {"search-results": {"entry": items, "offset": number}}})
+        before = {f: f.read_bytes() for f in run.rglob("*.json")}
+        for data in (report.load_run(run), report.load_project(self.root)):
+            stats = report.stats(data)
+            self.assertEqual((stats["n_identified"], stats["n_retrieved"], stats["n_unique"]), (6, 4, 3))
+            self.assertEqual(len(data["junk"]), 1)
+            self.assertIn("page 1", " ".join(report.diagnostics(data)).lower())
+            call = stats["acquisitions"][0][-1]
+            self.assertEqual((call["retrieved"], call["retained"]), (4, 3))
+        self.assertEqual(before, {f: f.read_bytes() for f in run.rglob("*.json")})
+        # Contradictory parsed evidence requires individual review.
+        changed = dict(rows[2], title="Different paper")
+        save(run / "records/A_scopus.json", [rows[0], changed, rows[4], rows[5]])
+        data = report.load_run(run)
+        self.assertEqual(report.stats(data)["n_retrieved"], 6)
+        self.assertIn("verify", " ".join(report.diagnostics(data)).lower())
 
     def test_damaged_history_is_reported_without_speculative_discoveries(self):
         run = self.archive("20260101T000000", {"Q": {"ads": 1}}, paper("Q", "ads"))
@@ -206,6 +342,72 @@ class ReportingTests(unittest.TestCase):
             numbers = report.prisma_numbers(data, report.stats(data))
             self.assertIsNone(numbers["assessed" if prefix == "reports_" else "other_assessed"])
             self.assertIn(prefix + "not_retrieved=4", " ".join(report.diagnostics(data)))
+
+    def test_cli_flags_overscreening_and_excess_included_reports_without_changing_forms(self):
+        second = dict(paper("Q", "ads"), doi="10.1234/second")
+        run = self.archive("20260101T000000", {"Q": {"ads": 37, "scopus": 7}},
+                           second, paper("Q", "scopus"))
+        form = {"records_screened": 29, "records_excluded": 1, "reports_assessed": 1,
+                "reports_included": 10, "studies_included": 1}
+        for args, path in (([run], run / "prisma.json"), (["--project"], self.root / "screening.json")):
+            with self.subTest(path=path.name):
+                save(path, form)
+                original = path.read_bytes()
+                out = self.root / path.stem
+                proc = self.cli(*args, "--out", out, "--level", "full")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                md = (out / "report.md").read_text(encoding="utf-8")
+                self.assertIn("records_screened=29", md)
+                self.assertIn("reports_included=10", md)
+                self.assertIn("| Records to screen (unique) | 2 |", md)
+                self.assertIn("| Records screened | -- |", md)
+                self.assertIn("| Reports of included studies | -- |", md)
+                self.assertIn("| Records excluded at screening | 1 |", md)
+                self.assertIn("| Reports assessed for eligibility | 1 |", md)
+                self.assertIn("| Studies included | 1 |", md)
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_mixed_routes_use_database_population_and_all_recorded_assessments(self):
+        self.archive("20260101T000000", {"Q": {"ads": 21, "scopus": 13}},
+                     paper("Q", "ads"), paper("Q", "scopus"))
+        export = self.root / "citations.csv"
+        export.write_bytes(b"title,doi\nTwo,10.1234/2\nThree,10.1234/3\n")
+        project.ingest(self.root, [export], "citations", method="citation")
+        for other_assessed, included, expected in ((2, 3, 3), (2, 4, None), (0, 2, None),
+                                                  (None, 2, 2)):
+            with self.subTest(other_assessed=other_assessed, included=included):
+                save(self.root / "screening.json",
+                     {"records_screened": 2, "reports_assessed": 1,
+                      "other_assessed": other_assessed, "reports_included": included})
+                data = report.load_project(self.root)
+                numbers = report.prisma_numbers(data, report.stats(data))
+                self.assertEqual(numbers["to_screen"], 1)
+                self.assertIsNone(numbers["screened"])
+                self.assertEqual(numbers["reports_included"], expected)
+
+    def test_screening_exclusions_cannot_exceed_an_empty_database_population(self):
+        src = self.root / "cited.csv"
+        src.write_bytes(b"title,doi\nOne,10.1234/one\n")
+        project.ingest(self.root, [src], "citations", method="citation")
+        save(self.root / "screening.json", {"records_screened": 1, "records_excluded": 1,
+                                           "other_assessed": 1, "reports_included": 2})
+        data = report.load_project(self.root)
+        numbers = report.prisma_numbers(data, report.stats(data))
+        self.assertEqual(numbers["to_screen"], 0)
+        self.assertIsNone(numbers["excluded"])
+        self.assertIsNone(numbers["reports_included"])
+        self.assertEqual(numbers["other_assessed"], 1)
+
+    def test_unreadable_database_records_do_not_supply_a_zero_screening_bound(self):
+        export = self.root / "export.csv"
+        export.write_bytes(b"title,doi\nPaper,10.1234/shared\n")
+        src = project.ingest(self.root, [export], "database", method="database")
+        (self.root / "manual" / src["import_id"] / "records.json").write_text("[", encoding="utf-8")
+        save(self.root / "screening.json", {"records_screened": 1})
+        data = report.load_project(self.root)
+        numbers = report.prisma_numbers(data, report.stats(data))
+        self.assertIsNone(numbers["to_screen"])
+        self.assertEqual(numbers["screened"], 1)
 
     def test_project_summarizes_actual_search_modes(self):
         run = self.archive("20260101T000000", {"Q": {"ads": 12}})

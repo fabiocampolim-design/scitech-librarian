@@ -15,6 +15,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import project
+import report
 
 
 class ManualImportTests(unittest.TestCase):
@@ -30,9 +31,34 @@ class ManualImportTests(unittest.TestCase):
         return path
 
     def cli(self, *args):
+        if "--supersedes" in args and "--who" in args:
+            args = (*args, "--reason", "Repair export in fixture")
         return subprocess.run([sys.executable, str(ROOT / "project.py"), "ingest",
                                "--outdir", str(self.out), *map(str, args)],
                               capture_output=True, text=True)
+
+    def test_exploratory_import_batches_inherit_purpose_and_independent_search_counts(self):
+        file = self.write(self.root / "export.csv", b"title,doi\nPaper,10.5555/one\n")
+        result = self.cli(file, "--method", "database", "--reported-hits", "42", "--exploratory")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pilot, = project.members(self.out)
+        for link in (["--same-search-as", pilot["id"]], ["--supersedes", pilot["id"], "--who", "Reviewer"]):
+            result = self.cli(file, *link)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        pilots = project.members(self.out)
+        self.assertEqual(len(pilots), 3)
+        for m in pilots:
+            self.assertTrue(m["source"]["exploratory"])
+            self.assertEqual((m["path"] / m["source"]["inputs"][0]["path"]).read_bytes(), file.read_bytes())
+        result = self.cli(file, "--method", "database", "--reported-hits", "35")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        d = report.load_project(self.out)
+        formal, = d["members"]
+        flow = report.prisma_numbers(d, report.stats(d))
+        self.assertEqual((flow["identified"], flow["retrieved"], flow["to_screen"]), (35, 1, 1))
+        result = self.cli(file, "--same-search-as", formal["id"], "--exploratory")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(project.members(self.out)), 4)
 
     def test_ingest_reads_bom_before_quoted_csv_header_and_keeps_original(self):
         data = ('"Article Title",Year\r\n"Étude, part one",2024\r\n'
@@ -116,13 +142,95 @@ class ManualImportTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         ms = project.members(self.out)
         self.assertEqual(len(ms), 4)
-        self.assertEqual([m["source"]["search_id"] for m in ms].count(first_id), 2)
+        self.assertEqual([m["source"]["search_id"] for m in ms].count(first_id), 3)
         revision, = [m for m in ms if m["source"].get("supersedes") == first_id]
         self.assertEqual(revision["source"]["who"], "Reviewer")
         self.assertTrue(revision["source"]["ingested"])
         for m in ms:
             if m["id"] in evidence:
                 self.assertEqual((m["path"] / "source.json").read_bytes(), evidence[m["id"]])
+
+    def test_cli_correction_keeps_database_evidence_after_excluding_original(self):
+        file = self.write(self.root / "export.csv", b"title,doi\nPaper,10.5555/1\n")
+        first = project.ingest(self.out, [file], "Web of Science", block="Q", method="database",
+                               reported_hits=37, search_date="2025-01-01", origin="WoS UI",
+                               acquisition_id="wos-session", search_query="TS=(solar)", who="Collector",
+                               note="Initial export")
+        old, = project.members(self.out)
+        original = old["path"] / first["inputs"][0]["path"]
+        before = (old["path"] / "source.json").read_bytes()
+        result = self.cli(original, "--supersedes", old["id"], "--who", "Reviewer")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        revised, = [m for m in project.members(self.out) if m["id"] != old["id"]]
+        src = revised["source"]
+        for key in ("search_id", "method", "block", "reported_hits", "search_date",
+                    "name", "display_name", "origin", "acquisition_id", "search_query"):
+            self.assertEqual(src[key], first[key], key)
+        self.assertEqual((src["who"], src["supersedes"], src["note"]), ("Reviewer", old["id"], ""))
+        self.assertEqual((old["path"] / "source.json").read_bytes(), before)
+        self.assertEqual((revised["path"] / src["inputs"][0]["path"]).read_bytes(), file.read_bytes())
+        self.assertEqual(report.stats(report.load_project(self.out))["n_retrieved"], 1)
+        subprocess.run([sys.executable, str(ROOT / "project.py"), "exclude", old["id"], "--who", "Reviewer",
+                        "--reason", "Use the verified correction", "--outdir", str(self.out)], check=True, capture_output=True)
+        data = report.load_project(self.out)
+        counts = report.stats(data)
+        self.assertEqual((counts["n_identified"], counts["n_retrieved"], counts["n_unique"],
+                          counts["n_other"]), (37, 1, 1, 0))
+        self.assertEqual(data["counts"]["Q"], {"manual:Web-of-Science": 37})
+        self.assertEqual(data["unique"][0]["block"], "Q")
+
+    def test_inbox_correction_accepts_explicit_changes_and_preserves_search_chain(self):
+        file = self.write(self.root / "export.csv", b"title\nPaper\n")
+        first = project.ingest(self.out, [file], "Original", block="Q", method="database",
+                               reported_hits=37, search_date="2025-01-01")
+        self.write(self.out / "inbox" / "replacement.csv", file.read_bytes())
+        result = self.cli("--inbox", "--supersedes", first["import_id"], "--who", "Reviewer",
+                          "--name", "Revised", "--block", "MANUAL", "--reported-hits", "41",
+                          "--search-date", "2025-01-02")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        second, = [m["source"] for m in project.members(self.out) if m["id"] != first["import_id"]]
+        self.assertEqual((second["name"], second["block"], second["reported_hits"], second["search_date"]),
+                         ("Revised", "MANUAL", 41, "2025-01-02"))
+        self.write(self.out / "inbox" / "corrected.csv", file.read_bytes())
+        result = self.cli("--inbox", "--supersedes", second["import_id"], "--who", "Reviewer")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        third, = [m["source"] for m in project.members(self.out)
+                  if m["source"].get("supersedes") == second["import_id"]]
+        self.assertEqual((third["search_id"], third["name"], third["reported_hits"]),
+                         (first["search_id"], "Revised", 41))
+
+    def test_corrections_to_zero_hit_and_legacy_unknown_counts(self):
+        first = project.ingest(self.out, [], "WoS", method="database", reported_hits=0)
+        result = self.cli("--supersedes", first["import_id"], "--who", "Reviewer")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        zero, = [m["source"] for m in project.members(self.out) if m["id"] != first["import_id"]]
+        self.assertEqual((zero["search_id"], zero["reported_hits"], zero["inputs"]),
+                         (first["search_id"], 0, []))
+        legacy = self.out / "manual" / "old-search"
+        self.write(legacy / "source.json", b'{"method":"database","block":"A"}')
+        self.write(legacy / "records.json", b"[]")
+        export = self.write(self.root / "reparse.csv", b"title\nPaper\n")
+        result = self.cli(export, "--supersedes", legacy.name, "--who", "Reviewer")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        corrected, = [m["source"] for m in project.members(self.out)
+                      if m["source"].get("supersedes") == legacy.name]
+        self.assertEqual((corrected["search_id"], corrected["name"], corrected["method"],
+                          corrected["block"]), ("old-search", "old-search", "database", "A"))
+        self.assertIsNone(corrected.get("reported_hits"))
+        self.assertFalse(corrected.get("search_date"))
+
+    def test_correction_explicitly_assigned_to_a_different_search_keeps_evidence_separate(self):
+        export = self.write(self.root / "export.csv", b"title\nPaper\n")
+        old = project.ingest(self.out, [export], "First", block="Q", method="database",
+                             reported_hits=37, search_date="2025-01-01", acquisition_id="session-1")
+        target = project.ingest(self.out, [export], "Second", method="citation")
+        result = self.cli(export, "--supersedes", old["import_id"], "--who", "Reviewer",
+                          "--same-search-as", target["import_id"], "--name", "Second")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        revision, = [m["source"] for m in project.members(self.out) if m["source"].get("supersedes")]
+        self.assertEqual((revision["search_id"], revision["method"]), (target["search_id"], "citation"))
+        for key in ("reported_hits", "search_date", "acquisition_id"):
+            self.assertNotIn(key, revision)
 
     def test_concurrent_imports_publish_separately(self):
         f = self.write(self.root / "same.json", b'[{"title":"Same"}]')

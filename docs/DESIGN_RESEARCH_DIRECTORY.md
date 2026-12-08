@@ -30,7 +30,7 @@ lit/                            one research directory = one project (--outdir)
       <original file>           the input exactly as received
   inbox/                        drop files here; `project.py ingest --inbox` takes them
   journals/metrics.json         journal metrics store (journals.py)
-  screening.json                project-wide PRISMA manual stages
+  screening.json                PRISMA screening totals and the runs/imports they cover
   reports/<stamp>-<level>/      project reports (report.py --project)
   logs/                         one audit log per script invocation
   counts_history.csv            unchanged
@@ -134,11 +134,11 @@ and renders the same document with these additions:
 - Journal metrics: a metric column in record tables, top venues by metric,
   and an evolution table for venues with two or more years on file.
 
-Filters (project and single-run mode alike):
+Report filters
 
 | option | meaning |
 |---|---|
-| `--since DATE --until DATE` | members by search date (run stamp / ingest date) |
+| `--since DATE --until DATE` | In project reports, select runs by start date and manual sources by import date, including both endpoints. |
 | `--latest` | only the most recent member |
 | `--diff` | differential: records first seen in members within the window |
 | `--year-from Y --year-to Y` | publication year of records |

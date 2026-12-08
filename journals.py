@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import io
 import math
 import os
@@ -53,6 +54,11 @@ import time
 import urllib.parse
 from pathlib import Path
 
+if __name__ == "__main__":
+    # Resolve companions from this installation, never from the working directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import librarian_audit as audit
 try:
     import librarian
 except ImportError:                       # drop-in installs may keep the old name
@@ -60,7 +66,7 @@ except ImportError:                       # drop-in installs may keep the old na
 _extract = librarian._extract
 VERSION = librarian.VERSION
 from project import (add_common_args, close_logging, load_project, member_records, members,
-                     resolve_outdir, setup_logging, read_json, write_json, file_lock)
+                     resolve_outdir, setup_logging, read_json, file_lock)
 
 METRICS = {"openalex_2yr": "OpenAlex 2-yr mean citedness", "openalex_h": "OpenAlex h-index",
            "scopus_citescore": "Scopus CiteScore", "sjr": "SCImago Journal Rank",
@@ -112,9 +118,16 @@ def load_store(outdir: Path) -> dict:
     return data
 
 
-def save_store(outdir: Path, store: dict) -> None:
+def _save_store(outdir, store, who, reason, evidence):
     load_store(outdir)
-    write_json(store_path(outdir), store, indent=1)
+    who, reason = audit.identity(argparse.Namespace(who=who, reason=reason))
+    audit.versioned_write(outdir, store_path(outdir), store, "journal_metrics", who, reason,
+                          evidence=evidence, indent=1)
+
+
+def save_store(outdir: Path, store: dict, *, who=None, reason=None, evidence=None) -> None:
+    with file_lock(store_path(outdir)):
+        _save_store(outdir, store, who, reason, evidence)
 
 
 def _index_entry(idx, keys, entry):
@@ -237,6 +250,37 @@ def alias_index(store: dict) -> dict:
     return idx
 
 
+def report_index(store: dict, records) -> dict:
+    """Resolve venue names against both stored journals and ISSNs in this report."""
+    idx = alias_index(store)
+    identified = {id(entry) for key, entry in idx.items() if key.startswith("issn:") and entry}
+    names_by_issn = {}
+    candidates = {}
+    candidate_issns = {}
+    for record in records:
+        issn = norm_issn(record.get("issn"))
+        if not issn:
+            continue
+        name = (record.get("journal") or "").strip()
+        names_by_issn.setdefault(issn, {})[name] = None
+        entry = idx.get(norm_name(name))
+        if entry and id(entry) not in identified:
+            candidates.setdefault(issn, {})[id(entry)] = entry
+            candidate_issns.setdefault(id(entry), set()).add(issn)
+
+    for issn, names in names_by_issn.items():
+        key = "issn:" + issn
+        if key not in idx:
+            # A name-only metric needs an unambiguous match in both directions.
+            matches = candidates.get(issn, {})
+            if len(matches) == 1 and candidate_issns[next(iter(matches))] == {issn}:
+                idx[key] = next(iter(matches.values()))
+            else:
+                idx[key] = {"name": next((n for n in names if n), issn), "issn": [issn]}
+        _index_entry(idx, (norm_name(n) for n in names), idx[key])
+    return idx
+
+
 def metric_value(e: dict | None, metric: str):
     """(value, year) of the most recent year on file, or (None, None)."""
     if not e:
@@ -280,9 +324,11 @@ def collect(outdir: Path) -> dict:
 
 def fetch_openalex(name: str, issns: list) -> dict | None:
     base = "https://api.openalex.org/sources"
-    mail = f"&mailto={librarian.CONTACT}" if librarian.CONTACT else ""
-    if os.environ.get("OPENALEX_API_KEY"):
-        mail += f"&api_key={os.environ['OPENALEX_API_KEY']}"
+    contact = librarian.contact_for("openalex")
+    parameters = {"mailto": contact} if contact else {}
+    parameters.update(librarian._auth_params(librarian.DEFAULT_BACKENDS["openalex"]))
+    extra = urllib.parse.urlencode(parameters)
+    mail = "&" + extra if extra else ""
     for i in issns:
         d = librarian._json(f"{base}?filter=issn:{i}&per-page=1{mail}")
         if d.get("results"):
@@ -313,10 +359,7 @@ def apply_openalex(e: dict, src: dict, year: str) -> None:
 
 def fetch_scopus(issn: str = "", name: str = "") -> dict | None:
     """Serial Title API by ISSN, else by title (exact normalised match)."""
-    key = os.environ.get("SCOPUS_API_KEY", "")
-    if not key:
-        raise RuntimeError("SCOPUS_API_KEY not set")
-    hdr = {"X-ELS-APIKey": key, "Accept": "application/json"}
+    hdr = librarian._auth_headers(librarian.DEFAULT_BACKENDS["scopus"])
     if issn:
         d = librarian._json(f"https://api.elsevier.com/content/serial/title/issn/{issn}"
                             f"?view=CITESCORE", hdr)
@@ -483,9 +526,14 @@ def journal_list(outdir: Path, missing: str = "") -> str:
     return "\n".join(out)
 
 
-def fetch(outdir: Path, providers=PROVIDERS, refresh=False, log=None) -> dict:
+def fetch(outdir: Path, providers=PROVIDERS, refresh=False, log=None, *, who=None, reason=None) -> dict:
     """Fetch every journal seen in the directory from each provider that is
     available; skip journals already fetched this year unless refresh."""
+    with file_lock(store_path(outdir)):
+        return _fetch(outdir, providers, refresh, log, who, reason)
+
+
+def _fetch(outdir, providers, refresh, log, who, reason):
     import logging
     log = log or logging.getLogger("journals")
     store = load_store(outdir)
@@ -494,6 +542,8 @@ def fetch(outdir: Path, providers=PROVIDERS, refresh=False, log=None) -> dict:
     stats = {"journals": len(todo), "openalex": 0, "scopus": 0, "missed": 0}
     log.info("%d journals in %s", len(todo), outdir)
     providers = list(providers)
+    evidence = {"command": "fetch", "providers": list(providers), "refresh": refresh, "year": year}
+    secrets = {p: librarian._provider_secrets(librarian.DEFAULT_BACKENDS[p]) for p in PROVIDERS}
     idx = alias_index(store)
     for i, (name, issns) in enumerate(todo, 1):
         e = _entry(store, name, issns, idx)
@@ -501,26 +551,39 @@ def fetch(outdir: Path, providers=PROVIDERS, refresh=False, log=None) -> dict:
             try:
                 src = fetch_openalex(name, e["issn"] or issns)
                 if src:
-                    apply_openalex(e, src, year)
+                    apply_openalex(e, librarian._safe_response(src, secrets["openalex"]), year)
                     stats["openalex"] += 1
                 else:
                     stats["missed"] += 1
                     log.debug("openalex: no match for %r", name)
             except Exception as ex:  # noqa: BLE001
-                if "budget" in str(ex).lower():      # daily free budget gone: stop asking
-                    log.warning("openalex: %s", str(ex).split("->")[-1].strip())
+                message = librarian._redact(str(ex), secrets["openalex"])
+                if "budget" in message.lower():      # daily free budget gone: stop asking
+                    log.warning("openalex: %s", message.split("->")[-1].strip())
                     log.warning("openalex skipped for the remaining journals; rerun tomorrow "
                                 "or set OPENALEX_API_KEY")
                     providers.remove("openalex")
                 else:
-                    log.warning("openalex %r: %s", name, str(ex)[:120])
+                    log.warning("openalex %r: %s", name, message[:120])
             time.sleep(0.12)
         if "scopus" in providers and os.environ.get("SCOPUS_API_KEY") \
                 and (refresh or e["fetched"].get("scopus", "")[:4] != year):
             try:
-                src = fetch_scopus(e["issn"][0] if e["issn"] else "", name)
+                src = None
+                # Provider-linked print and electronic identifiers can have
+                # different availability in the Serial Title API.
+                for issn in e["issn"] or [""]:
+                    try:
+                        src = fetch_scopus(issn, name)
+                    except librarian.BackendError as ex:
+                        if ex.code != 404:
+                            raise
+                        log.debug("scopus: no match for %r (ISSN %s)", name, issn)
+                        continue
+                    if src:
+                        break
                 if src:
-                    apply_scopus(e, src)
+                    apply_scopus(e, librarian._safe_response(src, secrets["scopus"]))
                     stats["scopus"] += 1
                 else:
                     log.debug("scopus: no match for %r", name)
@@ -528,13 +591,13 @@ def fetch(outdir: Path, providers=PROVIDERS, refresh=False, log=None) -> dict:
                 if "404" in str(ex) or "RESOURCE_NOT_FOUND" in str(ex):
                     log.debug("scopus: no match for %r", name)
                 else:
-                    log.warning("scopus %r: %s", name, str(ex)[:120])
+                    log.warning("scopus %r: %s", name, librarian._redact(str(ex), secrets["scopus"])[:120])
             time.sleep(0.35)
         _index_entry(idx, ["issn:" + value for value in e["issn"]], e)
-        if i % 25 == 0:
-            save_store(outdir, store)
+        if i % 25 == 0 and i < len(todo):
+            _save_store(outdir, store, who, reason, dict(evidence, processed=i, totals=stats))
             log.info("  %d/%d", i, len(todo))
-    save_store(outdir, store)
+    _save_store(outdir, store, who, reason, dict(evidence, processed=len(todo), totals=stats))
     log.info("openalex %d, scopus %d, unmatched %d -> %s", stats["openalex"], stats["scopus"],
              stats["missed"], store_path(outdir))
     return stats
@@ -601,7 +664,7 @@ def main() -> int:
     outdir = resolve_outdir(args.outdir)
     log = setup_logging("journals", args, outdir)
     try:
-        if args.cmd == "fetch" or args.cmd.startswith("import-"):
+        if args.cmd.startswith("import-"):
             with file_lock(store_path(outdir)):
                 return _dispatch(args, outdir, log)
         return _dispatch(args, outdir, log)
@@ -613,8 +676,17 @@ def main() -> int:
 
 
 def _dispatch(args, outdir, log):
+    who, reason = args.who, args.reason
+    evidence = {"command": args.cmd, "inputs": []}
+
+    def read_input(filename):
+        path = Path(filename)
+        data = path.read_bytes()
+        evidence["inputs"].append({"name": path.name, "sha256": hashlib.sha256(data).hexdigest()})
+        return data.decode("utf-8", errors="replace")
+
     if args.cmd == "fetch":
-        fetch(outdir, args.providers, args.refresh, log)
+        fetch(outdir, args.providers, args.refresh, log, who=who, reason=reason)
     elif args.cmd == "import-scimago":
         store = load_store(outdir)
         only = None
@@ -624,25 +696,27 @@ def _dispatch(args, outdir, log):
                 only[norm_name(name)] = True
                 for i in issns:
                     only[i] = True
-        n = import_scimago(Path(args.file).read_text(encoding="utf-8", errors="replace"),
-                           args.year, store, only)
-        save_store(outdir, store)
+        n = import_scimago(read_input(args.file), args.year, store, only)
+        evidence.update(year=args.year, all_journals=args.all, imported=n)
+        _save_store(outdir, store, who, reason, evidence)
         log.info("%d journals imported for %s", n, args.year)
     elif args.cmd == "import-csv":
         store = load_store(outdir)
-        n = import_csv(Path(args.file).read_text(encoding="utf-8", errors="replace"),
-                       args.provider, args.year, store, args.name_col, args.value_col,
+        n = import_csv(read_input(args.file), args.provider, args.year, store, args.name_col, args.value_col,
                        args.issn_col, args.delimiter)
-        save_store(outdir, store)
+        evidence.update(provider=args.provider, year=args.year, imported=n, name_col=args.name_col,
+                        value_col=args.value_col, issn_col=args.issn_col, delimiter=args.delimiter)
+        _save_store(outdir, store, who, reason, evidence)
         log.info("%d journals imported as %s/%s", n, args.provider, args.year)
     elif args.cmd == "import-jcr":
         store = load_store(outdir)
         total = 0
         for f in args.files:
-            n, yr = import_jcr(Path(f).read_text(encoding="utf-8", errors="replace"), store, args.year)
+            n, yr = import_jcr(read_input(f), store, args.year)
+            evidence["inputs"][-1].update(year=yr, imported=n)
             log.info("%d journals from %s (JIF %s)", n, Path(f).name, yr)
             total += n
-        save_store(outdir, store)
+        _save_store(outdir, store, who, reason, evidence)
         log.info("%d journals imported -> %s", total, store_path(outdir))
     elif args.cmd == "list":
         print(journal_list(outdir, args.missing))

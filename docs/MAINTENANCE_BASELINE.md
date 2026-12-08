@@ -98,9 +98,23 @@ The maintainer approved the [run archive design](superpowers/specs/2026-11-30-ru
 and its [implementation plan](superpowers/plans/2026-11-30-run-archive-identity.md).
 The development version gives each search and import a permanent ID, preserves original exports and publishes recoverable count history. Researchers can link an import to the same search or record a correction. Update reports use project-wide first appearance. [Current design](DESIGN.md)
 
-## Approved work parked for a later release
+## Implemented requirements in the local checkout
+
+**Decision confirmed by Fabio on 2026-12-05.** New project decisions and corrective imports require both a named actor and a reason. Scripts may set `LIBRARIAN_ACTOR` for the operator and pass the reason for each decision with `--reason`. Missing attribution on older actions stays unknown. A clarification records its own contributor, date and reason and preserves the original entry. [Command reference](../AGENTS.md)
 
 | Capability | Acceptance example |
 | --- | --- |
 | Complete decision history | A researcher can reconstruct who changed a project exclusion, label, approved database or screening total, when it changed and why. Preserve corrections, support optional per-paper decisions by a reviewer or an explicitly authorized agent, reconcile conflicting totals, and record confirmed links between publications from one study. |
 | Linked retries after an interruption | A first attempt saves 200 records. A linked retry returns those same 200 plus 150 more. Both attempts and their source evidence remain inspectable, and the report counts 350 retrieved across the linked attempts. |
+
+The regression suite exercises the automated CLI through an interruption, a linked retry and an independent repeat. The resulting project has 700 retrievals and 350 unique references. The decision tests cover researcher and agent corrections, legacy attribution, scoped screening and conflicts, confirmed duplicate and study links, and restoring a published report after moving the project. [Retry workflow](../tests/test_project_retry_workflow.py) · [Decision history](../tests/test_project_decision_history.py) · [Screening decisions](../tests/test_project_review_decisions.py) · [Report receipts](../tests/test_project_report_receipts.py)
+
+**NTFS recovery review, approved by Fabio on 2026-12-05.** Repair companion-module loading under Python's safe-path and isolated modes, including failure status when an automatic report cannot load. Recover IEEE Xplore metadata support as an optional backend; adding the implementation does not change an existing study's approved databases. Other recovery candidates require individual decisions. [IEEE setup and verification limits](FUTURE_BACKENDS.md#ieee-xplore-built-in)
+
+**Citation searching, approved by Fabio on 2026-12-05 with proper testing.** Recover forward and backward citation acquisition from the archived research helpers. The local implementation requires explicit seed DOIs, providers, direction and limits, follows one generation, preserves all returned authors and citation links, and publishes through the existing citation-method import route. Checkpointed evidence supports offline publication after interruption and portable report receipts. [Workflow and verification limits](CITATION_SEARCH.md) · [Offline regression tests](../tests/test_project_citations.py)
+
+**OA PDF downloads, approved by Fabio on 2026-12-05 with proper testing.** Download already identified positive OA PDF links with stable record/content filenames, structural transfer validation, attributed per-file outcomes and scoped retries. Preserve earlier attempts and damaged cache evidence. Downloads do not decide screening or change PRISMA totals. [Workflow and validation scope](PDF_DOWNLOADS.md) · [Offline regression tests](../tests/test_project_pdfs.py)
+
+**Remaining recovery approved by Fabio on 2026-12-05.** “Yes for all” authorizes items 5–10: DOI metadata/status observations, optional screening suggestions and review samples, richer type-aware bibliography fields, provider contact separation, the example archive and private study-archive recovery. Proper testing remains required. Suggestions do not change research decisions, DOI candidates require review, and recovered study roots remain separate and private. [Approved implementation scope](superpowers/specs/2026-12-05-remaining-recovery-design.md)
+
+Other proposed providers outside the recovery inventory remain roadmap candidates.

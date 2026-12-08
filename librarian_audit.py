@@ -1,0 +1,240 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Portable decision events and content-addressed evidence for a local literature review."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import tempfile
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def identity(args, required=False):
+    who = (getattr(args, "who", None) or os.environ.get("LIBRARIAN_ACTOR", "")).strip()
+    reason = (getattr(args, "reason", None) or os.environ.get("LIBRARIAN_REASON", "")).strip()
+    if required and not (who and reason):
+        raise ValueError("Supply --who (or LIBRARIAN_ACTOR) and --reason (or LIBRARIAN_REASON) for this decision.")
+    return who or None, reason or None
+
+
+def event(action, target, before, after, who, reason, *, evidence=None):
+    return {"id": str(uuid.uuid4()), "at": datetime.now(timezone.utc).isoformat(),
+            "action": action, "target": target, "before": copy.deepcopy(before), "after": copy.deepcopy(after),
+            "who": who or None, "reason": reason or None, "supersedes": None, "evidence": copy.deepcopy(evidence)}
+
+
+def validate(events):
+    if not isinstance(events, list):
+        raise ValueError("project.json: history must be a list of decision events")
+    ids = set()
+    for e in events:
+        if (not isinstance(e, dict)
+                or not all(isinstance(e.get(k), str) and e[k] for k in ("id", "action", "target"))
+                or not all(k in e for k in ("at", "before", "after", "who", "reason", "supersedes"))
+                or any(e[k] is not None and not isinstance(e[k], str) for k in ("at", "who", "reason"))
+                or (e["supersedes"] is not None and (not isinstance(e["supersedes"], str)
+                                                      or e["supersedes"] not in ids))
+                or e["id"] in ids):
+            raise ValueError("project.json: invalid or duplicate decision history event")
+        ids.add(e["id"])
+
+
+def record(project, action, target, before, after, who, reason, *, evidence=None):
+    """Caller persists this event and the state it describes in one locked project.json replacement."""
+    events = project.setdefault("history", [])
+    entry = event(action, target, before, after, who, reason, evidence=evidence)
+    prior = next((e for e in reversed(events) if (e["action"], e["target"]) == (action, target)), None)
+    if prior:
+        entry["supersedes"] = prior["id"]
+    events.append(entry)
+    return entry
+
+
+def _json_bytes(value, indent=2):
+    return json.dumps(value, indent=indent, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def _atomic(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".writing-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def blob(outdir, data):
+    """Store identical evidence once, including prior versions of mutable input and output."""
+    sha = hashlib.sha256(data).hexdigest()
+    path = Path(outdir) / "audit" / "blobs" / sha
+    if path.exists():
+        if hashlib.sha256(path.read_bytes()).hexdigest() != sha:
+            raise ValueError(f"{path}: existing audit evidence failed its checksum")
+    else:
+        _atomic(path, data)
+    return sha
+
+
+def operation(outdir, action, target, before, after, who, reason, *, evidence=None):
+    entry = event(action, target, before, after, who, reason, evidence=evidence)
+    _atomic(Path(outdir) / "audit" / "events" / (entry["id"] + ".json"), _json_bytes(entry))
+    return entry
+
+
+def _read(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        validate([value])
+        return value
+    except (ValueError, OSError) as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
+def _state_hash(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def _pending_status(entry, digest):
+    if entry["before"] == entry["after"] == digest:
+        return "unchanged; publication unknown"
+    if digest == entry["after"]:
+        return "applied"
+    if digest == entry["before"]:
+        return "not applied"
+    return "unverified"
+
+
+def versioned_write(outdir, path, value, action, who, reason, *, evidence=None, indent=2):
+    """Caller holds the target's lock. Preserve both versions before replacing the projection."""
+    root, path = Path(outdir).resolve(), Path(path).resolve()
+    target = path.relative_to(root).as_posix()
+    folder = root / "audit"
+    pending = folder / "pending" / hashlib.sha256(target.encode("utf-8")).hexdigest()
+    completed = folder / "events"
+    completed.mkdir(parents=True, exist_ok=True)
+    old_data = path.read_bytes() if path.exists() else None
+    old = blob(root, old_data) if old_data is not None else None
+    for previous_path in pending.glob("*.json"):
+        # A different target may finish its transaction while we enumerate receipts.
+        try:
+            previous = json.loads(previous_path.read_bytes())
+        except FileNotFoundError:
+            continue
+        if previous["target"] == target:
+            previous["status"] = _pending_status(previous, old)
+            _atomic(previous_path, _json_bytes(previous))
+            previous_path.replace(completed / previous_path.name)
+    data = _json_bytes(value, indent)
+    new = blob(root, data)
+    entry = event(action, target, old, new, who, reason, evidence=evidence)
+    filename = entry["id"] + ".json"
+    _atomic(pending / filename, _json_bytes(entry))
+    _atomic(path, data)
+    (pending / filename).replace(completed / filename)
+    return entry
+
+
+def unavailable(root, path, error):
+    target = path.relative_to(root).as_posix()
+    return {"id": "unavailable/" + target, "at": None, "who": None, "reason": None, "action": "unavailable",
+            "target": target, "before": None, "after": None, "supersedes": None, "evidence": str(error)}
+
+
+def stored_events(root):
+    root = Path(root)
+    folder = root / "audit"
+    entries = {}
+    # Read pending first. A transaction published during enumeration retains the same event ID.
+    for group, pattern in (("pending", "**/*.json"), ("events", "*.json"), ("reports", "*/receipt.json")):
+        for path in sorted((folder / group).glob(pattern)):
+            if path.parent.name.startswith("."):
+                continue
+            try:
+                item = _read(path)
+                if group == "reports":
+                    proof = item.get("evidence")
+                    if (item["action"] != "report" or not isinstance(proof, dict)
+                            or not isinstance(proof.get("screening_input", {}), dict)
+                            or path.parent.name != item["id"]):
+                        raise ValueError(f"{path}: invalid report receipt")
+                if group == "pending":
+                    target = (root / item["target"]).resolve()
+                    target.relative_to(root.resolve())
+                    item["status"] = _pending_status(item, _state_hash(target))
+            except (ValueError, OSError) as error:
+                if group == "pending" and not path.exists():
+                    continue
+                item = unavailable(root, path, error)
+            entries[item["id"]] = item
+    return list(entries.values())
+
+
+def chronological_key(entry):
+    stamp = entry.get("at")
+    if not isinstance(stamp, str) or not stamp:
+        return ""
+    try:
+        instant = datetime.fromisoformat(stamp)
+    except ValueError:
+        return stamp  # Older archives can record only part of a date.
+    if instant.tzinfo is not None:
+        instant = instant.astimezone(timezone.utc).replace(tzinfo=None)
+    return instant.isoformat()
+
+
+def project_settings(raw):
+    settings = {}
+    for field in ("name", "description", "approved_backends", "defaults"):
+        if field in raw:
+            settings[field, "project"] = raw[field]
+    for key, value in raw.get("labels", {}).items():
+        settings["label", key] = value
+    for key, value in raw.get("block_aliases", {}).items():
+        settings["alias", key] = value
+    for key in raw.get("exclude", []):
+        settings["exclude", key] = True
+    return settings
+
+
+def project_observations(raw, events):
+    """Expose surviving legacy settings without inventing change dates or previous owners."""
+    latest = {(e["action"], e["target"]): e for e in events}
+    settings = {key: value for key, value in project_settings(raw).items() if value or key in latest}
+    for pair in latest:
+        if pair[0] == "exclude":
+            settings.setdefault(pair, False)
+        elif pair[0] in ("label", "alias"):
+            settings.setdefault(pair, None)
+        elif pair[0] in ("name", "description", "approved_backends", "defaults"):
+            settings.setdefault(pair, None)
+    result = []
+    for (action, target), value in sorted(settings.items()):
+        old = latest.get((action, target))
+        if old and old["after"] == value:
+            continue
+        prior = old["id"] if old else None
+        raw_id = json.dumps([action, target, value, prior], sort_keys=True, ensure_ascii=False)
+        result.append({"id": "observed-" + hashlib.sha256(raw_id.encode()).hexdigest(), "at": None,
+                       "who": None, "reason": None, "action": action, "target": target, "before": None,
+                       "after": value, "supersedes": prior, "evidence": "project.json"})
+    return result
+
+
+def form_observations(path, form):
+    """A surviving aggregate is evidence of a value, not evidence of the identity of its editor."""
+    for field, value in form.items():
+        if field.startswith("_") or field == "members" or value is None or value == "" or value == {}:
+            continue
+        target = path + "#" + field
+        population = form.get("members")
+        token = json.dumps([target, population, value], sort_keys=True, ensure_ascii=False)
+        yield {"id": "form-" + hashlib.sha256(token.encode()).hexdigest(), "at": None,
+               "action": "screening-form", "target": target, "before": None, "after": value,
+               "who": None, "reason": None, "supersedes": None, "evidence": {"file": path, "members": population}}

@@ -4,8 +4,28 @@ All notable changes to scitech-librarian. Dates are release dates.
 
 ## Unreleased
 
+- Semantic Scholar requests share a local-user queue across endpoints, threads and processes, waiting 1.1 seconds after completion. HTTP retries use capped exponential delays and honor `Retry-After`; interrupted or invalid timing state blocks further calls until reviewed.
+- Journal-metrics lookups try other source-supported ISSNs after an empty response or HTTP 404, retaining failures and stopping on other errors.
+- Linked retries that enrich a paper’s metadata preserve its earlier screening, study and duplicate decisions. Conflicting matches stay separate.
+- `project.py verify-dois` saves dated Crossref/OpenAlex metadata and correction/retraction observations, with notices paging and review-only DOI candidates. Provider failures and unknown status remain explicit; records and screening decisions are unchanged.
+- `suggest-screening` saves researcher-authored rule suggestions and evidence; `sample-screening` creates deterministic review samples of exclusions or unmatched candidates without finalizing decisions or estimating recall.
+- Bibliographic normalization and imports/exports retain publication types, containers, editors, volume/issue/pages, publisher and other source-supported fields, with provenance and conflict evidence. Books, chapters, proceedings, reports and theses use appropriate supported export types.
+- Optional contacts can be overridden or suppressed per provider. Unpaywall has independent `UNPAYWALL_EMAIL` identification; the legacy `CONTACT_EMAIL` fallback remains supported. Contact/credential headers are not forwarded to redirect targets.
+- `project.py download-pdfs` downloads saved positive OA PDF links with bounded streaming, structural checks, stable record/content filenames and verified cache reuse. Attributed manifests preserve per-URL failures and interrupted work; `--retry DOWNLOAD_ID` retries its unfinished scope without changing screening or PRISMA totals.
+- `project.py snowball` follows one generation of OpenAlex or Semantic Scholar citation links from explicit seed DOIs. It archives each response, preserves seed/direction links on merged records, and reports citation-route totals separately. Interrupted acquisitions can publish their saved pages offline with `--publish SEARCH_ID`, without duplicate imports.
+- IEEE Xplore metadata search is available as the optional `ieee` backend with `IEEE_API_KEY`. It uses Boolean queries, one-based pagination, complete returned author lists and the shared evidence, error and credential-redaction workflow. Existing project approvals are unchanged.
+- CLI commands load companion modules from their installation under Python's safe-path and isolated modes. An automatic report import failure now returns a nonzero status while preserving the acquired records.
+- `--retry-of RUN_ID` links a fresh attempt to a partial search. The project counts overlapping retrievals once and preserves each attempt's evidence.
+- Project history records attributed decisions and corrections. It covers screening, agent authorization, reconciled totals, confirmed duplicates and links between publications from one study. Report receipts can restore cited outputs offline after a project changes or moves.
+- Automated searches and manual exports accept `--exploratory`. Pilot evidence stays in the project archive and in first-discovery history. Formal project reports omit pilot hits and records.
+- Project screening forms record the runs and imports their totals cover. PRISMA reports can now show confirmed screening counts after exclusions when the selected archives match.
+- New search archives and exports mask credentials echoed in bibliographic fields and open-access links. A masked DOI is omitted from exports and open-access lookups.
+- Scopus journal-metrics lookups by ISSN and title now send `SCOPUS_INSTTOKEN` when configured, using the same authentication as Scopus literature searches.
+- Venue tables count papers by journal ISSN, including known print and electronic ISSNs for the same journal. Papers with an ambiguous journal name stay unrated in reports and metric filters.
 - Searches retain usable evidence when optional open-access lookup fails. Access checks use the selected providers and explain possible credential, entitlement and institutional VPN problems.
 - Imports validate bibliographic fields before publication. CSL-JSON and RIS round-trips preserve identity, and duplicate references retain corroborating bibliographic and open-access information.
+- Per-source and combined RIS exports preserve each record’s journal ISSN when supplied. BibTeX exports now include available abstracts and retain their text on re-import.
+- Manual imports checksum their parsed records. Project reports flag discrepancies and leave affected record totals unknown. Open-access updates validate the records before lookup and preserve verification across interrupted writes.
 - Project drafts identify damaged evidence, distinguish cross-route duplicates and flag contradictory screening totals. Multi-year JCR imports and SJR values keep their source and year.
 
 - Each manual import preserves its original files under a permanent action ID. Explicitly linked imports of an identical export from one search count once in retrieval totals.
@@ -35,12 +55,13 @@ All notable changes to scitech-librarian. Dates are release dates.
 - CI actions bumped by Dependabot, which the 3.6.0 `dependabot.yml` set
   running: `actions/checkout` v4 → v7, `actions/setup-python` v5 → v7.
 - **`samples/` regenerated with 3.6.0** (run of 2026-09-07). They had been
-  built across 3.2 and 3.2.2 and were four releases behind. The example run
-  is the same shape as before -- the four blocks of `queries.example.json`
-  against the three CC0 databases -- now 5,722 hits identified, 1,289
-  records retrieved, 1,230 unique; `simple` 6 pages, `intermediate` 69,
-  `full` 434; journal metrics on file for 448 venues. The six page
-  screenshots were re-rendered from the new PDFs.
+  built across 3.2 and 3.2.2 and were four releases behind. For the four
+  blocks in `queries.example.json`, the three CC0 databases reported 5,722 hits.
+  Librarian retrieved 1,325 records. The venue filter removed 36, leaving
+  1,289 records before deduplication. Removing 59 duplicates left 1,230 unique
+  records for screening. The `simple`, `intermediate` and `full` PDFs have 6,
+  69 and 434 pages respectively, with journal metrics on file for 448 venues.
+  The six page screenshots were re-rendered from the new PDFs.
 - **The project sample's manual source is now a real reference list.** It is
   eight entries from the bibliography of doi:10.1021/acs.energyfuels.1c02190
   (*Mini-Review on Efficiency and Stability of Perovskite Solar Cells with

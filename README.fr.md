@@ -1,5 +1,5 @@
 # scitech-librarian
-<!-- source-digest: 0f90854bd3822458 -->
+<!-- source-digest: 7086ecb3cd992e91 -->
 
 [English](README.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [Deutsch](README.de.md) · **Français**
 
@@ -12,10 +12,12 @@ Utilisez Python 3.9 ou ultérieur. Cet exemple récupère jusqu’à cinq notice
 ```sh
 git clone https://github.com/fabiocampolim-design/scitech-librarian
 cd scitech-librarian
-python project.py init --name "Solar cell review"
+python project.py init --name "Solar cell review" --who Reviewer --reason "Protocol setup"
 python librarian.py --queries queries.example.json --blocks PSC --backends arxiv --limit 5
 python report.py --project --format html
 ```
+
+Remplacez `Reviewer` et le motif de l’exemple par le nom de la personne et le motif réel. Le nom peut aussi être défini dans `LIBRARIAN_ACTOR`.
 
 Ouvrez le rapport HTML dans le répertoire indiqué par la dernière commande. Sous `lit/runs/`, chaque recherche conserve ses requêtes, ses décomptes et les notices récupérées. Ouvrez `all_records.ris` dans votre logiciel de gestion bibliographique.
 
@@ -69,6 +71,6 @@ Les liens ci-dessous précisent les conditions d’utilisation et la manière de
 
 Le logiciel est fourni en l’état, sans garantie. Les sections 7 et 8 de la licence Apache limitent la responsabilité en cas de dommage, sous réserve de la loi applicable ou d’un accord écrit.
 
-Ce projet est indépendant et sans affiliation avec les fournisseurs suivants — OpenAlex, NASA ADS, arXiv, INSPIRE-HEP, Elsevier (Scopus), Clarivate (Web of Science), Semantic Scholar, Crossref, CORE, Unpaywall, SCImago.
+Ce projet est indépendant et sans affiliation avec les fournisseurs suivants — OpenAlex, NASA ADS, arXiv, INSPIRE-HEP, Elsevier (Scopus), Clarivate (Web of Science), Semantic Scholar, Crossref, CORE, Unpaywall, SCImago, IEEE.
 
 [![CI](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml/badge.svg)](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml)

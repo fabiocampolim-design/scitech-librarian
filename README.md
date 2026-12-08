@@ -11,10 +11,12 @@ With Python 3.9 or newer, run these commands in a terminal to retrieve up to fiv
 ```sh
 git clone https://github.com/fabiocampolim-design/scitech-librarian
 cd scitech-librarian
-python project.py init --name "Solar cell review"
+python project.py init --name "Solar cell review" --who Reviewer --reason "Protocol setup"
 python librarian.py --queries queries.example.json --blocks PSC --backends arxiv --limit 5
 python report.py --project --format html
 ```
+
+Replace `Reviewer` and the example reason with the actual decision maker and rationale. You can set `LIBRARIAN_ACTOR` in your environment.
 
 Open the HTML report in the directory printed by the last command. In `lit/runs/`, each search keeps its query strings, counts and retrieved records. Open `all_records.ris` in your reference manager.
 
@@ -68,6 +70,6 @@ See the software licence and citation details below. Each database sets the term
 
 The software is provided as is, without warranties. Liability is limited under sections 7 and 8 of the Apache License. The authors are not liable for damages except as required by law or agreed in writing.
 
-This is an independent project. It is not affiliated with OpenAlex, NASA ADS, arXiv, INSPIRE-HEP, Elsevier (Scopus), Clarivate (Web of Science), Semantic Scholar, Crossref, CORE, Unpaywall, SCImago.
+This is an independent project. It is not affiliated with OpenAlex, NASA ADS, arXiv, INSPIRE-HEP, Elsevier (Scopus), Clarivate (Web of Science), Semantic Scholar, Crossref, CORE, Unpaywall, SCImago, IEEE.
 
 [![CI](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml/badge.svg)](https://github.com/fabiocampolim-design/scitech-librarian/actions/workflows/tests.yml)

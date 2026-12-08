@@ -433,7 +433,7 @@ check("scopus hint says where to get the key, not where to put it",
 # run first. Neither may tell someone whose keys come from the environment that
 # the key is missing "in .env".
 _lenv = dict(os.environ, PYTHONIOENCODING="utf-8")
-_lenv.pop("SCOPUS_API_KEY", None)
+_lenv["SCOPUS_API_KEY"] = ""  # Explicitly suppress a real local .env in this missing-key test.
 _lr = _sp.run([sys.executable, str(HERE.parent / "librarian.py"), "--list"],
               capture_output=True, text=True, env=_lenv, cwd=str(HERE.parent))
 _lline = next((ln for ln in _lr.stdout.splitlines() if "SCOPUS_API_KEY" in ln), "")
@@ -836,13 +836,13 @@ with tempfile.TemporaryDirectory() as td:
     p = project.load_project(od)
     p["block_aliases"] = {"X": "CD"}
     p["labels"] = {"20260601T000000": "first pass"}
-    project.save_project(od, p)
+    project.save_project(od, p, who="Reviewer", reason="Update fixture settings")
     ms = project.members(od)
     check("members: runs and manual sources discovered oldest first, labels applied",
           [m["id"] for m in ms] == ["20260601T000000", "20260801T000000", colleague, dropped]
           and ms[0]["label"] == "first pass")
     p["exclude"] = [dropped]
-    project.save_project(od, p)
+    project.save_project(od, p, who="Reviewer", reason="Update fixture settings")
     ms = project.members(od)
     check("members: exclusions honoured", dropped not in [m["id"] for m in ms])
     recs = [r for m in ms for r in project.member_records(m, p["block_aliases"])]
@@ -1025,7 +1025,8 @@ with tempfile.TemporaryDirectory() as td:
     # inbox: a malformed file stays put, the good one is ingested
     od = tdp / "lit"
     (od / "inbox").mkdir(parents=True)
-    (od / "inbox" / "good.ris").write_text("TY  - JOUR\nTI  - Good\nPY  - 2020\nER  -\n", encoding="utf-8")
+    (od / "inbox" / "good.ris").write_text("TY  - JOUR\nTI  - Good\nPY  - 2020\nDO  - 10.1/oa\nER  -\n",
+                                          encoding="utf-8")
     (od / "inbox" / "bad.json").write_text("{not json", encoding="utf-8")
     import logging as _lg2
     done = project.ingest_inbox(od, _lg2.getLogger("t2"))
@@ -1033,11 +1034,12 @@ with tempfile.TemporaryDirectory() as td:
     check("inbox: malformed file left in place, good file ingested",
           [s["name"] for s in done] == ["good"] and (od / "inbox" / "bad.json").exists()
           and not (od / "inbox" / "good.ris").exists())
+    check("inbox: no import directory is left for a malformed file",
+          list((od / "manual").iterdir()) == [good_records.parent])
 
     # post-hoc OA pass with canned Unpaywall
     CANNED.clear()
     CANNED["api.unpaywall.org"] = json.dumps({"is_oa": True, "best_oa_location": {"url_for_pdf": "http://pdf", "url": "http://u", "version": "publishedVersion"}}).encode()
-    good_records.write_text(json.dumps([dict(_rec("Good", 2020, "10.1/oa", "J", [], ""), block="X", backend="manual:good")]), encoding="utf-8")
     lib._get = fake_get
     try:
         st = project.oa_pass(od, log=_lg2.getLogger("t2"))
@@ -1053,7 +1055,9 @@ with tempfile.TemporaryDirectory() as td:
     # a failed lookup is not cached, so it is retried on the next pass
     def failing_get(url, headers=None, tries=3, timeout=None):
         raise RuntimeError("Unpaywall down")
-    good_records.write_text(json.dumps([dict(_rec("Later", 2020, "10.1/later", "J", [], ""), block="X", backend="manual:good")]), encoding="utf-8")
+    later_ris = Path(td) / "later.ris"
+    later_ris.write_text("TY  - JOUR\nTI  - Later\nDO  - 10.1/later\nER  -\n", encoding="utf-8")
+    project.ingest(od, [later_ris])
     lib._get = failing_get
     try:
         project.oa_pass(od, log=_lg2.getLogger("t2"))
@@ -1066,8 +1070,6 @@ with tempfile.TemporaryDirectory() as td:
                          {"title": "M", "doi": "10.1/m", "backend": "manual:c", "member": "c", "member_date": "2026-02-01"}])
     check("merge: pre-merged record keeps and extends its found_by",
           pre[0]["found_by"] == ["openalex@s", "ads@s", "manual:c@c"] and pre[0]["first_seen"] == "2026-01-01")
-    check("inbox: no import directory is left for a malformed file",
-          list((od / "manual").iterdir()) == [good_records.parent])
     check("lazy blocks: membership and get() trigger the load",
           ("NOV" in wos_manual.BLOCKS) == ("NOV" in dict(wos_manual.BLOCKS)) and wos_manual.BLOCKS.get("__none__") is None)
 
@@ -1112,7 +1114,7 @@ with tempfile.TemporaryDirectory() as td:
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     run = lambda *a: subprocess.run([sys.executable, str(HERE.parent / a[0]), *a[1:], "--outdir", td, "-q"],  # noqa: E731
                                     capture_output=True, text=True, env=env)
-    r1 = run("project.py", "init", "--name", "Smoke")
+    r1 = run("project.py", "init", "--name", "Smoke", "--who", "Tester", "--reason", "Initialize fixture")
     ris = Path(td) / "in.ris"
     ris.write_text("TY  - JOUR\nTI  - Smoke paper\nDO  - 10.1/s\nPY  - 2021\nJO  - J. S\nER  -\n", encoding="utf-8")
     r2 = run("project.py", "ingest", str(ris), "--name", "smoke", "--method", "expert")
@@ -1313,7 +1315,7 @@ check("repo ships SKILL.md with the literature-search front matter",
 # Run the offline project examples exactly as written in the shipped instructions.
 with tempfile.TemporaryDirectory() as _td:
     (Path(_td) / "references.ris").write_text(RIS, encoding="utf-8")
-    _examples = [ln.split() for ln in _skill_txt.splitlines()
+    _examples = [shlex.split(ln) for ln in _skill_txt.splitlines()
                  if ln.startswith(("python project.py ", "python report.py "))]
     _results = [_sp.run([sys.executable, str(HERE.parent / script), *argv], cwd=_td,
                         capture_output=True, text=True) for _, script, *argv in _examples]
@@ -1331,7 +1333,7 @@ with tempfile.TemporaryDirectory() as _td:
     _offline_search = (
         "import io, runpy, sys, urllib.request; from pathlib import Path; "
         "data = Path('response.xml').read_bytes(); "
-        "urllib.request.urlopen = lambda *args, **kwargs: io.BytesIO(data); "
+        "urllib.request.OpenerDirector.open = lambda self, *args, **kwargs: io.BytesIO(data); "
         "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
     )
     _commands = [shlex.split(ln)[1:] for ln in _readme.splitlines() if ln.startswith("python ")]
@@ -1502,9 +1504,12 @@ for _lang in ("pt-BR", "es", "de", "fr"):
           f"expected <!-- source-digest: {_digest(_readme) if _digest else '?'} --> in the first lines")
     _hp = HERE.parent / "docs" / f"USER_MANUAL.{_lang}.html"
     _pp = HERE.parent / "docs" / f"USER_MANUAL.{_lang}.pdf"
-    check(f"[{_lang}] built USER_MANUAL.{_lang}.html carries librarian.VERSION and the .pdf exists",
+    # The short builtin manual can be under 10 KB. Check PDF framing rather
+    # than mistaking a small, valid fallback for an incomplete build.
+    _pdf_bytes = _pp.read_bytes() if _pp.exists() else b""
+    check(f"[{_lang}] built USER_MANUAL.{_lang}.html carries librarian.VERSION and the PDF has header/EOF",
           _hp.exists() and lib.VERSION in _hp.read_text(encoding="utf-8", errors="replace")
-          and _pp.exists() and _pp.stat().st_size > 10000
+          and _pdf_bytes.startswith(b"%PDF-") and _pdf_bytes.rstrip().endswith(b"%%EOF")
           and all(f"](docs/{p.name})" in _rt for p in (_hp, _pp)))
 
 # ---------------------------------------------------------------------------

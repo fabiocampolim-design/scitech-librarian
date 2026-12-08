@@ -7,7 +7,6 @@
   <meta name="dcterms.date" content="2026-09-07" />
   <title>scitech-librarian — Manual do Usuário</title>
   <style>
-
 code{white-space: pre-wrap;}
 span.smallcaps{font-variant: small-caps;}
 div.columns{display: flex; gap: min(4vw, 1.5em);}
@@ -127,9 +126,13 @@ a cada comando.</p>
 <code>queries.json</code> e edite a cópia. Configure as credenciais no
 ambiente ou no arquivo opcional <code>.env</code> ao lado dos scripts.
 As variáveis de ambiente têm prioridade. <code>--list</code> mostra as
-fontes configuradas. <code>--selftest</code> envia requisições
-reais.</p>
-<div class="sourceCode" id="cb1"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py init <span class="at">--name</span> <span class="st">&quot;Solar cell review&quot;</span></span>
+fontes configuradas. <code>--selftest</code> envia requisições reais.
+Substitua <code>Reviewer</code> e a justificativa do exemplo pelo nome
+de quem decidiu e pelo motivo real. O nome também pode ser definido em
+<code>LIBRARIAN_ACTOR</code>.</p>
+<p>Para manter a instalação separada das pastas de pesquisa, siga o <a href="CLI_AND_AGENT_QUICKSTART.md">guia rápido da CLI e do
+agente</a>.</p>
+<div class="sourceCode" id="cb1"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py init <span class="at">--name</span> <span class="st">&quot;Solar cell review&quot;</span> <span class="at">--who</span> Reviewer <span class="at">--reason</span> <span class="st">&quot;Protocol setup&quot;</span></span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--list</span></span></code></pre></div>
 <h1 id="defina-e-execute-uma-busca">2. Defina e execute uma busca</h1>
 <p>Dê a cada bloco um identificador, um título e grupos de termos. O
@@ -143,34 +146,33 @@ para executar os dois comandos abaixo.</p>
 <span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;groups&quot;</span><span class="fu">:</span> <span class="ot">[[</span><span class="st">&quot;solar cell&quot;</span><span class="ot">,</span> <span class="st">&quot;photovoltaic&quot;</span><span class="ot">],</span> <span class="ot">[</span><span class="st">&quot;moisture&quot;</span><span class="ot">,</span> <span class="st">&quot;humidity&quot;</span><span class="ot">]]</span></span>
 <span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a>  <span class="fu">}</span></span>
 <span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a><span class="fu">}</span></span></code></pre></div>
-<p>Escolha as fontes explicitamente. Uma rodada de contagens ajuda a
-conferir o vocabulário e a cobertura. Remova <code>--counts-only</code>
-para recuperar registros. <code>--limit</code> limita a recuperação por
-bloco e provedor, na ordem em que os resultados são fornecidos. Uma
-contagem baixa, por si só, não comprova uma lacuna.</p>
-<div class="sourceCode" id="cb3"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--queries</span> queries.json <span class="at">--blocks</span> SOLAR <span class="at">--backends</span> arxiv <span class="at">--counts-only</span></span>
-<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--queries</span> queries.json <span class="at">--blocks</span> SOLAR <span class="at">--backends</span> arxiv <span class="at">--limit</span> 50</span></code></pre></div>
+<p>Use <code>--exploratory</code> para arquivar um teste fora dos totais
+formais. Acrescente <code>--counts-only</code> se quiser apenas
+contagens. <code>--limit</code> limita os registros por bloco e provedor
+na ordem de entrega. Poucos resultados, por si só, não comprovam uma
+lacuna.</p>
+<div class="sourceCode" id="cb3"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--queries</span> queries.json <span class="at">--blocks</span> SOLAR <span class="at">--backends</span> arxiv <span class="dt">\</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">--counts-only</span> <span class="at">--exploratory</span></span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--queries</span> queries.json <span class="at">--blocks</span> SOLAR <span class="at">--backends</span> arxiv <span class="at">--limit</span> 50</span></code></pre></div>
 <h1 id="localize-as-evidências">3. Localize as evidências</h1>
-<p>Abra o diretório indicado ao fim da rodada. Consulte
-<code>queries.json</code> para as consultas enviadas,
-<code>counts.json</code> para as contagens e <code>errors.json</code>
-para as falhas. <code>records/</code> contém os registros recuperados
-que passaram pelo filtro de fontes. Quando há exclusões, elas ficam em
-<code>junk.json</code>. Abra <code>all_records.ris</code> no Zotero,
-Mendeley ou EndNote. Confira <code>state.json</code> antes de usar uma
-rodada. Uma rodada parcial preserva as páginas recebidas. Consulte
-<code>errors.json</code> para falhas de recuperação e, se solicitou o
-Unpaywall, <code>oa.json</code> para consultas sem resposta
-conclusiva.</p>
-<p><code>meta.json</code> registra um ID composto por data, hora e UUID.
-O nome completo da pasta identifica a rodada mesmo após mover o projeto.
-Arquivos antigos identificados apenas pela data e hora continuam
-válidos. Em <code>counts_history.csv</code>, <code>timestamp</code>
-registra o início e <code>run_id</code> distingue buscas
-simultâneas.</p>
-<p>Se a gravação do histórico falhar, corrija o problema indicado.
-Substitua <code>RUN_DIR</code> pelo caminho da rodada. O comando lê as
-contagens salvas sem acessar a rede e pode ser repetido.</p>
+<p>Na pasta indicada, confira <code>state.json</code> e
+<code>errors.json</code>. Buscas parciais preservam as páginas
+recebidas. Consulte as buscas em <code>queries.json</code>, as contagens
+informadas em <code>counts.json</code> e os resultados do Unpaywall em
+<code>oa.json</code>, quando solicitados. Os registros mantidos ficam em
+<code>records/</code> e os descartados pelo filtro de fontes em
+<code>junk.json</code>. Abra <code>all_records.ris</code> no seu
+gerenciador de referências.</p>
+<p><code>meta.json</code> registra o ID da busca (data, hora e UUID),
+também usado como nome da pasta. IDs antigos continuam válidos. Em
+<code>counts_history.csv</code>, <code>timestamp</code> indica o início
+e <code>run_id</code> distingue buscas simultâneas. Para retomar uma
+busca parcial, repita o comando com <code>--retry-of RUN_ID</code>. As
+duas tentativas ficam arquivadas. Um registro recuperado nas duas conta
+uma vez nessa busca.</p>
+<p>Se o histórico falhar, corrija o erro e recupere as contagens salvas
+sem acessar a rede. Substitua <code>RUN_DIR</code> pelo caminho da
+rodada.</p>
 <div class="sourceCode" id="cb4"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> librarian.py <span class="at">--publish-history</span> RUN_DIR</span></code></pre></div>
 <h1 id="adicione-uma-fonte-externa">4. Adicione uma fonte externa</h1>
 <p>Exporte RIS, BibTeX, CSV ou JSON do gerenciador de referências.
@@ -182,8 +184,11 @@ com <code>project.py status</code>.</p>
 <p>Para outra exportação da mesma busca, use
 <code>--same-search-as ID</code>. Arquivos idênticos dessa busca contam
 uma vez no total recuperado. Para registrar uma correção, use
-<code>--supersedes ID --who NAME</code>. Os dois originais ficam no
-arquivo do projeto.</p>
+<code>--supersedes ID --who NAME --reason TEXT</code>. Os dois originais
+ficam no arquivo do projeto.</p>
+<p>Os tipos de publicação, campos bibliográficos e limites de
+intercâmbio aceitos estão no <a href="BIBLIOGRAPHY_METADATA.md">guia
+bibliográfico</a>.</p>
 <div class="sourceCode" id="cb5"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py ingest references.ris <span class="at">--name</span> references-01 <span class="at">--method</span> citation</span>
 <span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py status</span></code></pre></div>
 <p>Se a base informou 37 resultados, registre esse total e a data da
@@ -191,11 +196,16 @@ busca ao importar as linhas exportadas. O relatório distingue o total
 informado da quantidade efetivamente importada.</p>
 <div class="sourceCode" id="cb6"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> project.py ingest wos.ris <span class="at">--method</span> database <span class="dt">\</span></span>
 <span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">--reported-hits</span> 37 <span class="at">--search-date</span> 2026-11-30</span></code></pre></div>
-<p>Para Web of Science, o provedor <code>wos</code> usa uma chave
-autorizada da API Starter. Na busca manual,
-<code>wos_manual.py prep</code> prepara as consultas, <code>walk</code>
-orienta o preenchimento da interface e <code>ingest</code> importa o RIS
-exportado.</p>
+<p>Para Web of Science, use uma chave autorizada da API Starter ou a via
+manual com <code>wos_manual.py prep</code>, <code>walk</code> e
+<code>ingest</code>. Para testes, use <code>walk --exploratory</code> ou
+importe o arquivo com <code>project.py ingest --exploratory</code>.
+Lotes vinculados herdam a classificação.</p>
+<p>Para seguir referências citadas ou artigos que citam um trabalho, use
+<code>project.py snowball</code> com DOIs iniciais, provedores, direção
+e limite escolhidos explicitamente. O comando segue uma geração e
+arquiva uma importação por citações. <a href="CITATION_SEARCH.md">Fluxo
+de busca por citações</a></p>
 <h1 id="gere-e-atualize-o-relatório">5. Gere e atualize o relatório</h1>
 <p>Use <code>--latest</code> para a rodada automática mais recente ou
 <code>--project</code> para combinar rodadas e fontes manuais incluídas.
@@ -210,14 +220,45 @@ estabelece a data do primeiro registro.</p>
 <div class="sourceCode" id="cb7"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--latest</span> <span class="at">--level</span> simple <span class="at">--format</span> md</span>
 <span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--level</span> intermediate <span class="at">--format</span> html pdf</span>
 <span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> report.py <span class="at">--project</span> <span class="at">--since</span> 2026-02-01 <span class="at">--until</span> 2026-02-28 <span class="at">--diff</span></span></code></pre></div>
-<p>Registre os totais observados na triagem em <code>prisma.json</code>
-para uma rodada ou em <code>screening.json</code> para o projeto. Gere
-novamente o relatório sem filtros para essa população. Relatórios
-filtrados deixam as etapas de triagem sem contagem.</p>
-<p>Use <code>project.py oa</code> com <code>CONTACT_EMAIL</code> para
-localizar cópias de acesso aberto. Use <code>journals.py fetch</code>
-para obter métricas de periódicos ou importe dados licenciados do JCR.
-Informe o provedor e o ano ao citar um valor.</p>
+<p>Registre contagens observadas com
+<code>project.py aggregate FIELD N --who NAME --reason TEXT</code>. Por
+padrão, elas abrangem todas as buscas formais incluídas. Use
+<code>--members</code> para indicar outra população. Os formulários
+antigos continuam legíveis: <code>prisma.json</code> para uma busca e
+<code>screening.json</code> para o projeto. Confira a lista
+<code>members</code> com o registro de triagem. Uma população filtrada
+requer evidência própria.</p>
+<p>Para decisões individuais, consulte as chaves com
+<code>project.py records</code>. Use
+<code>screen KEY title include</code> ou
+<code>screen KEY fulltext exclude</code> com o nome e o motivo. Agentes
+precisam da autorização <code>authorize NAME</code> e usam
+<code>--agent</code>. Para corrigir, repita o comando. Consulte
+<code>history</code> para rastrear a decisão original e sua correção.
+Use <code>reconcile</code> para contagens conflitantes e
+<code>link-study</code> para publicações do mesmo estudo. Recupere um
+relatório citado com <code>report.py --replay ID --out DIR</code>.</p>
+<p>Os comandos opcionais <code>project.py suggest-screening</code> e
+<code>project.py sample-screening</code> salvam sugestões de regras
+escritas pelo pesquisador e amostras reproduzíveis para revisão.
+Revisores registram as decisões efetivas separadamente. <a href="SCREENING_ASSISTANCE.md">Assistência à triagem</a></p>
+<p>Use <code>project.py oa</code> com <code>UNPAYWALL_EMAIL</code> para
+obter links de acesso aberto. <code>CONTACT_EMAIL</code> continua como
+alternativa quando <code>UNPAYWALL_EMAIL</code> não está definida; um
+valor explicitamente vazio de <code>UNPAYWALL_EMAIL</code> impede a
+consulta. <a href="PROVIDER_CONTACTS.md">Configurações de contato por
+provedor</a></p>
+<p>Use <code>project.py download-pdfs</code> para baixar links positivos
+de PDFs de acesso aberto já salvos, dentro do escopo e limite
+escolhidos. Registre as decisões de obtenção do texto completo e de
+triagem separadamente dos resultados do download. <a href="PDF_DOWNLOADS.md">Download de PDFs</a></p>
+<p>Use <code>project.py verify-dois</code> com provedores escolhidos
+explicitamente para observações datadas de metadados e situação da
+publicação. DOIs candidatos precisam da aprovação de um revisor e não
+substituem os registros salvos. <a href="DOI_VERIFICATION.md">Verificação de DOIs</a></p>
+<p>Use <code>journals.py fetch</code> para obter métricas de periódicos
+ou importe dados licenciados do JCR. Informe o provedor e o ano ao citar
+um valor.</p>
 <p><a href="../AGENTS.md">Referência dos comandos e arquivos</a> · <a href="JCR_IMPORT.md">Importação do JCR</a> · <a href="WALKTHROUGH.md">Exemplo de busca</a> · <a href="CODE_REVIEW_v3.6.1.md">Limitações conhecidas</a></p>
 </body>
 </html>

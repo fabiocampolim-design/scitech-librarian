@@ -34,11 +34,12 @@ TeX Live).
 Useful context for judging impact — the design notes in
 [`docs/DESIGN.md`](docs/DESIGN.md) carry the full threat note.
 
-- **Credentials.** API keys are read from the process environment; a `.env`
-  next to the scripts fills in only what the environment does not already
-  set. `.env` is gitignored and its values are never written to a run
-  directory, a log or a report. Keys travel to the database that owns them,
-  over HTTPS, in a header or a query parameter as that API specifies.
+- **Credentials.** Librarian reads keys from the process environment and fills
+  missing settings from the gitignored `.env` beside the scripts. It sends keys
+  to the configured database over HTTPS. When a provider echoes a configured
+  credential in a paper’s metadata, Librarian masks it before saving the record
+  or writing an export. Review older archives and exports before sharing them.
+  Manual imports retain their original files for audit.
 - **Network.** Outbound HTTPS to the documented public API of each configured
   backend, plus Unpaywall when `--pdfs` is used. Nothing listens on a port.
   No telemetry: the tool never reports to the author.

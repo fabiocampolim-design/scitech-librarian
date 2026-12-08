@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: Apache-2.0
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import report
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ReportReceiptTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.study = self.base / "study"
+        self.run = self.study / "runs" / "20260101T000000"
+        (self.run / "records").mkdir(parents=True)
+        self.write(self.run / "counts.json", {"Q": {"ads": 2}})
+        self.write(self.run / "records/Q_ads.json", [
+            {"title": "Old", "doi": "10.1234/old", "year": "2020"},
+            {"title": "New", "doi": "10.1234/new", "year": "2025"}])
+
+    def write(self, path, data):
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def cli(self, *args):
+        p = subprocess.run([sys.executable, str(ROOT / "report.py"), "--outdir", str(self.study),
+                            "--quiet", *map(str, args)], text=True, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def receipts(self):
+        return sorted((self.study / "audit/reports").glob("*/receipt.json"))
+
+    def test_overwritten_project_report_can_be_replayed_after_inputs_change_and_project_moves(self):
+        form = self.study / "screening.json"
+        self.write(form, {"members": ["runs/" + self.run.name], "records_screened": 2, "records_excluded": 1})
+        transient = self.base / "companion.csv"
+        transient.write_text("title,doi,year\nExtra,10.1234/extra,2024\n", encoding="utf-8")
+        dest = self.base / "named"
+        self.cli("--project", "--records", transient, "--year-from", 2021, "--format", "md", "html",
+                 "--out", dest, "--who", "Ana", "--reason", "Interim review")
+        original = {fmt: (dest / ("report." + fmt)).read_bytes() for fmt in ("md", "html")}
+        record, = self.receipts()
+        receipt = json.loads(record.read_text())
+        self.assertEqual((receipt["action"], receipt["who"], receipt["reason"]), ("report", "Ana", "Interim review"))
+        snapshot = json.loads((record.parent / "snapshot.json").read_text())
+        self.assertEqual(snapshot["filters"]["year_from"], 2021)
+        self.assertEqual(snapshot["screening_input"]["records_excluded"], 1)
+        self.assertIn("runs/" + self.run.name, snapshot["members"])
+        self.assertEqual(snapshot["flow"]["all_unique"], 2)
+        self.assertEqual((snapshot["statistics"]["n_identified"], snapshot["statistics"]["n_retrieved"],
+                          snapshot["statistics"]["n_unique"]), (2, 2, 2))
+        self.assertIsNone(snapshot["flow"]["excluded"])
+        self.assertEqual(snapshot["outputs"]["md"]["sha256"], hashlib.sha256(original["md"]).hexdigest())
+        self.assertEqual(snapshot["transient_inputs"][0]["sha256"], hashlib.sha256(transient.read_bytes()).hexdigest())
+        self.assertTrue(snapshot["document"]["nodes"])
+        transient.unlink()
+        self.write(form, {"members": ["runs/" + self.run.name], "records_screened": 2, "records_excluded": 0})
+        self.cli("--project", "--out", dest, "--format", "md")
+        self.assertNotEqual((dest / "report.md").read_bytes(), original["md"])
+        self.assertEqual(len(self.receipts()), 2)
+        moved = self.base / "copy"
+        shutil.copytree(self.study, moved)
+        self.study = moved
+        replay = self.base / "replay"
+        self.cli("--replay", receipt["id"], "--out", replay)
+        for fmt, content in original.items():
+            self.assertEqual((replay / ("report." + fmt)).read_bytes(), content)
+
+    def test_single_run_report_is_registered_with_its_own_scope(self):
+        self.cli(self.run, "--out", self.base / "single")
+        path, = self.receipts()
+        snapshot = json.loads((path.parent / "snapshot.json").read_text())
+        self.assertEqual(snapshot["members"], ["runs/" + self.run.name])
+        self.assertEqual(snapshot["mode"], "run")
+
+    def test_replay_checks_every_blob_before_replacing_any_destination(self):
+        self.cli(self.run, "--format", "md", "html", "--out", self.base / "single")
+        receipt, = self.receipts()
+        snap = json.loads((receipt.parent / "snapshot.json").read_text())
+        html = snap["outputs"]["html"]["sha256"]
+        (self.study / "audit" / "blobs" / html).write_bytes(b"corrupt output")
+        dest = self.base / "restore"
+        dest.mkdir()
+        (dest / "report.md").write_bytes(b"previous output")
+        cmd = [sys.executable, str(ROOT / "report.py"), "--outdir", str(self.study),
+               "--replay", receipt.parent.name, "--out", str(dest)]
+        result = subprocess.run(cmd, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("checksum", result.stderr)
+        self.assertEqual((dest / "report.md").read_bytes(), b"previous output")
+        self.assertFalse((dest / "report.html").exists())
+
+    def test_filtered_report_keeps_researcher_exclusions_in_project_context(self):
+        self.write(self.study / "screening.json", {"members": ["runs/" + self.run.name],
+                                                   "records_screened": 2, "records_excluded": 1})
+        data = report.apply_filters(report.load_project(self.study), year_from=2022)
+        self.assertIsNone(report.prisma_numbers(data, report.stats(data))["excluded"])
+        md = report.render_md(*report.build(data))
+        self.assertIn("Project-wide records excluded", md)
+        self.assertIn("| Project-wide records excluded | 1 |", md)
+
+    def test_damaged_history_preserves_verified_retrievals_and_leaves_review_figures_unknown(self):
+        self.write(self.study / "project.json", {"history": "truncated ledger"})
+        data = report.load_project(self.study)
+        stats = report.stats(data)
+        self.assertEqual((stats["n_retrieved"], stats["n_identified"]), (2, 2))
+        self.assertIsNone(stats["n_unique"])
+        self.assertIsNone(report.prisma_numbers(data, stats)["screened"])
+        self.assertIn("history", " ".join(report.diagnostics(data)))
+        self.assertIn("| Q | 2 | 2 | 2 | -- |", report.render_md(*report.build(data)))
+
+
+if __name__ == "__main__":
+    unittest.main()
