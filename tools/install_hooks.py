@@ -34,16 +34,27 @@ def custom_hooks_path():
     # Worktree-specific config and conditional includes can choose a different
     # hook directory in a sibling checkout.
     rows = subprocess.check_output(["git", "worktree", "list", "--porcelain", "-z"])
+    sibling_env = os.environ.copy()
+    # GIT_CONFIG selects a file only for "git config". Other Git commands
+    # still use the normal configuration chain, including command-level settings.
+    for selector in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG"):
+        sibling_env.pop(selector, None)
     for row in rows.split(b"\0"):
         if row.startswith(b"worktree "):
             cwd = os.fsdecode(row[len(b"worktree "):])
             result = subprocess.run(["git", "-C", cwd, "config", "--get", "core.hooksPath"],
-                                    capture_output=True)
+                                    env=sibling_env, capture_output=True)
             if result.returncode == 0:
                 return True
             if result.returncode != 1:
                 raise GuardError("could not verify the hooks path of every worktree")
     return False
+
+
+def regular_hook_bytes(hook):
+    if hook.is_symlink() or not hook.is_file():
+        return b""
+    return hook.read_bytes()
 
 
 def install(denylist, prepare_only):
@@ -61,24 +72,31 @@ def install(denylist, prepare_only):
     guard_arg = os.fsencode(shlex.quote(guard.as_posix()))
     launcher = template % {b"python": python_arg, b"guard": guard_arg}
     if not prepare_only:
-        if custom_hooks_path() or (os.path.lexists(hook) and
-                                   (hook.is_symlink() or not hook.is_file() or hook.read_bytes() != launcher)):
+        if custom_hooks_path() or (os.path.lexists(hook) and regular_hook_bytes(hook) != launcher):
             raise GuardError("existing hook or custom core.hooksPath preserved. Run with --prepare-only, "
                              "then call its launcher from your pre-push hook with Git's original "
                              "arguments and stdin. Propagate any nonzero exit status.")
 
     installed_policy = runtime / "denylist.json"
-    fresh = not runtime.exists()
+    # A surviving link or a hook mentioning this runtime can reconnect as soon
+    # as it is rebuilt. Such evidence requires a replacement policy; only
+    # exact launcher bytes authorize reuse of an active hook above and below.
+    initialize_empty = (denylist is None and not runtime.exists() and not hook.is_symlink()
+                        and runtime.name.encode("ascii") not in regular_hook_bytes(hook))
     if denylist is not None:
         paths = read_denylist(denylist)
-    elif not fresh:
-        read_denylist(installed_policy)
+    elif not initialize_empty:
+        try:
+            read_denylist(installed_policy)
+        except GuardError as exc:
+            raise GuardError("installed policy is missing or invalid; supply an explicit --denylist "
+                             "to restore it (use a JSON [] only to clear it)") from exc
 
     runtime.mkdir(mode=0o700, exist_ok=True)
     if denylist is not None:
         content = json.dumps(sorted(path.decode("utf-8") for path in paths), indent=2) + "\n"
         atomic_write(installed_policy, content.encode("utf-8"))
-    elif fresh:
+    elif initialize_empty:
         # A concurrent explicit configuration takes precedence over the default.
         try:
             fd = os.open(installed_policy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -101,7 +119,7 @@ def install(denylist, prepare_only):
         with hook.open("xb") as stream:
             stream.write(launcher)
     except FileExistsError:
-        if hook.is_symlink() or not hook.is_file() or hook.read_bytes() != launcher:
+        if regular_hook_bytes(hook) != launcher:
             raise GuardError("a different hook is present; use --prepare-only for manual integration")
     hook.chmod(0o700)
     print("Installed pre-push guard:", hook)

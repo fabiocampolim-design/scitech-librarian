@@ -219,11 +219,106 @@ class PublicationTests(unittest.TestCase):
         self.git("worktree", "add", "--quiet", "-b", "other", str(linked))
         self.git("config", "extensions.worktreeConfig", "true")
         self.git("config", "--worktree", "core.hooksPath", "local tools", cwd=linked)
+        for selected_dir in (None, str(self.repo / ".git")):
+            with self.subTest(selected_dir=selected_dir):
+                if selected_dir:
+                    self.env["GIT_DIR"] = selected_dir
+                try:
+                    result = self.install(check=False)
+                finally:
+                    self.env.pop("GIT_DIR", None)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--prepare-only", result.stderr)
+                self.assertFalse((self.repo / ".git/hooks/pre-push").exists())
+                self.assertFalse((self.repo / ".git/librarian-push-guard").exists())
+                self.assertEqual(self.git("config", "core.hooksPath", cwd=linked).stdout.strip(),
+                                 "local tools")
+
+    def test_environment_hooks_configuration_applies_when_selecting_repository(self):
+        self.env.update(GIT_DIR=str(self.repo / ".git"), GIT_CONFIG_COUNT="1",
+                        GIT_CONFIG_KEY_0="core.hooksPath", GIT_CONFIG_VALUE_0="user hooks")
+        result = self.install(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--prepare-only", result.stderr)
+        self.assertFalse((self.repo / ".git/librarian-push-guard").exists())
+        self.assertFalse((self.repo / ".git/hooks/pre-push").exists())
+        del self.env["GIT_CONFIG_COUNT"]
+        self.install()
+        self.assertTrue((self.repo / ".git/hooks/pre-push").is_file())
+
+    def test_config_only_input_file_cannot_conceal_active_hook_directory(self):
+        self.git("config", "core.hooksPath", "repo hooks")
+        alternate = self.tmp / "alternate config"
+        alternate.write_text("", encoding="utf-8")
+        self.env["GIT_CONFIG"] = str(alternate)
+        self.assertEqual(self.git("rev-parse", "--git-path", "hooks/pre-push").stdout.strip(),
+                         "repo hooks/pre-push")
         result = self.install(check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--prepare-only", result.stderr)
         self.assertFalse((self.repo / ".git/hooks/pre-push").exists())
-        self.assertEqual(self.git("config", "core.hooksPath", cwd=linked).stdout.strip(), "local tools")
+
+    def test_surviving_managed_hook_requires_explicit_policy_after_runtime_loss(self):
+        self.install("--denylist", str(self.policy))
+        hook = self.repo / ".git/hooks/pre-push"
+        launcher = hook.read_bytes()
+        runtime = self.repo / ".git/librarian-push-guard"
+        runtime.rename(self.tmp / "saved runtime")
+        for args in ((), ("--prepare-only",)):
+            with self.subTest(args=args):
+                result = self.install(*args, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--denylist", result.stderr)
+                self.assertEqual(hook.read_bytes(), launcher)
+                self.assertFalse(runtime.exists())
+        self.install("--denylist", str(self.policy))
+        installed = runtime / "denylist.json"
+        self.assertCountEqual(json.loads(installed.read_text(encoding="utf-8")),
+                              [PRIVATE, "restricted directory"])
+        runtime.rename(self.tmp / "restored runtime")
+        self.policy.write_text("[]", encoding="utf-8")
+        self.install("--denylist", str(self.policy))
+        self.assertEqual(json.loads(installed.read_text(encoding="utf-8")), [])
+        self.assertEqual(hook.read_bytes(), launcher)
+        if os.name != "nt":
+            self.assertEqual(installed.stat().st_mode & 0o077, 0)
+
+    def test_old_interpreter_launcher_requires_policy_and_remains_untouched(self):
+        self.install("--denylist", str(self.policy))
+        hook = self.repo / ".git/hooks/pre-push"
+        prior = re.sub(br"(?m)^exec .*? -I ", b"exec '/previous Python' -I ", hook.read_bytes())
+        self.assertNotEqual(prior, hook.read_bytes())
+        hook.write_bytes(prior)
+        runtime = self.repo / ".git/librarian-push-guard"
+        runtime.rename(self.tmp / "previous runtime")
+        result = self.install("--prepare-only", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--denylist", result.stderr)
+        self.assertFalse(runtime.exists())
+        result = self.install("--denylist", str(self.policy), check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--prepare-only", result.stderr)
+        self.assertEqual(hook.read_bytes(), prior)
+        self.install("--prepare-only", "--denylist", str(self.policy))
+        self.assertEqual(hook.read_bytes(), prior)
+        self.assertCountEqual(json.loads((runtime / "denylist.json").read_text(encoding="utf-8")),
+                              [PRIVATE, "restricted directory"])
+
+    def test_manual_launcher_symlink_after_loss_requires_explicit_policy(self):
+        self.install("--prepare-only", "--denylist", str(self.policy))
+        runtime = self.repo / ".git/librarian-push-guard"
+        hook = self.repo / ".git/hooks/pre-push"
+        hook.parent.mkdir(exist_ok=True)
+        try:
+            hook.symlink_to(runtime / "pre-push")
+        except OSError:
+            self.skipTest("Git hook symlinks are unavailable")
+        runtime.rename(self.tmp / "saved manual runtime")
+        result = self.install("--prepare-only", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--denylist", result.stderr)
+        self.assertTrue(hook.is_symlink())
+        self.assertFalse(runtime.exists())
 
     def test_invalid_policy_refused_and_lost_installed_policy_blocks_updates(self):
         self.policy.write_text('["../outside"]', encoding="utf-8")
