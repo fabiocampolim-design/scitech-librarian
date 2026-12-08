@@ -189,6 +189,55 @@ class PublicationTests(unittest.TestCase):
         self.install("--prepare-only", "--denylist", str(self.policy))
         self.assertFalse(target.exists())
 
+    def test_new_custom_hooks_context_requires_explicit_generic_policy(self):
+        self.git("config", "core.hooksPath", "external hooks")
+        runtime = self.repo / ".git/librarian-push-guard"
+        result = self.install("--prepare-only", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--denylist", result.stderr)
+        self.assertFalse(runtime.exists())
+        self.policy.write_text("[]", encoding="utf-8")
+        self.install("--prepare-only", "--denylist", str(self.policy))
+        self.assertEqual(json.loads((runtime / "denylist.json").read_text(encoding="utf-8")), [])
+        self.assertFalse((self.repo / ".git/hooks/pre-push").exists())
+        self.assertFalse((self.repo / "external hooks").exists())
+
+    def test_external_wrapper_runtime_loss_requires_saved_policy(self):
+        linked = self.tmp / "manual checkout"
+        self.git("worktree", "add", "--quiet", "-b", "manual", str(linked))
+        wrapper = self.tmp / "external hooks" / "pre-push"
+        wrapper.parent.mkdir()
+        contents = b'#!/bin/sh\nexec "$MANUAL_LAUNCHER" "$@"\n'
+        wrapper.write_bytes(contents)
+        self.git("config", "extensions.worktreeConfig", "true")
+        self.git("config", "--worktree", "core.hooksPath", str(wrapper.parent), cwd=linked)
+        self.install("--prepare-only", "--denylist", str(self.policy))
+        runtime = self.repo / ".git/librarian-push-guard"
+        runtime.rename(self.tmp / "saved manual runtime")
+        result = self.install("--prepare-only", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--denylist", result.stderr)
+        self.assertFalse(runtime.exists())
+        self.assertEqual(wrapper.read_bytes(), contents)
+        self.install("--prepare-only", "--denylist", str(self.policy))
+        self.assertCountEqual(json.loads((runtime / "denylist.json").read_text(encoding="utf-8")),
+                              [PRIVATE, "restricted directory"])
+        self.assertEqual(wrapper.read_bytes(), contents)
+        self.assertEqual(self.git("config", "core.hooksPath", cwd=linked).stdout.strip(),
+                         str(wrapper.parent))
+        self.assertFalse((self.repo / ".git/hooks/pre-push").exists())
+
+    def test_existing_opaque_common_hook_requires_policy_for_first_preparation(self):
+        hook = self.repo / ".git/hooks/pre-push"
+        hook.parent.mkdir(exist_ok=True)
+        contents = b'#!/bin/sh\nexec "$MANUAL_LAUNCHER" "$@"\n'
+        hook.write_bytes(contents)
+        result = self.install("--prepare-only", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--denylist", result.stderr)
+        self.assertFalse((self.repo / ".git/librarian-push-guard").exists())
+        self.assertEqual(hook.read_bytes(), contents)
+
     def test_direct_hook_from_subdirectory_inspects_paths_from_tree_root(self):
         self.install("--denylist", str(self.policy))
         self.put(PRIVATE)

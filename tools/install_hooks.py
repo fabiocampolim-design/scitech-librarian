@@ -78,19 +78,18 @@ def install(denylist, prepare_only):
                              "arguments and stdin. Propagate any nonzero exit status.")
 
     installed_policy = runtime / "denylist.json"
-    # A surviving link or a hook mentioning this runtime can reconnect as soon
-    # as it is rebuilt. Such evidence requires a replacement policy; only
-    # exact launcher bytes authorize reuse of an active hook above and below.
-    initialize_empty = (denylist is None and not runtime.exists() and not hook.is_symlink()
-                        and runtime.name.encode("ascii") not in regular_hook_bytes(hook))
+    # A common hook or custom hooks directory can reconnect to a rebuilt
+    # runtime. Require the caller's policy without inspecting manual wrappers.
+    initialize_empty = (denylist is None and not runtime.exists() and not os.path.lexists(hook)
+                        and (not prepare_only or not custom_hooks_path()))
     if denylist is not None:
         paths = read_denylist(denylist)
     elif not initialize_empty:
         try:
             read_denylist(installed_policy)
         except GuardError as exc:
-            raise GuardError("installed policy is missing or invalid; supply an explicit --denylist "
-                             "to restore it (use a JSON [] only to clear it)") from exc
+            raise GuardError("no valid installed policy; supply an explicit --denylist "
+                             "(use a JSON [] for generic-only protection)") from exc
 
     runtime.mkdir(mode=0o700, exist_ok=True)
     if denylist is not None:
@@ -129,9 +128,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--denylist", type=Path,
                         help="private UTF-8 JSON array of literal repository-relative paths; "
-                             "omitting it preserves an existing list (initial default: [])")
+                             "omitting it preserves an existing list. A first setup with default hooks "
+                             "and no existing hook can omit it for generic-only protection")
     parser.add_argument("--prepare-only", action="store_true",
-                        help="prepare the stable launcher for integration with an existing hook")
+                        help="prepare the stable launcher for manual integration; supply --denylist "
+                             "when setting up or restoring a missing policy for a custom hook")
     args = parser.parse_args()
     try:
         install(args.denylist, args.prepare_only)
