@@ -192,6 +192,36 @@ class EnrichmentCorrections(unittest.TestCase):
         self.assertEqual(entry["identifier_evidence"]["openalex"], [{"issn": [a, c]}])
         self.assertEqual(journals.metric_value(entry, "openalex_h")[0], 7)
 
+    def test_conflicting_project_pair_does_not_displace_either_established_issn_owner(self):
+        a, b = "0959-8138", "1756-1833"
+        store = {}
+        for name, issn in (("First", a), ("Second", b)):
+            journals._entry(store, name, [issn])
+        journals.save_store(self.out, store)
+        source = self.root / "sources.json"
+        project.write_json(source, [
+            {"title": "First paper", "journal": "First", "issn": a},
+            {"title": "Second paper", "journal": "Second", "issn": b},
+            {"title": "Conflicting identifiers", "journal": "Conflict", "issn": a, "issns": [a, b]},
+        ])
+        project.ingest(self.out, [source])
+
+        def response(name, ids):
+            return {"issn": ids, "summary_stats": {"h_index": 7}}
+
+        with patch.object(journals, "fetch_openalex", side_effect=response) as fetch, patch.object(journals.time, "sleep"):
+            stats = journals.fetch(self.out, ["openalex"], refresh=True)
+        self.assertEqual((stats["failed"], stats["openalex"]), (1, 2))
+        self.assertEqual([call.args for call in fetch.call_args_list], [("First", [a]), ("Second", [b])])
+        saved = journals.load_store(self.out)
+        for issn in (a, b):
+            self.assertEqual(journals.metric_value(saved[issn], "openalex_h")[0], 7)
+            self.assertEqual(saved[issn]["issn"], [issn])
+        event, = [e for e in project.audit.stored_events(self.out) if (e.get("evidence") or {}).get("command") == "fetch"]
+        failed, = event["evidence"]["failures"]
+        self.assertEqual((failed["journal"], failed["provider"]), ("Conflict", "journal"))
+        self.assertIn("distinct journals", failed["reason"])
+
     def test_checkpoint_after_entry_failure_protects_previous_24_successes(self):
         store = {}
         a, b = "0959-8138", "1756-1833"

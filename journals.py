@@ -712,12 +712,14 @@ def _fetch(outdir, providers, refresh, log, who, reason):
     evidence["failures"] = failures
     idx = alias_index(store)
     # Snapshot the evidence for each project claim before fetch adds any aliases.
-    # ISSN overlap with multiple stored owners stays ambiguous in either order.
+    # Each indexed ISSN retains its own owner. The other identifiers in a
+    # claim supply ownership evidence only for a previously unindexed ISSN.
     reservations = {}
     for _, ids in todo:
         claim = frozenset(_identifiers(ids))
-        owners = frozenset(_owners(idx, claim))
+        claim_owners = frozenset(_owners(idx, claim))
         for issn in claim:
+            owners = frozenset(_owners(idx, [issn])) or claim_owners
             reservations.setdefault(issn, set()).add((claim, owners))
 
     def claim_conflicts(issn, entry, project_ids, stored_ids):
