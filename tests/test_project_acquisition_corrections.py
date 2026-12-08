@@ -348,6 +348,8 @@ class Corrections(unittest.TestCase):
         state.pop("finished", None)
         (run / "state.json").write_text(json.dumps(dict(state, status="running")))
         (run / "meta.json").unlink()
+        (run / "acquisition.json").unlink()
+        (self.root / "counts_history.csv").unlink()
         page = run / "pages/A_crossref/000001.json"
         saved = {k: v for k, v in read(page).items() if k in ("block", "backend", "page", "reported_hits", "response")}
         page.write_text(json.dumps(saved))
@@ -432,3 +434,258 @@ class Corrections(unittest.TestCase):
         self.assertEqual(code, 2, msg)
         self.assertIn("example", msg.lower())
         self.assertFalse((self.root / "manual_wos").exists())
+
+    def recover(self, run, *extra):
+        return self.cli(["--outdir", run.parent.parent, "--recover-run", run.name, *extra])
+
+    def test_terminal_recovery_validates_derivatives_before_history(self):
+        with patch.object(lib, "_json", return_value=cross()), patch.object(lib, "_publish_or_report", side_effect=KeyboardInterrupt):
+            self.assertEqual(self.search(self.root)[0], 130)
+        run, = (self.root / "runs").iterdir()
+        history = self.root / "counts_history.csv"
+        self.assertFalse(history.exists())
+        for file, invalid in (("counts.json", {"A": {"crossref": 19}}), ("records/A_crossref.json", [])):
+            path = run / file
+            before = path.read_bytes()
+            path.write_text(json.dumps(invalid))
+            with self.subTest(file=file):
+                self.assertEqual(self.recover(run)[0], 1)
+                self.assertFalse(history.exists())
+                self.assertEqual(read(path), invalid)
+            path.write_bytes(before)
+        before = {p: p.read_bytes() for p in run.rglob("*") if p.is_file()}
+        self.assertEqual(self.recover(run)[0], 0)
+        self.assertEqual(self.recover(run)[0], 0)
+        self.assertEqual(before, {p: p.read_bytes() for p in run.rglob("*") if p.is_file()})
+        self.assertEqual([r["count"] for r in lib.read_history(history)], ["2"])
+
+    def test_legacy_counts_only_validates_saved_sample_and_keeps_bodyless_success(self):
+        for with_body in (True, False):
+            dest = self.root / str(with_body)
+            with patch.object(lib, "_json", return_value=cross(total=0 if with_body else 3)):
+                self.search(dest, "--counts-only")
+            run, = (dest / "runs").iterdir()
+            state_path = run / "state.json"
+            state = read(state_path)
+            for field in ("writer_protocol", "finished", "last_started"):
+                state.pop(field, None)
+            state_path.write_text(json.dumps(dict(state, status="running")))
+            for path in [run / name for name in ("meta.json", "counts.json", "errors.json", "acquisition.json")] + [
+                    dest / "counts_history.csv"]:
+                path.unlink()
+            page = run / "pages/A_crossref/000001.json"
+            checkpoint = {k: v for k, v in read(page).items() if k in ("block", "backend", "page", "reported_hits", "response")}
+            args = ["--confirm-stopped", "--who", "R", "--reason", "stopped"]
+            if with_body:
+                page.write_text(json.dumps(dict(checkpoint, reported_hits=41)))
+                self.assertEqual(self.recover(run, *args)[0], 1)
+                self.assertFalse((dest / "counts_history.csv").exists())
+            page.write_text(json.dumps(checkpoint))
+            code, msg = self.recover(run, *args)
+            self.assertEqual(code, 0, msg)
+            self.assertEqual(read(run / "counts.json")["A"]["crossref"], 0 if with_body else 3)
+            if with_body:
+                self.assertEqual(read(run / "errors.json")["A"]["crossref"]["kind"], "count_mismatch")
+
+    def test_recovery_keeps_conflicting_original_attribution_and_lineage(self):
+        atomic = lib.atomic_json
+        def writer(path, value, **kwargs):
+            if path.name == "state.json" and value["status"] == "complete":
+                raise KeyboardInterrupt
+            return atomic(path, value, **kwargs)
+        with patch.object(lib, "_json", return_value=cross()), patch.object(lib, "atomic_json", writer):
+            self.assertEqual(self.search(self.root, "--who", "Original", "--reason", "Protocol")[0], 130)
+        run, = (self.root / "runs").iterdir()
+        meta = (run / "meta.json").read_bytes()
+        state = read(run / "state.json")
+        for key, value in (("who", "Other"), ("reason", "Other reason"), ("search_id", "other-id"),
+                           ("retry_of", "other-parent")):
+            with self.subTest(key=key):
+                (run / "state.json").write_text(json.dumps(dict(state, **{key: value})))
+                code, msg = self.recover(run)
+                self.assertEqual(code, 1, msg)
+                self.assertEqual((run / "meta.json").read_bytes(), meta)
+                self.assertFalse((self.root / "counts_history.csv").exists())
+
+    def test_recovery_rejects_unrequested_or_uncorroborated_oa_fields(self):
+        self.query.write_text('{"A":{"groups":[["one"]]},"B":{"groups":[["two"]]}}')
+        for name, extras in (("off", []), ("other-block", ["--pdfs", "--pdf-blocks", "B"]),
+                             ("wrong-link", ["--pdfs"])):
+            dest = self.root / name
+            with patch.object(lib, "_json", return_value=cross()), patch.object(lib, "write_csv", side_effect=KeyboardInterrupt), \
+                    patch.dict(os.environ, UNPAYWALL_EMAIL="test@example.invalid"), \
+                    patch.object(lib, "unpaywall", return_value={"is_oa": True, "oa_pdf": "https://example.org/evidence"}):
+                self.assertEqual(self.search(dest, *extras)[0], 130)
+            run, = (dest / "runs").iterdir()
+            path = run / "records/A_crossref.json"
+            rows = read(path)
+            rows[0].update(is_oa=True, oa_pdf="https://example.org/unsupported")
+            path.write_text(json.dumps(rows))
+            with self.subTest(name=name):
+                code, msg = self.recover(run)
+                self.assertEqual(code, 1, msg)
+                self.assertEqual(read(path), rows)
+                self.assertFalse((dest / "counts_history.csv").exists())
+
+    def test_recovery_finishes_interrupted_oa_record_write_from_saved_observation(self):
+        def writer(path, value, **kwargs):
+            if path.parent.name == "records" and "is_oa" in value[0]:
+                raise KeyboardInterrupt
+            return atomic(path, value, **kwargs)
+        atomic = lib.atomic_json
+        with patch.object(lib, "_json", return_value=cross()), patch.object(lib, "atomic_json", writer), \
+                patch.dict(os.environ, UNPAYWALL_EMAIL="test@example.invalid"), \
+                patch.object(lib, "unpaywall", return_value={"is_oa": True, "oa_pdf": "https://example.org/paper"}):
+            self.assertEqual(self.search(self.root, "--pdfs")[0], 130)
+        run, = (self.root / "runs").iterdir()
+        self.assertNotIn("is_oa", read(run / "records/A_crossref.json")[0])
+        # The shared cache may later change. Validate against this run's own saved lookup.
+        (self.root / "unpaywall_cache.json").unlink()
+        code, msg = self.recover(run)
+        self.assertEqual(code, 0, msg)
+        self.assertEqual(read(run / "all_records.json")[0]["oa_pdf"], "https://example.org/paper")
+        self.assertEqual(self.recover(run)[0], 0)
+
+    def test_bulk_result_list_is_required_for_token_exhaustion(self):
+        for index, fields in enumerate(({}, {"data": None}, {"data": ""}, {"data": {}}, {"data": []})):
+            dest = self.root / str(index)
+            payload = dict(total=37, **fields)
+            with patch.object(lib, "_json", return_value=payload):
+                code, msg = self.search(dest, backend="semanticscholar")
+            with self.subTest(fields=fields):
+                self.assertEqual(code, 0 if fields == {"data": []} else 1, msg)
+                run, = (dest / "runs").iterdir()
+                self.assertEqual(read(run / "counts.json")["A"]["semanticscholar"], 37)
+                if code:
+                    self.assertIn("list", read(run / "errors.json")["A"]["semanticscholar"]["message"])
+                    self.assertEqual(read(run / "pages/A_semanticscholar/000001.json")["response"], payload)
+
+    def test_malformed_atom_withholds_private_element_value(self):
+        with patch.object(lib, "_get", return_value=b"<feed><x:password>unconfigured-value</x:password><broken"):
+            self.assertEqual(self.search(self.root, backend="arxiv")[0], 1)
+        page, = (self.root / "runs").glob("*/pages/*/*.json")
+        self.assertNotIn("unconfigured-value", page.read_text())
+        self.assertIn("diagnostic_excerpt", read(page))
+
+    def test_historical_comparison_requires_same_request_and_endpoint(self):
+        for field in ("filter", "url", "header", "same"):
+            dest = self.root / field
+            for index, year in enumerate(("2025", "2026")):
+                cfg = json.loads(json.dumps(lib.DEFAULT_BACKENDS["crossref"]))
+                cfg["request"]["params"]["filter"] = "from-pub-date:" + (year if field == "filter" else "2025")
+                if field == "header":
+                    cfg["auth"] = {"env": "FIXTURE_SCOPE_KEY", "optional": True, "header": "X-Key",
+                                   "static": {"Accept-Language": "en" if index else "es"}}
+                if field == "url":
+                    cfg["request"]["url"] = f"https://{year}.example.invalid/search"
+                overlay = self.root / "provider.json"
+                overlay.write_text(json.dumps({"crossref": cfg}))
+                with patch.object(lib.time, "time", return_value=1700000000 + 3600 * index), \
+                        patch.object(lib, "_json", return_value=cross([], 0 if index else 4)):
+                    self.assertEqual(self.search(dest, "--counts-only", "--backends-file", overlay)[0], 0)
+            run = sorted((dest / "runs").iterdir())[-1]
+            for text in ((run / "run.log").read_text(), " ".join(report.diagnostics(report.load_run(run)))):
+                with self.subTest(field=field):
+                    self.assertEqual("same query returned 4 hits" in text, field == "same")
+
+    def test_repeated_scope_switches_never_drop_an_exclusion(self):
+        with patch.object(lib, "_json", return_value=cross()) as fetch:
+            code, msg = self.search(self.root, "--skip", "crossref", "--skip", "ieee")
+        self.assertEqual(code, 2, msg)
+        self.assertFalse(fetch.called)
+        self.assertFalse((self.root / "runs").exists())
+
+    def test_recovery_distinguishes_started_unattempted_and_unknown_calls(self):
+        self.query.write_text('{"A":{"groups":[["one"]]},"B":{"groups":[["two"]]}}')
+        for legacy in (False, True):
+            dest = self.root / str(legacy)
+            with patch.object(lib, "_json", return_value=cross()) as fetch, patch.object(lib, "_safe_response", side_effect=KeyboardInterrupt):
+                self.assertEqual(self.search(dest)[0], 130)
+                self.assertEqual(fetch.call_count, 1)
+            run, = (dest / "runs").iterdir()
+            if legacy:
+                # A previous writer's archive has a first-call transport error but no durable starts for B.
+                state = read(run / "state.json")
+                state.pop("writer_protocol")
+                state.pop("last_started", None)
+                (run / "state.json").write_text(json.dumps(state))
+                (run / "errors.json").write_text('{"A":{"crossref":{"kind":"network","message":"timeout","retrieved":0}}}')
+            code, msg = self.recover(run, *(["--confirm-stopped", "--who", "R", "--reason", "exited"] if legacy else []))
+            self.assertEqual(code, 0, msg)
+            errors = read(run / "errors.json")
+            with self.subTest(legacy=legacy):
+                self.assertEqual(errors["A"]["crossref"]["kind"], "network" if legacy else "interrupted")
+                self.assertEqual(errors["B"]["crossref"]["kind"], "unknown_stage" if legacy else "not_attempted")
+                self.assertEqual(read(run / "counts.json"), {"A": {"crossref": "ERR"}, "B": {"crossref": "ERR"}})
+
+    def test_terminal_recovery_verifies_independent_posthoc_oa_receipts(self):
+        replies = cross([{"title": ["First"], "DOI": "10.5555/1"}, {"title": ["Second"], "DOI": "10.5555/2"}])
+        with patch.object(lib, "_json", return_value=replies), patch.object(lib, "_publish_or_report", side_effect=KeyboardInterrupt):
+            self.assertEqual(self.search(self.root, "--who", "Searcher")[0], 130)
+        run, = (self.root / "runs").iterdir()
+        oa = {"is_oa": True, "oa_pdf": "https://example.org/paper"}
+        with patch.dict(os.environ, UNPAYWALL_EMAIL="test@example.invalid"), patch.object(
+                lib, "unpaywall", side_effect=[oa, lib.BackendError("retry", "network"), {"is_oa": False}]):
+            for _ in range(2):
+                project.oa_pass(self.root, [run.name], who="Librarian", reason="Find accessible copies")
+        baseline = {p: p.read_bytes() for p in run.rglob("*") if p.is_file()}
+        cache_path = self.root / "unpaywall_cache.json"
+        expected_cache = cache_path.read_bytes()
+        cache_path.write_text(json.dumps({"10.5555/1": {"is_oa": False}, "10.5555/2": {"is_oa": False}}))
+        self.assertEqual(self.recover(run)[0], 1)
+        cache_path.write_bytes(expected_cache)
+        events = [read(p) for p in (self.root / "audit/events").glob("*.json")]
+        event = next(e for e in events if e["target"].endswith("/records/A_crossref.json"))
+        blob = self.root / "audit/blobs" / event["before"]
+        original = blob.read_bytes()
+        blob.write_bytes(b"[]")
+        self.assertEqual(self.recover(run)[0], 1)
+        blob.write_bytes(original)
+        self.assertFalse((self.root / "counts_history.csv").exists())
+        code, msg = self.recover(run)
+        self.assertEqual(code, 0, msg)
+        self.assertEqual(baseline, {p: p.read_bytes() for p in run.rglob("*") if p.is_file()})
+        self.assertEqual((read(run / "meta.json")["who"], read(run / "meta.json")["pdfs"]), ("Searcher", False))
+        self.assertFalse((run / "oa.json").exists())
+        self.assertEqual([r["count"] for r in lib.read_history(self.root / "counts_history.csv")], ["2"])
+
+    def test_recovery_refuses_page_after_recorded_call_frontier(self):
+        self.query.write_text('{"A":{"groups":[["one"]]},"B":{"groups":[["two"]]}}')
+        with patch.object(lib, "_json", return_value=cross()), patch.object(lib, "write_csv", side_effect=KeyboardInterrupt):
+            self.assertEqual(self.search(self.root)[0], 130)
+        run, = (self.root / "runs").iterdir()
+        state = read(run / "state.json")
+        state["last_started"] = ["A", "crossref"]
+        (run / "state.json").write_text(json.dumps(state))
+        self.assertEqual(self.recover(run)[0], 1)
+        self.assertEqual(read(run / "state.json"), state)
+        self.assertFalse((self.root / "counts_history.csv").exists())
+
+    def test_legacy_repeat_rechecks_both_count_and_entries(self):
+        payload = cross(total=5, token="more")
+        with patch.object(lib, "_json", side_effect=[payload, payload]):
+            self.assertEqual(self.search(self.root)[0], 1)
+        run, = (self.root / "runs").iterdir()
+        for path in ("meta.json", "acquisition.json", "errors.json", "counts.json", "all_records.json"):
+            (run / path).unlink()
+        (self.root / "counts_history.csv").unlink()
+        state = read(run / "state.json")
+        for key in ("last_started", "writer_protocol", "finished"):
+            state.pop(key, None)
+        (run / "state.json").write_text(json.dumps(dict(state, status="running")))
+        for path in sorted((run / "pages/A_crossref").glob("*.json")):
+            checkpoint = {k: v for k, v in read(path).items()
+                          if k in ("block", "backend", "page", "reported_hits", "response", "repeat_of")}
+            path.write_text(json.dumps(checkpoint))
+        last = run / "pages/A_crossref/000002.json"
+        original = last.read_bytes()
+        args = ["--confirm-stopped", "--who", "R", "--reason", "exited"]
+        for changed in (cross(total=41), cross([{"title": ["different"]}], total=5)):
+            last.write_text(json.dumps(dict(json.loads(original), response=changed)))
+            with self.subTest(changed=changed):
+                self.assertEqual(self.recover(run, *args)[0], 1)
+                self.assertFalse((self.root / "counts_history.csv").exists())
+        last.write_bytes(original)
+        code, msg = self.recover(run, *args)
+        self.assertEqual(code, 0, msg)
+        self.assertEqual(read(run / "errors.json")["A"]["crossref"]["kind"], "repeated_page")
