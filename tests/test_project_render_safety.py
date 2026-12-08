@@ -147,6 +147,8 @@ class LiteralRenderingTests(unittest.TestCase):
         self.check_prose_references([
             (f'“ftp://example.org/?next=”{first}”. A second source is {second}.', [second]),
             (f'See "ftp://example.org/?next="({first})"".', []),
+            ("出典「DOI: https://example.org/paper」を参照。", ["https://example.org/paper"]),
+            ("Sources (DOI: https://example.org/paper)and details.", ["https://example.org/paper"]),
             (f"出典「{first}」を参照。", [first]),
             (f"出典『{first}』と『{second}』を参照。", [first, second]),
             (f"“{first}”and «{second}»appear together.", [first, second]),
@@ -299,7 +301,7 @@ class LiteralRenderingTests(unittest.TestCase):
             pdf = folder / "guide.pdf"
             attempts = []
 
-            def run(cmd, cwd):
+            def run(cmd, cwd, **kwargs):
                 engines = [arg for arg in cmd if arg.startswith("--pdf-engine=")]
                 if not engines:
                     return True
@@ -314,6 +316,45 @@ class LiteralRenderingTests(unittest.TestCase):
                 build_manual.build_one(src, folder / "guide.html", pdf)
             self.assertEqual(attempts, ["--pdf-engine=lualatex", "--pdf-engine=xelatex"])
             self.assertEqual(pdf.read_bytes(), b"second renderer")
+
+    def test_manual_build_rejects_zero_exit_with_glyph_loss(self):
+        from docs import build_manual
+        warning = b"[WARNING] Missing character: There is no U+7532 in font."
+        source_text = "# Guide\n\nManual title 甲乙丙 test.\n"
+        for clean_second_engine in (True, False):
+            with self.subTest(clean_second_engine=clean_second_engine), tempfile.TemporaryDirectory() as temp:
+                folder = Path(temp)
+                src, html, pdf = (folder / ("guide." + ext) for ext in ("md", "html", "pdf"))
+                src.write_text(source_text, encoding="utf-8")
+                attempts = []
+
+                def run(cmd, **kwargs):
+                    engine = next((arg.split("=", 1)[1] for arg in cmd if arg.startswith("--pdf-engine=")), None)
+                    if engine is None:
+                        html.write_bytes(b"HTML from pandoc")
+                        return subprocess.CompletedProcess(cmd, 0, b"", warning)
+                    attempts.append(engine)
+                    if engine == "xelatex" and clean_second_engine:
+                        pdf.write_bytes(b"faithful second renderer")
+                        return subprocess.CompletedProcess(cmd, 0, b"", b"[WARNING] Different warning.")
+                    pdf.write_bytes(b"lossy candidate")
+                    # Pandoc normally writes this warning to stderr. Check both
+                    # captured channels, as the report renderer already does.
+                    streams = (warning, b"") if engine == "lualatex" else (b"", warning)
+                    return subprocess.CompletedProcess(cmd, 0, *streams)
+
+                with patch.object(build_manual, "HERE", folder), patch.object(build_manual.shutil, "which", return_value=True), \
+                     patch.object(build_manual.subprocess, "run", side_effect=run), patch("builtins.print"):
+                    build_manual.build_one(src, html, pdf)
+                self.assertEqual(html.read_bytes(), b"HTML from pandoc")
+                if clean_second_engine:
+                    self.assertEqual(attempts, ["lualatex", "xelatex"])
+                    self.assertEqual(pdf.read_bytes(), b"faithful second renderer")
+                else:
+                    self.assertEqual(attempts, ["lualatex", "xelatex", "pdflatex"])
+                    self.assertTrue(pdf.read_bytes().startswith(b"%PDF"))
+                    self.assertIn(b"guide.md", pdf.read_bytes())
+                    self.assertEqual(src.read_text(encoding="utf-8"), source_text)
 
     def test_unicode_companion_name_remains_resolvable_in_builtin_font(self):
         with tempfile.TemporaryDirectory() as temp:

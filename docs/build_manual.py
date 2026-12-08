@@ -68,13 +68,16 @@ def source_date_epoch(text: str) -> str:
         return "0"
 
 
-def _run(cmd, cwd):
+def _run(cmd, cwd, *, check_glyphs=False):
     env = dict(os.environ)
     env["SOURCE_DATE_EPOCH"] = source_date_epoch(SRC.read_text(encoding="utf-8"))
     env["FORCE_SOURCE_DATE"] = "1"       # TeX's own date primitives follow suit
     try:
-        return subprocess.run(cmd, cwd=str(cwd), capture_output=True, timeout=600,
-                              env=env).returncode == 0
+        result = subprocess.run(cmd, cwd=str(cwd), capture_output=True, timeout=600, env=env)
+        if result.returncode or not check_glyphs:
+            return result.returncode == 0
+        from render import missing_glyphs
+        return not missing_glyphs((result.stdout, result.stderr))
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -286,10 +289,10 @@ def build_one(src: Path, out_html: Path, out_pdf: Path, lang: str = "en") -> Non
                 locale.extend(["-V", "babel-lang=german"])  # Babel's Unicode locale name.
             if _run(["pandoc", src.name, f"--pdf-engine={engine}", *locale,
                      "-V", "geometry:margin=1.8cm", "-V", "colorlinks=true", "-V", "mainfont=",
-                     "-o", out_pdf.name], HERE):
+                     "-o", out_pdf.name], HERE, check_glyphs=True):
                 print(f"{out_pdf.name} via pandoc+{engine}")
                 return
-            print(f"{out_pdf.name}: pandoc+{engine} failed")
+            print(f"{out_pdf.name}: pandoc+{engine} failed or reported missing characters")
     import report
     body = md_to_html_min(text)
     body = re.sub(r"</(?:pre|h[1-6]|p|li|tr)>", "\n", body)

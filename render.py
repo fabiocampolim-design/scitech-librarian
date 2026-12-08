@@ -566,7 +566,7 @@ def _prose_uris(text):
             after = end + 1
             while after < len(text) and text[after] in _GROUP_END:
                 after += 1
-            if closing and _URI_SCHEME.match(text, after):
+            if text[end:end + 1] == closing and _URI_SCHEME.match(text, after):
                 while cursor < len(text) and not text[cursor].isspace():
                     cursor += 1
                 enclosures.pop()
@@ -776,6 +776,11 @@ def _pdf_builtin(text: str, path: Path, *, unicode_source: Path | None = None, s
     path.write_bytes(bytes(out))
 
 
+def missing_glyphs(messages) -> bool:
+    """Check binary diagnostic output for TeX or Pandoc's missing-character warning."""
+    return any(b"missing character:" in message.lower() for message in messages)
+
+
 def _run(cmd: list, cwd: Path, timeout: int = 1800) -> bool:
     # 30 min per pass: a full-level report on a few thousand records is >1000
     # pages and takes xelatex several minutes.
@@ -785,7 +790,7 @@ def _run(cmd: list, cwd: Path, timeout: int = 1800) -> bool:
             if r.returncode:
                 return False
             log.seek(0)
-            return not any(b"missing character:" in line.lower() for line in log)
+            return not missing_glyphs(log)
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -804,7 +809,7 @@ def make_pdf(tex_path: Path, md_path: Path, txt: str, pdf_path: Path, *, save_un
             log = cwd / f"{stem}.log"
             if ok and log.is_file():
                 with log.open("rb") as messages:
-                    ok = not any(b"missing character:" in line.lower() for line in messages)
+                    ok = not missing_glyphs(messages)
             for ext in (".aux", ".log", ".out", ".toc"):
                 try:
                     (cwd / f"{stem}{ext}").unlink()
