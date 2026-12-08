@@ -48,6 +48,7 @@ import threading
 import time
 import uuid
 import unicodedata
+from collections import Counter
 from contextlib import contextmanager, ExitStack
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -1464,8 +1465,8 @@ def _tied_run_orders(clocks):
     try:
         from report import _tied_run_orders as verified_orders
     except ImportError:
-        by_name = {p.name: clock for p, (clock, _) in clocks.items()}
-        if any(isinstance(parent, str) and by_name.get(parent) == clock for clock, parent in clocks.values()):
+        frequency = Counter(clock for clock, _ in clocks.values())
+        if any(parent and frequency[clock] > 1 for clock, parent in clocks.values()):
             print("Equal-time retry ordering unavailable without the report companion.", file=sys.stderr)
         return {}
     return verified_orders(clocks)

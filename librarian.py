@@ -2575,7 +2575,14 @@ def retry_settings(meta):
 
 
 def retry_lineage(runs_dir, parent_id, *, queries, definitions, settings):
-    """Verify every partial ancestor against this search without changing any archive."""
+    """Return the verified search root and its exploratory designation."""
+    root, pilot, _ = _verified_retry_lineage(runs_dir, parent_id, queries=queries,
+                                            definitions=definitions, settings=settings)
+    return root, pilot
+
+
+def _verified_retry_lineage(runs_dir, parent_id, *, queries, definitions, settings):
+    """Count every verified ancestor in the same traversal that proves the root."""
     seen, roots, purposes = set(), set(), set()
     current = parent_id
     while True:
@@ -2633,7 +2640,7 @@ def retry_lineage(runs_dir, parent_id, *, queries, definitions, settings):
         if "retry_of" not in meta:
             if roots != {current} or len(purposes) != 1:
                 raise ValueError(f"{current}: inconsistent search ID or exploratory designation in retry lineage")
-            return current, exploratory
+            return current, exploratory, len(seen)
         current = meta["retry_of"]
 
 

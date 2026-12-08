@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import librarian
@@ -354,16 +355,79 @@ class ProjectRetryTests(unittest.TestCase):
         for project_module, reader in ((project, librarian), (None, librarian), (None, None)):
             with self.subTest(project=bool(project_module), reader=bool(reader)), \
                     patch.object(report, "_project", project_module), patch.object(report, "_lib", reader):
-                args = ["report.py", "--latest", "--outdir", str(self.out), "--format", "md"]
-                with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
-                        patch.object(report, "load_run", wraps=report.load_run) as loaded:
-                    self.assertEqual(report.main(), 0)
-                    self.assertEqual(loaded.call_args_list[0].args[0], child)
+                self.assert_latest_cli(child, project_module, reader)
                 data = report.load_run(child)
                 item = dict((n, v) for n, _, v in report._prisma_s_rows(data, report.stats(data)))["12"]
                 self.assertIn("No strictly earlier", item)
         events = [e["target"] for e in project.history_entries(self.out, {}, {}) if e["action"] == "search"]
         self.assertEqual(events, [root, FIRST])
+
+    def assert_latest_cli(self, expected, project_module, reader):
+        args = ["report.py", "--latest", "--outdir", str(self.out), "--format", "md"]
+        with patch.object(report, "_project", project_module), patch.object(report, "_lib", reader), \
+                patch.object(sys, "argv", args), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as log, \
+                patch.object(report, "load_run", wraps=report.load_run) as loaded:
+            self.assertEqual(report.main(), 0, log.getvalue())
+            self.assertEqual(loaded.call_args_list[0].args[0], expected)
+
+    def test_invalid_child_selection_cannot_break_a_tie(self):
+        root = FIRST[:-1] + "9"
+        parent = self.attempt(root, {"Q": (2, [article(1)])}, partial=True)
+        child = self.attempt(FIRST, {"Q": (2, [article(2)])}, parent=root, root=root)
+        meta = json.loads((child / "meta.json").read_bytes())
+        for field, names in (("blocks", ["Q", "Q"]), ("backends", ["openalex", "openalex"]),
+                             ("blocks", ["X"]), ("backends", ["other"]), ("blocks", []), ("backends", [])):
+            save(child / "meta.json", dict(meta, **{field: names}))
+            with self.subTest(field=field, names=names), redirect_stderr(io.StringIO()):
+                self.assertEqual(report.load_project(self.out, latest=True)["members"][-1]["id"], root)
+                history = [e["target"] for e in project.history_entries(self.out, {}, {}) if e["action"] == "search"]
+                self.assertEqual(history, [child.name, root])
+            for project_module, reader in ((project, librarian), (None, librarian), (None, None)):
+                with self.subTest(field=field, names=names, project=bool(project_module), reader=bool(reader)):
+                    self.assert_latest_cli(parent, project_module, reader)
+
+    def test_shared_instant_keeps_verified_ancestry_across_an_unknown_wall_clock(self):
+        root = FIRST[:-1] + "9"
+        parent = self.attempt(root, {"Q": (3, [article(1)])}, partial=True)
+        middle = self.attempt(FIRST.replace("T120000", "T080000"), {"Q": (3, [article(2)])},
+                              parent=root, root=root, partial=True)
+        child = self.attempt(FIRST, {"Q": (3, [article(1), article(3)])}, parent=middle.name, root=root)
+        for run, at in ((parent, "2026-01-01T12:00:00Z"), (child, "2026-01-01T12:00:00+00:00")):
+            meta = json.loads((run / "meta.json").read_bytes())
+            save(run / "meta.json", dict(meta, recorded_at=at))
+        (self.out / "counts_history.csv").write_text("timestamp,block,backend,count,run_id\n" + "".join(
+            f"{p.name[:15]},Q,openalex,3,{p.name}\n" for p in (child, middle, parent)))
+        data = report.load_project(self.out)
+        with self.subTest(view="discovery"):
+            self.assertEqual(data["provenance"]["10.1234/1"]["first_member"], ("run", root))
+        expected = [middle.name, parent.name, child.name]
+        with self.subTest(view="members"):
+            self.assertEqual([m["id"] for m in data["members"]], expected)
+        with self.subTest(view="history"):
+            history = [e["target"] for e in project.history_entries(self.out, {}, {}) if e["action"] == "search"]
+            self.assertEqual(history, expected)
+        with self.subTest(view="project latest"):
+            self.assertEqual(report.load_project(self.out, latest=True)["members"][-1]["id"], child.name)
+        for project_module, reader in ((project, librarian), (None, librarian), (None, None)):
+            with self.subTest(project=bool(project_module), reader=bool(reader)):
+                self.assert_latest_cli(child, project_module, reader)
+                with patch.object(report, "_project", project_module), patch.object(report, "_lib", reader):
+                    single = report.load_run(child)
+                    item = dict((n, v) for n, _, v in report._prisma_s_rows(single, report.stats(single)))["12"]
+                    self.assertIn("No strictly earlier", item)
+                    self.assertIn("uncertain", item)
+                    # An unselected intermediate still belongs to the verified chain on disk.
+                    orders = report._tied_run_orders({parent: ("noon", None), child: ("noon", middle.name)})
+                    self.assertEqual(orders.get(child), 2)
+
+        clocks = {parent: ("noon", None), child: ("noon", middle.name)}
+        legacy_reader = SimpleNamespace(retry_lineage=librarian.retry_lineage)
+        with patch.object(report, "_lib", legacy_reader):
+            self.assertEqual(report._tied_run_orders(clocks), {child: 2})
+            self.assertEqual(report._verified_retry(child, json.loads((child / "meta.json").read_bytes()))[0], root)
+        with patch.dict(sys.modules, {"report": None}), redirect_stderr(io.StringIO()) as log:
+            self.assertEqual(project._tied_run_orders(clocks), {})
+            self.assertIn("ordering unavailable", log.getvalue())
 
     def test_equal_instant_rejects_unevidenced_standalone_dependencies(self):
         root = FIRST[:-1] + "9"
@@ -375,6 +439,9 @@ class ProjectRetryTests(unittest.TestCase):
                 (child, "meta", {"exploratory": True}),
                 (parent, "state", {"status": "complete"}),
                 (parent, "state", {"status": "running"}),
+                (child, "state", {"status": "running"}),
+                (child, "meta", {"junk_count": False}),
+                (child, "meta", {"limit": False}),
                 (child, "meta", {"retry_of": "../" + root}),
                 (parent, "meta", {"retry_of": FIRST, "search_id": root}),
                 (child, "queries", None)):
