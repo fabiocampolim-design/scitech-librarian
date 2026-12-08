@@ -3089,6 +3089,29 @@ def _unique_records(everything, run, started, _project, *, legacy_bibliography=F
     return uniq
 
 
+_PROJECT_PROJECTION = "project-merge-v1"
+_STANDALONE_PROJECTION = "standalone-v1"
+
+
+def _recovery_projection(rows, run, started, project, state, original):
+    """Check the combined acquisition baseline, after independently verifying any later OA writes."""
+    marked = "combined_projection" in state
+    profiles = [state["combined_projection"]] if marked else [_STANDALONE_PROJECTION, _PROJECT_PROJECTION]
+    if not marked and original is None and project:
+        profiles.reverse()  # First publication of this derivative, with no historical bytes to compare.
+    for profile in profiles:
+        companion = project if profile == _PROJECT_PROJECTION else None
+        if profile == _PROJECT_PROJECTION and not callable(getattr(project, "merge", None)):
+            raise ValueError("Verifying the project merge projection requires project.py and its bibliography companions")
+        try:
+            unique = _unique_records(rows, run, started, companion, legacy_bibliography="bibliography_version" not in state)
+        except ImportError as error:
+            raise ValueError(f"The project merge projection requires the missing companion {error.name}") from error
+        if original is None or _page_digest(unique) == _page_digest(original):
+            return unique, profile
+    raise ValueError("combined records disagree with archived occurrences and verified OA evidence")
+
+
 def _write_combined(run, uniq):
     if uniq:
         write_csv(uniq, run / "all_records.csv")
@@ -3300,7 +3323,7 @@ def _recovery_oa(run, state, previous, files, saved_rows, terminal):
     return saved, set(targets), observations, legacy
 
 
-def _verify_posthoc_oa(run, projections):
+def _verify_posthoc_oa(run, projections, combined_target):
     """Verify every current OA projection against acquisition and all completed writes to that target."""
     root = run.parent.parent
     receipts = defaultdict(dict)
@@ -3341,7 +3364,9 @@ def _verify_posthoc_oa(run, projections):
     for target, (expected, current) in projections.items():
         chain = receipts.get(target)
         if not chain:
-            if _page_digest(expected) != _page_digest(current):
+            if target == combined_target:
+                projections[target] = current, current
+            elif _page_digest(expected) != _page_digest(current):
                 raise ValueError(f"{target}: changes lack completed OA enrichment evidence")
             continue
         digest = hashlib.sha256((root / target).read_bytes()).hexdigest()
@@ -3365,7 +3390,9 @@ def _verify_posthoc_oa(run, projections):
                     raise ValueError(f"{target}: OA receipt disagrees with its DOI or cache")
                 observations[key] = fields
             digest = prior
-        if _page_digest(before) != _page_digest(expected):
+        if target == combined_target:
+            projections[target] = before, current
+        elif _page_digest(before) != _page_digest(expected):
             raise ValueError(f"{target}: OA receipt chain disagrees with acquisition")
 
     # oa_pass enriches every eligible occurrence and the combined bibliography.
@@ -3377,9 +3404,38 @@ def _verify_posthoc_oa(run, projections):
                 if (observation and "is_oa" not in original
                         and _page_digest(dict(original, **observation)) != _page_digest(saved)):
                     raise ValueError(f"{target}: incomplete post-hoc OA enrichment")
+    return projections[combined_target][0]
+
+
+def _recovery_meta_written(state, meta, digest):
+    """Recognize only the two exact metadata versions in an unfinished legacy recovery."""
+    intent = state["recovery_projection"]
+    if (state["status"] != "running" or "combined_projection" in state or not isinstance(intent, dict)
+            or set(intent) != {"version", "profile", "before", "after"}
+            or type(intent["version"]) is not int or intent["version"] != 1
+            or intent["profile"] not in (_PROJECT_PROJECTION, _STANDALONE_PROJECTION)):
+        raise ValueError("invalid recovery projection checkpoint")
+    for field in ("before", "after"):
+        value = intent[field]
+        if field == "before" and value is None:
+            continue  # The original worker had not published metadata yet.
+        if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+            raise ValueError("invalid recovery metadata digest")
+    if digest == intent["before"] and "combined_projection" not in meta:
+        return False
+    if (digest == intent["after"] and meta.get("combined_projection") == intent["profile"]
+            and (meta.get("recovery") or {}).get("combined_projection") == intent["profile"]):
+        return True
+    raise ValueError("finalization metadata disagree with recovery checkpoint")
 
 
 def _validate_recovery_meta(run, state, meta, terminal):
+    if "recovery_projection" in meta:
+        raise ValueError("running recovery checkpoint present in finalized metadata")
+    for source in (state, meta):
+        recovery = source.get("recovery") or {}
+        if "combined_projection" in recovery and recovery["combined_projection"] != source.get("combined_projection"):
+            raise ValueError("recovery-selected projection disagrees with archive")
     if "recorded_local" in state:
         try:
             local = datetime.fromisoformat(state["recorded_local"])
@@ -3399,7 +3455,7 @@ def _validate_recovery_meta(run, state, meta, terminal):
     # State.started is UTC. Meta.started is the original local timestamp. A running
     # marker may legitimately lack the final status/time and recovery attribution.
     shared = (state.keys() & meta.keys()) - {"inputs", "started", "status", "finished", "recovery"}
-    provenance = {"recorded_local", "bibliography_version", "who", "reason", "search_id", "retry_of", "run_id", "blocks", "backends",
+    provenance = {"recorded_local", "combined_projection", "bibliography_version", "who", "reason", "search_id", "retry_of", "run_id", "blocks", "backends",
                   "limit", "counts_only", "exploratory", "keep_junk", "pdfs"}
     for field in shared | provenance:
         if field in state or field in meta:
@@ -3432,6 +3488,8 @@ def _finalize_recovery(run, state, project, who, reason, confirmed):
     if "bibliography_version" in state and (type(state["bibliography_version"]) is not int
                                              or state["bibliography_version"] != 2):
         raise ValueError("unsupported bibliography version in archive")
+    if "combined_projection" in state and state["combined_projection"] not in (_PROJECT_PROJECTION, _STANDALONE_PROJECTION):
+        raise ValueError("unsupported combined projection in archive")
     terminal = state["status"] in ("partial", "complete")
     limit = retry_settings(state)["limit"]
     blocks, backends = state["blocks"], state["backends"]
@@ -3456,17 +3514,23 @@ def _finalize_recovery(run, state, project, who, reason, confirmed):
         raise ValueError("unexpected block/provider evidence")
     started = datetime.strptime(run.name[:15], "%Y%m%dT%H%M%S").strftime("%Y-%m-%d %H:%M:%S")
     previous = _recovery_json(run / "meta.json", dict, None if terminal else {})
-    _validate_recovery_meta(run, state, previous, terminal)
-    old_counts = _recovery_json(run / "counts.json", dict, None if terminal else {})
-    errors = _recovery_json(run / "errors.json", dict, None if terminal else {})
+    meta_path = run / "meta.json"
+    meta_digest = hashlib.sha256(meta_path.read_bytes()).hexdigest() if meta_path.exists() else None
+    pending = state.get("recovery_projection")
+    meta_written = _recovery_meta_written(state, previous, meta_digest) if "recovery_projection" in state else False
+    meta_state = dict(state, combined_projection=pending["profile"]) if meta_written else state
+    _validate_recovery_meta(run, meta_state, previous, terminal)
+    written = terminal or pending is not None
+    old_counts = _recovery_json(run / "counts.json", dict, None if written else {})
+    errors = _recovery_json(run / "errors.json", dict, None if written else {})
     saved_calls = _recovery_json(run / "acquisition.json", dict, {})
     final_calls = previous.get("acquisition", {})
     for data in (old_counts, errors, saved_calls, final_calls):
         if set(data) - set(blocks) or any(not isinstance(v, dict) or set(v) - set(backends) for v in data.values()):
             raise ValueError("saved call scope disagrees with selection")
-    if terminal and (set(errors) != set(blocks) or any(
+    if written and (set(errors) != set(blocks) or any(
             set(data) != set(blocks) or any(set(data[n]) != set(backends) for n in blocks)
-            for data in (old_counts, final_calls))):
+            for data in ((old_counts, final_calls) if previous else (old_counts,)))):
         raise ValueError("terminal archive lacks finalized evidence for every call")
     counts, calls, files, junk = {}, {}, {}, []
     saved_rows = {}
@@ -3484,7 +3548,7 @@ def _finalize_recovery(run, state, project, who, reason, confirmed):
                 raise ValueError(f"{stem}: existing count disagrees with page evidence")
             counts[block][backend] = count
             rows = _recovery_json(run / "records" / (stem + ".json"), list, [])
-            if len(rows) > len(kept) or terminal and len(rows) != len(kept):
+            if len(rows) > len(kept) or written and len(rows) != len(kept):
                 raise ValueError(f"{stem}: retained record count disagrees with page evidence")
             saved_rows[stem] = rows
             if kept:
@@ -3528,12 +3592,12 @@ def _finalize_recovery(run, state, project, who, reason, confirmed):
                 call["effective_limit"] = (state.get("effective_limits") or {}).get(backend)
             calls[block][backend] = call
     old_junk = _recovery_json(run / "junk.json", list, [])
-    if old_junk != junk[:len(old_junk)] or terminal and len(old_junk) != len(junk):
+    if old_junk != junk[:len(old_junk)] or written and len(old_junk) != len(junk):
         raise ValueError("venue removals disagree with page evidence")
     if confirmed and not any((run / "pages").glob("*/*.json")) and not had_errors:
         raise ValueError("no legacy page or failed-call evidence to validate")
     rows = [r for group in files.values() for r in group]
-    oa, targets, observations, old_oa_order = _recovery_oa(run, state, previous, files, saved_rows, terminal)
+    oa, targets, observations, old_oa_order = _recovery_oa(run, state, previous, files, saved_rows, written)
     projections = {}
     for stem, group in files.items():
         for index, observed in enumerate(group):
@@ -3542,22 +3606,23 @@ def _finalize_recovery(run, state, project, who, reason, confirmed):
             enriched = dict(observed, **(enrichment or {}))
             old = saved_rows[stem][index] if index < len(saved_rows[stem]) else None
             if not terminal and old is not None and _page_digest(old) != _page_digest(enriched):
-                if old_oa_order and enrichment or _page_digest(old) != _page_digest(observed):
+                if pending or old_oa_order and enrichment or _page_digest(old) != _page_digest(observed):
                     raise ValueError(f"{stem}: retained record disagrees with the scoped observation")
             if old is None and old_oa_order and enrichment:
                 raise ValueError(f"{stem}: missing record for legacy OA summary")
             observed.update(enrichment or {})
         if terminal:
             projections[f"runs/{run.name}/records/{stem}.json"] = group, saved_rows[stem]
-    unique = _unique_records(rows, run, started, project, legacy_bibliography="bibliography_version" not in state)
-    if terminal or (run / "all_records.json").exists():
-        combined = run / "all_records.json"
-        saved_combined = _recovery_json(combined, list)
+    original = None
+    combined = run / "all_records.json"
+    if written or combined.exists():
+        original = _recovery_json(combined, list)
         if terminal:
-            projections[f"runs/{run.name}/all_records.json"] = unique, saved_combined
-            _verify_posthoc_oa(run, projections)
-        elif _page_digest(saved_combined) != _page_digest(unique):
-            raise ValueError("combined records disagree with archived occurrences")
+            target = f"runs/{run.name}/all_records.json"
+            projections[target] = None, original
+            original = _verify_posthoc_oa(run, projections, target)
+    projection_state = dict(state, combined_projection=pending["profile"]) if pending else state
+    unique, profile = _recovery_projection(rows, run, started, project, projection_state, original)
     manifest = {stem + ".json": len(group) for stem, group in files.items()}
     if previous.get("status") == "complete" and (any(errors.values()) or oa and oa.get("unresolved")):
         raise ValueError("completed metadata disagrees with failed call evidence")
@@ -3570,11 +3635,18 @@ def _finalize_recovery(run, state, project, who, reason, confirmed):
         return  # Validated final derivatives are immutable; the caller can now publish history.
     now = datetime.now(timezone.utc).isoformat()
     receipt = previous.get("recovery") or {"who": who, "reason": reason, "at": now, "confirmed_stopped": confirmed}
-    final = {k: v for k, v in state.items() if k != "inputs"}
+    final = {k: v for k, v in state.items() if k not in ("inputs", "recovery_projection")}
+    bind_recovery = "combined_projection" not in state
+    if bind_recovery:
+        receipt = dict(receipt, combined_projection=profile)
+        final["combined_projection"] = profile
     if previous and previous.get("status") not in ("partial", "complete"):
         raise ValueError("invalid finalization status")
     final.update(status=previous.get("status", "partial"), finished=previous.get("finished", receipt["at"]),
                  recovery=receipt)
+    if meta_written:
+        atomic_json(run / "state.json", final)
+        return
     meta = dict(previous, **final)
     meta.update(stamp=run.name[:15], started=started, recorded_at=state["started"],
                 interrupted=previous.get("interrupted", True),
@@ -3597,7 +3669,13 @@ def _finalize_recovery(run, state, project, who, reason, confirmed):
     if not (run / "run.log").exists():
         (run / "run.log").write_text("Offline recovery after interruption. See meta.json and errors.json.\n",
                                      encoding="utf-8")
-    atomic_json(run / "meta.json", meta)
+    if bind_recovery:
+        # Both supported atomic_json writers use UTF-8 and native text newlines.
+        encoded = json.dumps(meta, ensure_ascii=False, indent=2).replace("\n", os.linesep).encode("utf-8")
+        intent = {"version": 1, "profile": profile, "before": meta_digest,
+                  "after": hashlib.sha256(encoded).hexdigest()}
+        atomic_json(run / "state.json", dict(state, recovery_projection=intent))
+    atomic_json(meta_path, meta)
     atomic_json(run / "state.json", final)
 
 
@@ -3923,6 +4001,7 @@ def _run_search(run, args, backends, definitions, queries, search_id, t_start, s
         state["retry_of"] = args.retry_of
     source = _source_identity()
     state.update(source, version=VERSION, writer_protocol=1, bibliography_version=2, last_started=None,
+                 combined_projection=_PROJECT_PROJECTION if _project else _STANDALONE_PROJECTION,
                  query_file=query_file_label(), timeout=args.timeout,
                  effective_limits={b: _effective_limit(definitions[b], want) for b in backends},
                  pdf_blocks=list(args.pdf_blocks or args.blocks) if args.pdfs else [],

@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import subprocess
+from xml.etree import ElementTree
 import sys
 import tempfile
 import unittest
@@ -63,6 +65,36 @@ class DoiVerificationTests(unittest.TestCase):
         if "filter" in q:
             return {"message": {"total-results": 0, "items": [], "next-cursor": "empty"}}
         return {"message": work()}
+
+    def test_verification_summary_masks_configured_secret_with_markdown_punctuation(self):
+        token = "synthetic*observation"
+        row = {"title": "Study " + token, "authors": ["Author"], "year": "2025"}
+        self.file.write_text(json.dumps([row]))
+        member = project.ingest(self.out, [self.file])["import_id"]
+        with patch.dict(os.environ, OPENALEX_API_KEY=token):
+            result, calls = self.verify(self.complete, member_ids=[member])
+        self.assertEqual(calls, [])
+        folder = self.out / "verification" / result["id"]
+        summary = (folder / "report.md").read_text(encoding="utf-8")
+        self.assertNotIn("synthetic", summary)
+        self.assertIn("redacted", summary)
+
+    @unittest.skipUnless(shutil.which("pandoc"), "optional GFM consumer")
+    def test_missing_doi_summary_cells_preserve_literal_record_key(self):
+        row = {"title": "Methods A | B `test` <i>tag</i>", "authors": ["Author"], "year": "2025"}
+        self.file.write_text(json.dumps([row]))
+        member = project.ingest(self.out, [self.file])["import_id"]
+        result, calls = self.verify(self.complete, member_ids=[member])
+        self.assertEqual(calls, [])
+        folder = self.out / "verification" / result["id"]
+        saved, = json.loads((folder / "artifact.json").read_bytes())["records"]
+        self.assertEqual(saved["key"], project.rec_key(row))
+        rendered = subprocess.run(["pandoc", "-f", "gfm", "-t", "html", "--wrap=none", str(folder / "report.md")],
+                                  text=True, check=True, capture_output=True)
+        body = ElementTree.fromstring("<root>" + rendered.stdout + "</root>").find(".//tbody")
+        cells = body.findall("./tr/td")
+        self.assertEqual(["".join(c.itertext()) for c in cells], [saved["key"], "", "missing_doi", "unknown"])
+        self.assertFalse(any(list(c) for c in cells))
 
     def test_complete_observations_keep_sources_and_authoritative_data_unchanged(self):
         before = {p: p.read_bytes() for p in (self.out / "manual").rglob("*") if p.is_file()}

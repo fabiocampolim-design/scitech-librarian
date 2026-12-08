@@ -332,10 +332,14 @@ def verify(outdir, backends, *, member_ids=None, keys=None, limit=25, find_candi
     artifact.update(finished=_now(), status="complete" if all(r["status"] == "observed" for r in artifact["records"]) else "partial")
     _save(outdir, folder, artifact, secrets, budget)
     lines = ["# DOI verification observations", "", "| Record | DOI | Status | Publication-status observation |", "|---|---|---|---|"]
-    lines.extend(f"| {r['key']} | {r['doi']} | {r['status']} | {r['publication_status']} |" for r in artifact["records"])
+    from render import _md_text
+    public = lib._safe_response(artifact, secrets, prose=True)
+    for row in public["records"]:
+        cells = (_md_text(row[field]) for field in ("key", "doi", "status", "publication_status"))
+        lines.append("| " + " | ".join(cells) + " |")
     lines += ["", "These are dated provider observations. No notice observed does not establish that no correction or retraction exists."]
     (folder / "report.md").write_text(lib._redact("\n".join(lines) + "\n", secrets), encoding="utf-8")
     audit.operation(outdir, "doi_verification", "verification/" + ident, None,
                     {"status": artifact["status"], "records": len(artifact["records"])}, artifact["who"], artifact["reason"],
                     evidence={"artifact": f"verification/{ident}/artifact.json"})
-    return lib._safe_response(artifact, secrets, prose=True)
+    return public

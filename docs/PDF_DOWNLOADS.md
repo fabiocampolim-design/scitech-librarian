@@ -30,7 +30,8 @@ HTTP(S) redirects are recorded and limited to ten hops. Redirect bodies are
 closed without buffering, and each hop starts with only the downloader's headers.
 Embedded URL credentials and masked links are rejected, and provider API keys are
 not sent to PDF hosts. URL queries and fragments are masked or removed in download
-manifests, audit checkpoints and console output. Staged files are created with
+manifests, audit checkpoints and console output. The download command applies the same masking
+to actor and reason text in its invocation log, transfer events and completion event. Staged files are created with
 owner-only permissions on platforms that enforce POSIX file modes.
 
 The download check requires a PDF header, final `startxref` and `%%EOF`, a plausible
@@ -75,6 +76,8 @@ response files never become cache hits; on a scoped retry they are preserved in
 `pdfs/corrupt/`. Prepared files outside the selected scope remain untouched.
 Retry selection and transfer options cannot be mixed with a new scope;
 start a new command when changing that scope.
+
+When a reviewer confirms that previously distinct records are duplicates, one retry target may cover several pending parent records. Each target's `parent_records` lists the one-based record numbers in the immediately preceding manifest and the corresponding portable `pdf-record:` references. The summary gives both `pending_parent_records` and the number of distinct `retry_targets`. The original selection and cap remain available across successive retries.
 
 A saved positive transfer needs a durable transfer receipt. A failure to publish it leaves the invocation incomplete and retryable. `status` reports the original selection and the retry targets separately. Damaged unrelated manifests are diagnosed. Unknown OA coverage, including a dated Unpaywall 404, stays distinct from a closed-access observation.
 

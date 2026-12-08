@@ -741,13 +741,17 @@ def _counts(state):
     counts.update(selected=len(state["records"]), skipped=len(state["skipped"]), not_selected=state["not_selected"])
     if "original_selection" in state:
         counts.update(original_selection=state["original_selection"], retry_targets=state["retry_targets"])
+        if "pending_parent_records" in state:
+            counts["pending_parent_records"] = state["pending_parent_records"]
     return counts
 
 
 def _save(outdir, folder, state, known_urls=(), budget=None):
     state["summary"] = _counts(state)
-    audit.progress_write(outdir, folder / "state.json", _sanitized(state, known_urls),
-                         "pdf_download_checkpoint", state["who"], state["reason"], budget=budget)
+    public = _sanitized(state, known_urls)
+    audit.progress_write(outdir, folder / "state.json", public,
+                         "pdf_download_checkpoint", public["who"], public["reason"], budget=budget)
+    return public
 
 
 def _publication_key(row):
@@ -779,9 +783,12 @@ def _run(outdir, selection, members, *, limit, timeout, max_bytes, allow_local_n
              "skipped": [{**_publication_key(r), "reason": r["skip"]} for r in skipped],
              "not_selected": len(eligible) - len(selected), "records": [], "source": lib._source_identity()}
     if original_selection is not None:
-        state.update(original_selection=original_selection, retry_targets=len(selected))
+        state.update(original_selection=original_selection, retry_targets=len(selected),
+                     pending_parent_records=sum(len(row["parent_records"]) for row in selected))
     for row in selected:
         identity = _publication_key(row)
+        if retry_of:
+            identity["parent_records"] = row["parent_records"]
         if row.get("_private_aliases"):
             identity["_private_aliases"] = row["_private_aliases"]
         state["records"].append({**identity, "title": row["title"], "members": row["members"],
@@ -816,9 +823,9 @@ def _run(outdir, selection, members, *, limit, timeout, max_bytes, allow_local_n
                 receipt = {"key": entry["key"], "file": file, "observation": observation}
                 if "key_encoding" in entry:
                     receipt["key_encoding"] = entry["key_encoding"]
-                audit.versioned_write(outdir, _path(outdir, relative + ".json"),
-                                      _sanitized(receipt, known_urls),
-                                      "pdf_transfer", state["who"], state["reason"])
+                public = _sanitized({"receipt": receipt, "who": state["who"], "reason": state["reason"]}, known_urls)
+                audit.versioned_write(outdir, _path(outdir, relative + ".json"), public["receipt"],
+                                      "pdf_transfer", public["who"], public["reason"])
                 attempt.update(observation)
                 entry.update(status="prepared", file=file)
             try:
@@ -844,11 +851,11 @@ def _run(outdir, selection, members, *, limit, timeout, max_bytes, allow_local_n
             _save(outdir, folder, state, known_urls, budget)
     finished = all(r["status"] in ("cached", "downloaded") for r in state["records"])
     state.update(status="complete" if finished else "partial", finished=_now())
-    _save(outdir, folder, state, known_urls, budget)
+    public = _save(outdir, folder, state, known_urls, budget)
     audit.operation(outdir, "pdf_download", f"pdfs/downloads/{ident}", None,
-                    {"status": state["status"], **state["summary"]}, state["who"], state["reason"],
+                    {"status": public["status"], **public["summary"]}, public["who"], public["reason"],
                     evidence={"manifest": f"pdfs/downloads/{ident}/state.json", "retry_of": retry_of})
-    return _sanitized(state, known_urls)
+    return public
 
 
 def _validate_options(limit, timeout, max_bytes):
@@ -908,7 +915,8 @@ def retry(outdir, run_id, *, who=None, reason=None):
         except (ValueError, OSError) as error:
             raise ValueError(f"Cannot retry {run_id}: original selection unavailable ({error}). "
                              "Inspect the manifest or start a new download with an explicit scope.") from error
-        targets = [r for r in previous["records"] if r["status"] not in ("cached", "downloaded") or not _verified(outdir, r)]
+        targets = [(index, r) for index, r in enumerate(previous["records"], 1)
+                   if r["status"] not in ("cached", "downloaded") or not _verified(outdir, r)]
         guard_sources(outdir)
         available = project.members(outdir)
         index = project._archive_index(outdir, project.load_project(outdir))
@@ -921,11 +929,15 @@ def retry(outdir, run_id, *, who=None, reason=None):
             for alias in row["aliases"]:
                 scope.setdefault(_sha(alias), set()).add(row["key"])
         selection = {}
-        for entry in targets:
+        for index, entry in targets:
             matches = scope.get(_record_digest(entry), set())
             if len(matches) > 1:
                 raise ValueError("ambiguous record reference in original PDF retry scope")
             row = current[next(iter(matches))] if matches else None
+            if row is not None:
+                # Several failed parents can now refer to a single reviewed duplicate.
+                # Carry forward the union of all preceding privacy restrictions.
+                row = selection.get(_record_digest(row), row)
             unavailable = "original record or positive OA evidence is no longer available in the selected members"
             if row is None:
                 # An unavailable source cannot establish which title/key text
@@ -940,7 +952,9 @@ def retry(outdir, run_id, *, who=None, reason=None):
                 row = _retry_projection(row, entry, previous.get("pdf_reference_version") == 1)
                 if row["skip"]:
                     row.update(skip="", raw_urls=[], unavailable=unavailable)
-            selection[_record_digest(row)] = row
+            parents = list(row.get("parent_records", []))
+            parents.append({"number": index, "reference": "pdf-record:" + _record_digest(entry)})
+            selection[_record_digest(row)] = dict(row, parent_records=parents)
         diagnostics = []
         original = _original_selection(outdir, previous, diagnostics)
         limit = original["limit"] if original["limit"] is not None else previous["limit"]
@@ -968,4 +982,9 @@ def status_lines(outdir):
         lines.append(f"PDF download {state['id']}: {state['status']}; {counts['downloaded']} downloaded, "
                      f"{counts['cached']} cached, {counts['failed']} failed, "
                      f"{counts['pending'] + counts['prepared']} unfinished")
+        if "original_selection" in counts:
+            pending = counts.get("pending_parent_records", "unknown")
+            original = counts["original_selection"]
+            lines.append(f"  Originally selected: {original['selected']}. Retry: {pending} pending parent records, "
+                         f"{counts['retry_targets']} distinct retry targets.")
     return lines

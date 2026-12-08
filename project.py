@@ -117,16 +117,22 @@ def pdf_reference(key):
 def _pdf_log_command(argv):
     # Preserve the options and their order, including repeated/abbreviated
     # --keys options, without copying a title-based key into the invocation log.
-    result, keys = [], False
+    result, placeholder = [], ""
     # The download worker records equivalent references after resolving every
     # operand in the selected members. Unverified spellings can contain titles.
     for argument in argv:
         if argument.startswith("-"):
             option, equals, _ = argument.partition("=")
-            keys = option in ("--k", "--ke", "--key", "--keys")
-            result.append(option + equals + "[PDF selector]" if keys and equals else argument)
+            placeholder = ""
+            if option in ("--k", "--ke", "--key", "--keys"):
+                placeholder = "[PDF selector]"
+            elif option in ("--w", "--wh", "--who", "--rea", "--reas", "--reaso", "--reason"):
+                placeholder = "[see PDF attribution]"
+            result.append(option + equals + placeholder if placeholder and equals else argument)
         else:
-            result.append("[PDF selector]" if keys else argument)
+            result.append(placeholder or argument)
+            if placeholder == "[see PDF attribution]":
+                placeholder = ""
     return result
 
 
@@ -2547,6 +2553,7 @@ def _dispatch(args, outdir: Path, log: logging.Logger, *, editing=False) -> int:
                                           max_bytes=pdf_downloads.MAX_BYTES if args.max_bytes is None else args.max_bytes,
                                           allow_local_network=bool(args.allow_local_network),
                                           who=who, reason=reason)
+        log.debug("PDF attribution: %s / %s", state.get("who"), state.get("reason"))
         for diagnostic in state.get("diagnostics", []):
             log.warning("%s", diagnostic)
         counts = state["summary"]
@@ -2555,8 +2562,8 @@ def _dispatch(args, outdir: Path, log: logging.Logger, *, editing=False) -> int:
                  counts["skipped"], counts["not_selected"])
         if "original_selection" in counts:
             original = counts["original_selection"]
-            log.info("Retry targets: %d. Original PDF download %s: cap %s, selected %s, beyond cap %s.",
-                     counts["retry_targets"], original["id"] or "unknown",
+            log.info("Retry targets: %d from %s pending parent records. Original PDF download %s: cap %s, selected %s, beyond cap %s.",
+                     counts["retry_targets"], counts.get("pending_parent_records", "unknown"), original["id"] or "unknown",
                      *("unknown" if original[k] is None else original[k] for k in ("limit", "selected", "not_selected")))
         return int(state["status"] != "complete")
     elif args.cmd in ("exclude", "include"):

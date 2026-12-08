@@ -45,6 +45,55 @@ class ReportPopulationTests(unittest.TestCase):
     def flow(self, d):
         return report.prisma_numbers(d, report.stats(d))
 
+    def test_probe_with_other_route_and_independent_database_decisions(self):
+        probe = self.archive("", hits=25, meta={"counts_only": True}, junk=False)
+        self.manual("c", "citation")
+
+        def decide(*args):
+            result = self.cli(project, *args, "--who", "Reader", "--reason", "Read the report")
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        decide("screen", "10.1234/c", "fulltext", "include")
+        decide("link-study", "Study", "10.1234/c")
+        for acquired in (0, 1):
+            if acquired:
+                self.archive("d", stamp="20260501T100000", hits=1, junk=False)
+                decide("screen", "10.1234/d", "title", "exclude")
+            with self.subTest(acquired=acquired):
+                flow = self.flow(report.load_project(self.root))
+                self.assertEqual((flow["db_acquired"], flow["other_assessed"]), (acquired, 1))
+                for field in ("to_screen", "screened", "reports_included", "studies_included"):
+                    self.assertIsNone(flow[field], field)
+        project.write_json(probe / "counts.json", {"A": {"ads": 0}})
+        flow = self.flow(report.load_project(self.root))
+        self.assertEqual([flow[k] for k in ("to_screen", "screened", "reports_included", "studies_included")], [1, 1, 1, 1])
+
+    def test_zero_included_reports_withholds_positive_studies_from_form_and_aggregate(self):
+        run = self.archive("a", hits=1, junk=False)
+        form = {"reports_assessed": 1, "reports_included": 0, "studies_included": 2}
+        path = run / "prisma.json"
+        project.write_json(path, form)
+        original = path.read_bytes()
+        for field, count in form.items():
+            result = self.cli(project, "aggregate", field, str(count), "--who", "Reader", "--reason", "Checked reports")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        project_form = self.root / "screening.json"
+        project.write_json(project_form, dict(form, reports_included=1, members=["runs/" + run.name]))
+        project_original = project_form.read_bytes()
+        result = self.cli(project, "reconcile", "reports_included", "--use", "aggregate",
+                          "--who", "Reader", "--reason", "Checked the aggregate against the review log")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for data in (report.load_run(run), report.load_project(self.root)):
+            with self.subTest(project=bool(data["project"])):
+                before = set(self.root.glob("audit/reports/*/snapshot.json"))
+                report.write_reports(d=data, formats=["txt"], quiet=True)
+                receipt, = set(self.root.glob("audit/reports/*/snapshot.json")) - before
+                frozen = json.loads(receipt.read_bytes())
+                self.assertEqual((frozen["flow"]["reports_included"], frozen["flow"]["studies_included"]), (0, None))
+                self.assertIn("studies_included", " ".join(report.diagnostics(data)))
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(project_form.read_bytes(), project_original)
+
     def test_filtered_flow_and_receipt_keep_acquisition_and_scoped_form(self):
         run = self.archive()
         project.write_json(run / "prisma.json", {"records_screened": 4, "records_excluded": 3})
@@ -653,13 +702,18 @@ class ReportPopulationTests(unittest.TestCase):
             self.assertEqual(items["12"], f"2 selected run archive(s). Settings unverified for {damaged.name}.")
         self.assertEqual((stats["identified"], stats["retrieved"]), ({"crossref": 7}, {"crossref": 1}))
         self.assertEqual([r["doi"] for r in data["unique"]], ["10.1234/1"])
-        self.assertEqual((stats["n_identified"], stats["n_retrieved"], stats["n_unique"]), (None, None, None))
+        fields = ("n_identified", "n_retrieved", "n_unique", "db_acquired", "db_unique", "n_junk")
+        expected = (7, 1, 1, 1, 1, 0) if certified else (None,) * len(fields)
+        self.assertEqual(tuple(stats[field] for field in fields), expected)
         receipts = self.root / "audit/reports"
         previous = set(receipts.glob("*/snapshot.json"))
         report.write_reports(d=data, formats=["txt"], quiet=True)
         receipt, = set(receipts.glob("*/snapshot.json")) - previous
         snapshot = json.loads(receipt.read_text())
         inputs = json.loads((self.root / "audit/blobs" / snapshot["inputs_sha256"]).read_text())
+        flow = snapshot["flow"]
+        self.assertEqual(tuple(flow[k] for k in ("identified", "retrieved", "all_unique", "db_acquired",
+                                                 "db_unique", "automation_removed")), expected)
         scope = inputs["acquisitions"]["runs/" + damaged.name]["archived_call_scope"]
         self.assertEqual(scope, [["B", "ads"]] if certified else None)
         self.assertEqual((damaged / "meta.json").read_bytes(), b"[")

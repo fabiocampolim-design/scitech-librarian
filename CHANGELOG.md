@@ -10,6 +10,8 @@ All notable changes to scitech-librarian. Dates are release dates.
 - Keep explicit manual WoS search IDs with each RIS batch. Use `ingest --search-id ID` when multiple sessions are possible. Guided exports retain the editions, query and observed dates when supplied.
 - Add a repeatable `--credential-host ENV=ORIGIN` grant for a custom endpoint or credential. PDF downloads default to public addresses. An initial `--allow-local-network` opt-in carries through a retry.
 - After a regular search stops, `--recover-run RUN_ID` validates saved evidence offline. Legacy running archives need an attributed stopped-worker confirmation. Dates retain their recorded time zone when known. Unknown older offsets remain visible.
+- New archives identify how the writer merged retrieved records. Recovery of a project-merged bibliography requires the compatible project companions. Recovery checks older unmarked bibliographies against the supported historical results before publishing.
+- PDF retry manifests list the parent record numbers and portable PDF references for each current target. After a duplicate confirmation, several pending parent records can share one transfer.
 - Acquisition totals retain the selected members, blocks and providers when filtering the bibliography. Screening requires observed evidence. A report receipt can include a UTF-8 companion for a PDF and now records the current renderer separately from the acquisition.
 - Review corrections across identity groups preserve all superseded decisions. Read those projects with this release or later. Interchange preserves source-supported identifiers and names. PDF and DOI progress may refer to immutable recipes as well as full blobs. Keep the entire audit directory when moving a project.
 

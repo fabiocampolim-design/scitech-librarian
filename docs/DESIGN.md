@@ -17,6 +17,10 @@ Each automated run exclusively reserves a directory named with its local start t
 
 Librarian publishes counts after saving the run evidence. A project-local OS lock serializes writers while a temporary CSV replaces the history file atomically. Retrying publication reads the saved archive. Comparison requires a strictly earlier start and comparable counts. [Approved archive design](superpowers/specs/2026-11-30-run-archive-identity-design.md)
 
+The acquisition writer records `combined_projection` in `state.json` and the final `meta.json`. The value `standalone-v1` identifies the lone script’s merge and `project-merge-v1` identifies the merge provided by the project companions. To recover a project-merged archive on another machine, supply compatible copies of `project.py` and its companions. For an older archive without this field, recovery checks the saved combined records against exact historical merge results and verifies any subsequent OA changes.
+
+When recovery publishes an unfinished, unmarked archive, `recovery.combined_projection` identifies the merge selected for that publication. The original writer’s choice can remain unknown. During finalization, a running-state checkpoint binds the selected merge to the previous metadata checksum (or its absence) and the intended new checksum. An interrupted recovery rechecks the evidence before completing the transition.
+
 Each manual import gets its own directory and manifest. The manifest records a stable action ID, the source label and hashes of the archived inputs. Linking two imports to the same search lets an exact repeat count once toward retrieval. An independent search can legitimately return the same file.
 
 A project update looks up the earliest archived occurrence of each reference before applying report filters. The selected searches supply the retrieval totals. A record first found before the period can be retrieved again during the period.
@@ -24,6 +28,8 @@ A project update looks up the earliest archived occurrence of each reference bef
 ## Dependencies and boundaries
 
 Python 3.9+ and its standard library provide the runtime. Optional PDF tools and platform-specific clipboard commands support rendering and manual searches. External requests go through the configured APIs. Review custom backend endpoints before using credentials with them. Data redistribution depends on the source. [Dependency and licence inventory](THIRD_PARTY.md) · [Platform notes](platforms.md)
+
+A three-file installation of `report.py`, `render.py` and `i18n.py` reads saved automatic runs. Adding transient records with `--records FILE ...` requires `project.py` and its import companions. The reporter checks for the reader before publishing output.
 
 Explicit retries preserve a parent attempt ID and the original search ID. Project reports match retrievals within one search, block and provider using provider work IDs or corroborating bibliographic evidence. Contradictory reported hit counts stay visible and unresolved.
 

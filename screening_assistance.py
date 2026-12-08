@@ -126,7 +126,6 @@ def _collect(outdir, member_ids):
     mapping = d["review_mapping"]
     decisions = review._decisions(p, mapping, d["retry_aliases"])
     aliases, sources = defaultdict(set), defaultdict(set)
-    kinds = {m["id"]: ("manual/" if m["kind"] == "manual" else "runs/") for m in d["members"]}
     for rows in d["raw"].values():
         for row in rows:
             original = project.rec_key(row)
@@ -135,7 +134,8 @@ def _collect(outdir, member_ids):
             aliases[canonical].update((base, canonical))
             if original not in d["ambiguous_retry_keys"]:
                 aliases[canonical].add(original)
-            sources[canonical].add(kinds[row["member"]] + row["member"])
+            kind, ident = report._occurrence_member(row)
+            sources[canonical].add(project.member_ref({"kind": kind, "id": ident}))
     for alias, canonical in mapping.items():
         if canonical in aliases:
             aliases[canonical].add(alias)

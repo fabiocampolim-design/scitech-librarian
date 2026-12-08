@@ -6,6 +6,7 @@ from http.client import IncompleteRead
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import os
 import json
 from pathlib import Path
 import shutil
@@ -173,6 +174,76 @@ class PdfDownloadTests(unittest.TestCase):
             self.assertEqual(state["summary"]["failed"], 1)
             self.assertIn("limit", state["records"][0]["attempts"][0]["error"])
             self.assertFalse(list((self.out / "pdfs/files").glob("*.pdf")))
+
+    def test_attribution_is_masked_in_every_pdf_event_and_cli_log(self):
+        member = self.add(record())
+        original = self.out / "manual" / member["import_id"] / "records.json"
+        before = original.read_bytes()
+        url = "https://paper.example/test?resource=private-marker#secret-fragment"
+        actor = "Reader"
+        reason = "Consult copy " + url
+        with patch.object(pdf_downloads, "_open", return_value=Response()):
+            state = pdf_downloads.download(self.out, who=actor, reason=reason)
+        for args, environment in ((["--who", actor + " at " + url, "--reason=" + reason], {}),
+                                  ([], {"LIBRARIAN_ACTOR": actor, "LIBRARIAN_REASON": reason})):
+            result = subprocess.run([sys.executable, "-I", str(ROOT / "project.py"), "download-pdfs",
+                                     "--outdir", str(self.out), *args], env=dict(os.environ, **environment),
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        history = project.history_entries(self.out, project.load_project(self.out), {})
+        events = [e for e in history if e["action"] in {"pdf_download_checkpoint", "pdf_download", "pdf_transfer"}]
+        self.assertEqual({e["action"] for e in events}, {"pdf_download_checkpoint", "pdf_download", "pdf_transfer"})
+        self.assertIn(actor, {e["who"] for e in events})
+        self.assertTrue(any(e["who"].startswith(actor + " at https://") for e in events))
+        for event in events:
+            self.assertTrue(event["who"].startswith(actor))
+            self.assertTrue(event["reason"].startswith("Consult copy https://paper.example/test?"))
+        evidence = [json.dumps(events), json.dumps(state)]
+        logs = [p.read_text(encoding="utf-8") for p in (self.out / "logs").glob("project_*.log")]
+        self.assertTrue(any("Consult copy https://" in log for log in logs))
+        evidence.extend(logs)
+        for content in evidence:
+            for private in ("private-marker", "secret-fragment"):
+                self.assertNotIn(private, content)
+        self.assertEqual(original.read_bytes(), before)
+
+    def test_merged_retry_preserves_first_parents_prior_title_privacy(self):
+        capability = "fixture-previous-link-value"
+        first = dict(record("10.5555/a"), title="Study " + capability)
+        protected = self.add(dict(first, oa_pdf="https://example.invalid/doc?access=" + capability))
+        self.add(first, record("10.5555/b"))
+        failed, _ = self.run_download(lambda *a, **k: (_ for _ in ()).throw(OSError("unavailable")))
+        parent = self.out / "pdfs/downloads" / failed["id"] / "state.json"
+        before = parent.read_bytes()
+        for args in (["exclude", "manual/" + protected["import_id"]], ["confirm-duplicate", "10.5555/a", "10.5555/b"]):
+            result = subprocess.run([sys.executable, "-I", str(ROOT / "project.py"), *args, "--outdir", str(self.out),
+                                     "--who", "Reader", "--reason", "Checked publication identity"],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        with patch.object(pdf_downloads, "_open", return_value=Response()) as opened:
+            state = pdf_downloads.retry(self.out, failed["id"])
+        self.assertEqual(opened.call_count, 1)
+        self.assertNotIn(capability, json.dumps(state))
+        self.assertEqual(state["records"][0]["title"], "[see archived record]")
+        self.assertEqual(parent.read_bytes(), before)
+
+    def test_retry_maps_pending_parent_keys_to_one_confirmed_record(self):
+        self.add(record(), record("10.5555/alias"))
+        failed, _ = self.run_download(lambda *a, **k: (_ for _ in ()).throw(OSError("unavailable")))
+        result = subprocess.run([sys.executable, str(ROOT / "project.py"), "confirm-duplicate", "10.5555/one",
+                                 "10.5555/alias", "--outdir", str(self.out), "--who", "Reader",
+                                 "--reason", "Checked both publications"], text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with patch.object(pdf_downloads, "_open", return_value=Response()) as opened:
+            retry = pdf_downloads.retry(self.out, failed["id"])
+        self.assertEqual(opened.call_count, 1)
+        saved = json.loads((self.out / "pdfs/downloads" / retry["id"] / "state.json").read_bytes())
+        self.assertEqual(saved["summary"].get("pending_parent_records"), 2)
+        self.assertEqual(saved["summary"]["retry_targets"], 1)
+        self.assertIn("2 pending parent records, 1 distinct retry target", project.status(self.out))
+        entry, = saved["records"]
+        self.assertEqual(entry["parent_records"], [{"number": i, "reference": project.pdf_reference(r["key"])}
+                                                   for i, r in enumerate(failed["records"], 1)])
 
     def test_failed_download_retries_only_failed_records_with_attribution(self):
         self.add(record(), record("10.5555/two"))

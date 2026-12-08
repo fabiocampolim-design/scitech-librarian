@@ -4,6 +4,7 @@ import io
 import json
 import os
 import sys
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -281,6 +282,15 @@ class EnrichmentCorrections(unittest.TestCase):
             output = journals.journal_list(self.out, "custom")
             self.assertIn("1 journals without custom", output)
             self.assertNotIn("Alpha", output)
+        records = self.root / "venues.json"
+        project.write_json(records, [{"title": name, "journal": name} for name in ("Alpha", "Beta")])
+        project.ingest(self.out, [records])
+        result = subprocess.run([sys.executable, "-I", journals.__file__, "list", "--missing", "custom",
+                                 "--outdir", str(self.out)], text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 journals without custom", result.stdout)
+        self.assertIn("Beta", result.stdout)
+        self.assertNotIn("Alpha", result.stdout)
         for args in (("show", "--metric", "custmo"), ("list", "--missing", "custmo")):
             code, msg = self.cli(journals.main, *args)
             self.assertNotEqual(code, 0)

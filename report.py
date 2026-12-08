@@ -342,6 +342,8 @@ def _screening_evidence(d, s=None):
             include_limits.append(None if limit is None else limit - sum((usable.get(reasons) or {}).values()))
     if all(v is not None for v in include_limits):
         bound("reports_included", "eligible after full-text exclusions", sum(include_limits))
+    if usable.get("reports_included") == 0 or (all(v is not None for v in include_limits) and sum(include_limits) == 0):
+        bound("studies_included", "zero included reports", 0)
     return usable, conflicts
 
 
@@ -350,7 +352,7 @@ def _history(outdir: Path, run=None) -> list | None:
     try:
         if not path.exists():
             return None
-        if hasattr(_lib, "read_history"):
+        if hasattr(_lib, "read_history") and (run is None or hasattr(_lib, "dated_history")):
             rows = _lib.read_history(path)
             return _lib.dated_history(run, rows) if run is not None else rows
         with path.open(encoding="utf-8", newline="") as f:
@@ -436,6 +438,13 @@ def _archived_replays(run, meta, records, junk):
     return set(), {}
 
 
+def _run_probes(meta, counts):
+    if not meta.get("counts_only"):
+        return set()
+    return {(block, backend) for block, calls in counts.items() for backend, value in calls.items()
+            if _int(value) != 0}
+
+
 def load_run(run: Path, *, with_context=True) -> dict:
     """Everything the report needs, read from one archived run directory.
     Runs made before meta.json existed still load; missing pieces degrade."""
@@ -466,7 +475,9 @@ def load_run(run: Path, *, with_context=True) -> dict:
     else:
         for f in sorted((run / "records").glob("*.json")):
             raw[f.stem] = _json(f, [])
-            for row in raw[f.stem]:
+            for index, row in enumerate(raw[f.stem]):
+                row.setdefault("member", run.name)
+                row.setdefault("occurrence_id", f"{run.name}/{f.stem}/{index}")
                 row.setdefault("block", f.stem.rsplit("_", 1)[0])
                 row.setdefault("backend", f.stem.rsplit("_", 1)[-1])
         if raw and not (run / "all_records.json").exists():
@@ -496,10 +507,8 @@ def load_run(run: Path, *, with_context=True) -> dict:
                 counts[n][b] = "ERR"
     for r in uniq:
         r.setdefault("found_by", [r.get("backend", "?")])
-    nonempty_or_unknown_probes = {(block, backend) for block, calls in counts.items() for backend, value in calls.items()
-                               if meta.get("counts_only") and _int(value) != 0}
     return {"run": run, "stamp": meta.get("run_id") or meta.get("stamp") or run.name, "meta": meta,
-            "nonempty_or_unknown_probes": nonempty_or_unknown_probes,
+            "nonempty_or_unknown_probes": _run_probes(meta, counts),
             "counts": counts, "errors": errors, "state": state.get("status"), "oa": _run_oa(run, meta), "queries": queries, "blocks": blocks,
             "block_names": block_names, "backends": backends,
             "unique": uniq, "raw": raw, "junk": junk, "prisma": prisma,
@@ -985,10 +994,20 @@ def _corroborated_run_scope(run):
     return [list(pair) for pair in stems.values()]
 
 
-def _missing_records(member, blocks=None, backends=None):
+def _scope_overlaps(member, blocks, backends, aliases):
+    if "archived_call_scope" not in member:
+        return True
+    if blocks == [] or (backends is not None and all(b.startswith("manual:") for b in backends)):
+        return False
+    scope = member["archived_call_scope"]
+    return scope is None or any((blocks is None or aliases.get(block, block) in blocks)
+                                and (backends is None or backend in backends) for block, backend in scope)
+
+
+def _missing_records(member, blocks=None, backends=None, aliases=None):
     damage = member.get("damage", {})
     if "manifest" in damage:
-        return True
+        return _scope_overlaps(member, blocks, backends, aliases or {})
     if "records" not in damage:
         return False
     if member["kind"] == "manual" and backends and _manual_backend(member) not in backends:
@@ -1575,8 +1594,11 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
         d["record_selection"] = (blocks, backends)
         if project:
             d["screening_members"] = None
-            d["incomplete_records"] = any(_missing_records(m, blocks, backends) or "junk" in m.get("damage", {})
-                                          for m in d["members"])
+            aliases = d["resolved_block_aliases"]
+            possible = [m for m in d["members"] if _scope_overlaps(m, blocks, backends, aliases)]
+            d["incomplete_records"] = any(_missing_records(m, blocks, backends, aliases) or "junk" in m.get("damage", {})
+                                          for m in possible)
+            d["incomplete_counts"] = any({"counts", "manifest"}.intersection(m.get("damage", {})) for m in possible)
             # Credit a linked export to its first matching import in this view.
             d["raw"] = {k: rows for k, rows in d["raw"].items()
                         if rows and _occurrence_member(rows[0])[0] != "manual"}
@@ -1588,8 +1610,7 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
         elif _project:
             d["unique"] = _project.merge(rows)
         else:
-            keys = {_key(r) for r in rows}
-            d["unique"] = [r for r in d["unique"] if _key(r) in keys]
+            d["unique"] = _standalone_unique(rows)
     if oa_only:
         d["oa_conflicts_excluded"] = [r.get("doi") or r.get("title") for r in d["unique"] if r.get("oa_conflict")]
     d["junk"] = [r for r in d["junk"] if selected_occurrence(r)]
@@ -1648,7 +1669,34 @@ def apply_filters(d: dict, backends=None, blocks=None, year_from=None, year_to=N
 def _key(r: dict):
     if _project:
         return r.get("_review_reference") or r.get("_retry_reference") or _project.rec_key(r)
-    return (r.get("doi") or "").lower() or r.get("occurrence_id") or id(r)
+    doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", (r.get("doi") or "").strip(), flags=re.I)
+    if doi:
+        return doi.casefold()
+    title = " ".join((r.get("title") or "").casefold().split())
+    year = str(r.get("year") or "").strip()
+    authors = r.get("authors") or []
+    if isinstance(authors, str):
+        authors = [authors]
+    byline = [" ".join(a.casefold().split()) for a in authors if a and a.strip()]
+    if title and re.fullmatch(r"\d{4}", year) and byline and not any("[redacted]" in v for v in [title, *byline]):
+        return "bibliography:" + json.dumps([title, year, byline], ensure_ascii=False)
+    return "occurrence:" + r["occurrence_id"] if r.get("occurrence_id") else ""
+
+
+def _standalone_unique(rows):
+    """Apply the lone acquisition writer's richest-citation ordering to selected occurrences."""
+    unique = {}
+    for row in sorted(rows, key=lambda r: r["cited_by"] if r.get("cited_by") is not None else -1, reverse=True):
+        key = _key(row)
+        if key not in unique:
+            unique[key] = dict(row, found_by=[], blocks=[])
+        selected = unique[key]
+        source, block = f"{row['backend']}@{row['member']}", row["block"]
+        if source not in selected["found_by"]:
+            selected["found_by"].append(source)
+        if block not in selected["blocks"]:
+            selected["blocks"].append(block)
+    return list(unique.values())
 
 
 def _occurrence_member(r):
@@ -1913,14 +1961,18 @@ def stats(d: dict) -> dict:
             "oa_checked": len(oa), "n_oa": n_oa, "capped": capped, "acquisitions": acquisitions}
     # The record and per-source lists describe verified evidence. A complete
     # population total requires evidence from every selected member of that route.
+    selected = d.get("record_selection", (None, None))
+    aliases = d.get("resolved_block_aliases", {})
     for m in d.get("members", []):
+        if not _scope_overlaps(m, *selected, aliases):
+            continue
         damage = m.get("damage", {})
         manifest = "manifest" in damage
         if "counts" in damage or manifest:
             result["n_identified"] = None
         if "junk" in damage or (manifest and m["kind"] == "run"):
             result["n_junk"] = result["n_retrieved"] = result["db_acquired"] = None
-        if not _missing_records(m, *d.get("record_selection", (None, None))):
+        if not _missing_records(m, *selected, aliases):
             continue
         for field in ("n_retrieved", "n_unique", "n_dupes", "cross_route", "other_only"):
             result[field] = None
@@ -1944,9 +1996,11 @@ def stats(d: dict) -> dict:
     result["db_unacquired"] = (hits - acquired if hits is not None and acquired is not None and hits >= acquired
                                and not (estimated or allocation_unknown or mismatch or d.get("visible_count_issues")
                                         or d.get("manual_surpluses") or any(_selected_retry_surpluses(d))) else None)
-    counts_only_without_records = acquired == 0 and any(
-        block in selected_blocks and backend in backends for block, backend in d["nonempty_or_unknown_probes"])
-    result["db_to_screen"] = None if counts_only_without_records else result["db_unique"]
+    probes = d.get("nonempty_or_unknown_probes")
+    if probes is None:
+        probes = _run_probes(d["meta"], counts)
+    unresolved_probe = any(block in selected_blocks and backend in backends for block, backend in probes)
+    result["db_to_screen"] = None if unresolved_probe else result["db_unique"]
     result["n_displayed"] = len(d["unique"])
     result["n_display_removed"] = n_unique - result["n_displayed"] if result["n_unique"] is not None else None
     result["display_missing"] = d.get("display_missing", {})
@@ -2336,9 +2390,13 @@ def _complete_total(provider_counts):
 
 def _comparison_history(d):
     if "_comparison_history" not in d:
-        d["_comparison_history"] = (_lib.comparable_history(Path(d["run"]), d["history"], d.get("queries", {}),
-                                                           (d.get("meta") or {}).get("exploratory"))
-                                    if _lib and d.get("run") and not d.get("project") else [])
+        d["_comparison_history"] = []
+        if _lib and d.get("run") and not d.get("project"):
+            if all(callable(getattr(_lib, name, None)) for name in ("comparable_history", "_history_before", "_history_order")):
+                d["_comparison_history"] = _lib.comparable_history(Path(d["run"]), d["history"], d.get("queries", {}),
+                                                                   (d.get("meta") or {}).get("exploratory"))
+            elif d.get("history"):
+                print("Historical drift comparison unavailable with this acquisition companion.", file=sys.stderr)
     return d["_comparison_history"]
 
 
@@ -2554,7 +2612,8 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
             if search_date:
                 label += " (" + _("searched on {date}", date=search_date) + ")"
             member = (m["kind"], m["id"])
-            missing = _missing_records(m, *d.get("record_selection", (None, None))) or "junk" in m.get("damage", {})
+            missing = (_missing_records(m, *d.get("record_selection", (None, None)), d.get("resolved_block_aliases"))
+                       or "junk" in m.get("damage", {}))
             retained = (_("Incomplete ({n} known)", n=_.num(retrieved_by_member[member]))
                         if missing else str(retrieved_by_member[member]))
             new_here = "--" if missing or history_damaged or member in uncertified else str(first[member])
@@ -2641,7 +2700,7 @@ def build(d: dict, level: str = "simple", top: int | None = None, sort: str = "c
                 cells.append(_.num(v) if v is not None else "-")
         retrieved, unique = _.num(s["retrieved_block"].get(n, 0)), _.num(uniq_block.get(n, 0))
         block_incomplete = d.get("incomplete_records") and any(
-            _missing_records(m, [n], backends) or "junk" in m.get("damage", {}) for m in d["members"])
+            _missing_records(m, [n], backends, d.get("resolved_block_aliases")) or "junk" in m.get("damage", {}) for m in d["members"])
         if block_incomplete:
             retrieved = _("Incomplete ({n} known)", n=retrieved)
             unique = _("Incomplete ({n} known)", n=unique)
@@ -3005,14 +3064,8 @@ def _manual_search_selected(d, member):
 def _uncertain_run_settings(d):
     blocks, backends = d.get("record_selection", (None, None))
     aliases = d.get("resolved_block_aliases", {})
-    if blocks == [] or (backends is not None and all(backend.startswith("manual:") for backend in backends)):
-        return
     for member in d.get("members", ()):
-        if "archived_call_scope" not in member:
-            continue
-        scope = member["archived_call_scope"]
-        if scope is None or any((blocks is None or aliases.get(block, block) in blocks)
-                                and (backends is None or backend in backends) for block, backend in scope):
+        if "archived_call_scope" in member and _scope_overlaps(member, blocks, backends, aliases):
             yield member["id"]
 
 
@@ -3379,7 +3432,7 @@ def _aware_clock(stamp):
 
 def _standalone_clock(run):
     # report.py can be installed with only its rendering companions.
-    if _lib:
+    if hasattr(_lib, "_history_source") and hasattr(_lib, "_wall_key"):
         key, pilot, retry = _lib._history_source(run)
         return key or _lib._wall_key(run.name), bool(key), pilot, retry
     key, pilot, retry = "", None, None
@@ -3414,6 +3467,8 @@ def _standalone_clock(run):
 
 
 def _dispatch(args, outdir, log, ap):
+    if args.records and _project is None:
+        raise ValueError("--records requires project.py and its import companions")
     if args.top is not None and args.top < 0:
         raise ValueError("--top must be nonnegative (0 means unlimited)")
     if args.replay:
@@ -3439,6 +3494,17 @@ def _dispatch(args, outdir, log, ap):
             else:
                 clocks = {}
                 for file in (outdir / "runs").glob("*/counts.json"):
+                    state_path = file.parent / "state.json"
+                    try:
+                        if state_path.exists():
+                            state = _json(state_path, {}, required=True)
+                            if state.get("status") == "running":
+                                continue
+                            if state.get("status") not in ("complete", "partial"):
+                                raise ValueError(f"{state_path}: invalid finalization status")
+                    except (ValueError, OSError) as error:
+                        print(f"Cannot establish finalization: {error}", file=sys.stderr)
+                        continue
                     key, _, _, parent = _standalone_clock(file.parent)
                     clocks[file.parent] = (key, parent)
                 orders = _tied_run_orders(clocks)

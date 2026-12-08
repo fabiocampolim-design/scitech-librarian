@@ -497,7 +497,7 @@ def _derived(stats, routes, events):
     if not touched:
         return {}, []
     facts, notes = {}, []
-    title_done = stats["db_unique"] is not None and all(title[k] in ("include", "exclude") for k in db)
+    title_done = stats["db_to_screen"] is not None and all(title[k] in ("include", "exclude") for k in db)
     title_ids = _event_ids(events, "screen-title", db)
     if db:
         if title_done:

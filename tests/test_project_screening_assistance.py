@@ -227,6 +227,21 @@ class ScreeningAssistanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "input population changed"):
             self.sample(size=1, seed=0, population="unmatched", suggestions_id=suggestion["id"])
 
+    def test_run_and_manual_with_same_basename_use_the_occurrences_own_namespace(self):
+        ident = self.add({"title": "Manual", "doi": "10.5555/manual"})
+        run = self.out / "runs" / ident
+        row = {"title": "Auto", "doi": "10.5555/run", "block": "A", "backend": "ads"}
+        for file, data in (("counts", {"A": {"ads": 1}}), ("records/A_ads", [row]), ("all_records", [row])):
+            project.write_json(run / (file + ".json"), data)
+        artifact = self.suggest()
+        saved = json.loads((self.out / "screening_assistance" / artifact["id"] / "artifact.json").read_bytes())
+        self.assertEqual({r["key"]: r["members"] for r in saved["records"]},
+                         {"10.5555/run": ["runs/" + ident], "10.5555/manual": ["manual/" + ident]})
+        fields = ("key", "aliases", "members", "title", "abstract")
+        inputs = {"members": sorted(["runs/" + ident, "manual/" + ident]),
+                  "records": [{k: row[k] for k in fields} for row in saved["records"]]}
+        self.assertEqual(saved["input_sha256"], hashlib.sha256(self.api()._encoded(inputs)).hexdigest())
+
     def test_duplicate_imports_use_richest_abstract_and_keep_both_member_references(self):
         first = self.add({"doi": "10.5555/a", "title": "Quantum paper"})
         second = self.add({"doi": "10.5555/A", "title": "Quantum paper", "abstract": "Lattice evidence"})
