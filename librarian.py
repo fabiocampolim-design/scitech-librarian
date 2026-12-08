@@ -55,7 +55,7 @@ from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
-VERSION = "3.6.1"
+VERSION = "3.7.0"
 
 
 def _report_lang(value: str) -> str:
@@ -2647,12 +2647,14 @@ def _verified_retry_lineage(runs_dir, parent_id, *, queries, definitions, settin
 def _source_identity() -> dict:
     """Fingerprint the installed runtime, including local edits and standalone copies."""
     source = {}
+    files = []
     digest = hashlib.sha256()
     try:
         for module in ("librarian", "project", "report", "render", "i18n", "journals", "wos_manual",
                        "librarian_audit", "review_decisions", "report_archive", "citation_search", "pdf_downloads",
                        "bibliography", "provider_contacts", "doi_verification", "screening_assistance"):
             path = Path(__file__) if module == "librarian" else HERE / (module + ".py")
+            files.append(path.name)
             if path.is_file():
                 digest.update(module.encode("ascii") + b"\0" + hashlib.sha256(path.read_bytes()).digest())
         source["source_sha256"] = digest.hexdigest()
@@ -2664,6 +2666,10 @@ def _source_identity() -> dict:
                                     capture_output=True, text=True, timeout=2)
             if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{40,64}", result.stdout.strip()):
                 source["source_revision"] = result.stdout.strip()
+                changes = subprocess.run(["git", "-C", str(HERE), "status", "--porcelain=v1",
+                                          "--untracked-files=all", "--", *files], capture_output=True, timeout=2)
+                if changes.returncode == 0:
+                    source["source_dirty"] = bool(changes.stdout.strip())
         except (OSError, subprocess.TimeoutExpired):
             pass
     return source

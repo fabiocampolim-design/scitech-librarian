@@ -86,6 +86,28 @@ class ReviewCorrections(unittest.TestCase):
         self.cli("screen", self.b, "title", "include")
         self.assertEqual(self.history()[-1]["supersedes"], revised["id"])
 
+    def test_contradictory_duplicate_path_identifies_the_rejection_and_its_confirmations(self):
+        self.add(("A", "B", "C"))
+        c = "10.5555/c"
+        self.cli("reject-duplicate", self.a, c)
+        rejection = self.history()[-1]
+        path = self.data / "project.json"
+        data = json.loads(path.read_bytes())
+        data["history"].pop()
+        project.write_json(path, data)
+        self.cli("confirm-duplicate", self.a, self.b)
+        self.cli("confirm-duplicate", self.b, c)
+        path = self.data / "project.json"
+        data = json.loads(path.read_bytes())
+        confirmations = data["history"][-2:]
+        data["history"] = [entry for entry in data["history"] if entry["action"] != "duplicate"]
+        data["history"].extend([*confirmations, rejection])
+        project.write_json(path, data)
+        for text in (self.cli("history", rc=2), self.draft()[1]):
+            for entry in [rejection, *confirmations]:
+                self.assertIn(entry["id"], text)
+            self.assertIn(f"history[{len(data['history']) - 1}]", text)
+
     def test_sparse_superseded_import_needs_confirmed_correspondence(self):
         f = self.root / "export.json"
         f.write_text('[{"title":"Announcement"}]')
@@ -96,7 +118,7 @@ class ReviewCorrections(unittest.TestCase):
         f.write_bytes(f.read_bytes() + b"\n")
         updated = project.ingest(self.data, [f], supersedes=source, who="Reader", reason="Verified export")["import_id"]
         for text in (project.status(self.data), self.draft()[1]):
-            self.assertIn("exclude " + source, text)
+            self.assertIn("exclude manual/" + source, text)
             self.assertIn(updated, text)
         self.cli("exclude", source)
         new = project.rec_key(report.load_project(self.data)["unique"][0])

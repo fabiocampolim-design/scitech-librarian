@@ -559,6 +559,18 @@ def _prose_uris(text):
         # Advance past the outer token before deciding whether it can be
         # linked. Even invalid references can contain an apparent inner URI.
         cursor = end
+        if scheme.group().lower() not in ("http:", "https:"):
+            # A close immediately followed by another URI (possibly wrapped
+            # in punctuation) may be part of the outer query. Keep that whole
+            # token literal. Prose and separately quoted citations still resume.
+            after = end + 1
+            while after < len(text) and text[after] in _GROUP_END:
+                after += 1
+            if closing and _URI_SCHEME.match(text, after):
+                while cursor < len(text) and not text[cursor].isspace():
+                    cursor += 1
+                enclosures.pop()
+            continue
         raw = text[start:end]
         if any(ch in raw for ch in '<>"'):
             continue

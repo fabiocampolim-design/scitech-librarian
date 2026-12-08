@@ -23,7 +23,7 @@ def valid_basename(name):
         raise ValueError("report basename must be a filename without a directory")
 
 
-def publish(data, document, statistics, flow, options, written, who, reason, arguments):
+def publish(data, document, statistics, flow, options, written, who, reason, arguments, *, renderer=None):
     """Publish one immutable event after its document and referenced blobs are complete."""
     root = Path(data["outdir"])
     project = data.get("project")
@@ -65,6 +65,8 @@ def publish(data, document, statistics, flow, options, written, who, reason, arg
                 "document": document,
                 "outputs": {fmt: {"name": p.name, "sha256": audit.blob(root, p.read_bytes())}
                             for fmt, p in written.items()}}
+    if renderer is not None:
+        snapshot["renderer"] = renderer
     body = _bytes(snapshot)
     digest = hashlib.sha256(body).hexdigest()
     form = data.get("prisma", {})

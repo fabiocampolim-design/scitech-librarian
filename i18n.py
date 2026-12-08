@@ -192,6 +192,81 @@ _C = {
         "La date de découverte repose sur tout l’historique. La période inclut les découvertes formelles "
         "antérieures qui y ont eu lieu. Sans période, seules figurent celles des sources choisies. Les "
         "recherches pilotes omises et sources exclues conservent l’attribution initiale."),
+    "Acquisition version": (
+        "Versão da aquisição",
+        "Versión de adquisición",
+        "Version bei der Erfassung",
+        "Version lors de l’acquisition"),
+    "Report renderer": (
+        "Gerador do relatório",
+        "Generador del informe",
+        "Berichtsgenerator",
+        "Générateur du rapport"),
+    "Calendar dates": (
+        "Datas de calendário",
+        "Fechas de calendario",
+        "Kalendertage",
+        "Dates calendaires"),
+    "Recording zone": (
+        "Fuso horário do registro",
+        "Zona horaria del registro",
+        "Zeitzone der Erfassung",
+        "Fuseau horaire de la saisie"),
+    "timezone unknown": (
+        "fuso horário desconhecido",
+        "zona horaria desconocida",
+        "Zeitzone unbekannt",
+        "fuseau horaire inconnu"),
+    "unknown": (
+        "desconhecida",
+        "desconocida",
+        "unbekannt",
+        "inconnue"),
+    "Original local run start or import day. Legacy wall times with unknown offsets have uncertain cross-zone order.": (
+        "Dia local de início da busca ou da importação. Sem o fuso horário original, a ordem entre fusos é incerta.",
+        "Día local de inicio de la búsqueda o de la importación. Sin el huso horario original, el orden entre zonas es incierto.",
+        "Lokaler Tag des Suchbeginns oder Imports. Bei älteren Zeitangaben ohne UTC-Abstand bleibt die Reihenfolge über Zeitzonen hinweg ungewiss.",
+        "Jour local du début de la recherche ou de l’importation. Sans décalage horaire d’origine, l’ordre entre fuseaux reste incertain."),
+    "Archived total": (
+        "Total arquivado",
+        "Total archivado",
+        "Archivierte Summe",
+        "Total archivé"),
+    "The acquisition and PRISMA totals below cover published archives. Additional Web of Science observations are listed in Diagnostics.": (
+        "Os totais de aquisição e do PRISMA abrangem os arquivos publicados. Consulte as observações adicionais da Web of Science no diagnóstico.",
+        "Los totales de adquisición y de PRISMA abarcan los archivos publicados. Consulte en el diagnóstico las observaciones adicionales de Web of Science.",
+        "Die Erfassungs- und PRISMA-Summen umfassen die veröffentlichten Archive. Weitere Beobachtungen aus Web of Science stehen in der Diagnose.",
+        "Les totaux d’acquisition et du diagramme PRISMA couvrent les archives publiées. Les observations Web of Science supplémentaires figurent dans le diagnostic."),
+    "recorded {day} {zone}": (
+        "registro em {day} {zone}",
+        "registro el {day} {zone}",
+        "erfasst am {day} {zone}",
+        "saisie le {day} {zone}"),
+    "recording date unknown": (
+        "data de registro desconhecida",
+        "fecha de registro desconocida",
+        "Erfassungsdatum unbekannt",
+        "date de saisie inconnue"),
+    "{recorded}, applicability to the selected dates unknown": (
+        "{recorded}, relação com o período selecionado desconhecida",
+        "{recorded}, aplicabilidad al período seleccionado desconocida",
+        "{recorded}, Zuordnung zum gewählten Zeitraum ungewiss",
+        "{recorded}, appartenance à la période sélectionnée inconnue"),
+    "Web of Science {block} (search date {day}, {recorded})": (
+        "Web of Science {block} (data da busca {day}, {recorded})",
+        "Web of Science {block} (fecha de búsqueda {day}, {recorded})",
+        "Web of Science {block} (Suchdatum {day}, {recorded})",
+        "Web of Science {block} (date de recherche {day}, {recorded})"),
+    "{label}, {token}: {hits} reported hits, RIS pending; 0 retrieved records, 0 unique records archived for this session.": (
+        "{label}, {token}: {hits} resultados informados, RIS pendente. Nesta sessão, 0 registros recuperados e 0 registros únicos arquivados.",
+        "{label}, {token}: {hits} resultados declarados, RIS pendiente. En esta sesión se recuperaron 0 registros y se archivaron 0 registros únicos.",
+        "{label}, {token}: {hits} gemeldete Treffer, RIS ausstehend. In dieser Sitzung wurden 0 Datensätze abgerufen und 0 eindeutige Datensätze archiviert.",
+        "{label}, {token} : {hits} résultats déclarés, RIS en attente. Pour cette session, 0 notices récupérées et 0 notices uniques archivées."),
+    "{label}: {hits} reported hits in a legacy observation without a search ID; its relationship to archived exports is unknown.": (
+        "{label}: {hits} resultados informados em registro antigo sem ID de busca. A relação com as exportações arquivadas é desconhecida.",
+        "{label}: {hits} resultados declarados en una observación antigua sin ID de búsqueda. Se desconoce su relación con las exportaciones archivadas.",
+        "{label}: {hits} gemeldete Treffer in einer früheren Beobachtung ohne Such-ID. Der Bezug zu archivierten Exporten ist unbekannt.",
+        "{label} : {hits} résultats déclarés dans une ancienne observation sans identifiant de recherche. Son lien avec les exports archivés est inconnu."),
     "Acquisition dates": ("Datas de aquisição", "Fechas de adquisición", "Erfassungsdaten", "Dates d’acquisition"),
     "{start} to {end}": ("{start} a {end}", "{start} a {end}", "{start} bis {end}", "du {start} au {end}"),
     "(link)": ("(link)", "(enlace)", "(Link)", "(lien)"),

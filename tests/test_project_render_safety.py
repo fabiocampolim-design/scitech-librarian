@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+from contextlib import redirect_stderr
+import io
 import json
 from html.parser import HTMLParser
 from pathlib import Path
@@ -143,6 +145,8 @@ class LiteralRenderingTests(unittest.TestCase):
         first = "https://example.org/one"
         second = "https://example.org/two"
         self.check_prose_references([
+            (f'“ftp://example.org/?next=”{first}”. A second source is {second}.', [second]),
+            (f'See "ftp://example.org/?next="({first})"".', []),
             (f"出典「{first}」を参照。", [first]),
             (f"出典『{first}』と『{second}』を参照。", [first, second]),
             (f"“{first}”and «{second}»appear together.", [first, second]),
@@ -266,15 +270,20 @@ class LiteralRenderingTests(unittest.TestCase):
 
             def observe_reader(cmd, cwd):
                 # Inspect the real Pandoc reader without depending on its PDF engine/fonts.
+                if cmd[0] == "xelatex":
+                    return False
                 options = [arg for arg in cmd if arg.startswith("--from=")]
                 result = subprocess.run(["pandoc", *options, "-t", "json", md.name], cwd=cwd,
                                         check=True, capture_output=True)
                 pdf.write_bytes(result.stdout)
                 return True
 
-            with patch.object(render.shutil, "which", side_effect=lambda name: name == "pandoc"), \
+            warnings = io.StringIO()
+            with redirect_stderr(warnings), \
+                 patch.object(render.shutil, "which", side_effect=lambda name: name in ("xelatex", "pandoc")), \
                  patch.object(render, "_run", side_effect=observe_reader):
                 self.assertEqual(render.make_pdf(tex, md, "", pdf), "pandoc")
+            self.assertIn("xelatex failed or reported missing characters", warnings.getvalue())
             ast = json.loads(pdf.read_bytes())
             self.assertEqual([part["c"] for part in ast["blocks"][0]["c"] if part["t"] == "Str"],
                              ["<sample>", "$10", "#2"])
@@ -304,10 +313,14 @@ class LiteralRenderingTests(unittest.TestCase):
                     kwargs["stdout"].write(b"[WARNING] Missing character: example.")
                 return subprocess.CompletedProcess(cmd, 0)
 
-            with patch.object(render.shutil, "which", side_effect=lambda name: name), \
+            warnings = io.StringIO()
+            with redirect_stderr(warnings), patch.object(render.shutil, "which", side_effect=lambda name: name), \
                  patch.object(render.subprocess, "run", side_effect=synthetic_engine):
                 how = render.make_pdf(tex, md, "β", pdf)
             self.assertEqual(how, "builtin")
+            for engine in ("xelatex", "lualatex", "pdflatex"):
+                self.assertIn(engine + " failed or reported missing characters", warnings.getvalue())
+            self.assertIn("using the builtin PDF writer", warnings.getvalue())
             self.assertIn(b"U+03B2", pdf.read_bytes())
             self.assertTrue(all("-no-shell-escape" in cmd for cmd in calls if cmd[0] != "pandoc"))
             pandoc, = [cmd for cmd in calls if cmd[0] == "pandoc"]

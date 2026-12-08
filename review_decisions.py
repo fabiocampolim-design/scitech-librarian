@@ -190,7 +190,9 @@ def validate_history(events):
         if not valid:
             raise ValueError(f"invalid {action} evidence in review history[{index}] event {e['id']}")
         prior[(action, target)] = e
-    _duplicate_groups(_pair_decisions(prior))
+    references = {tuple(e["evidence"]["records"]): f"history[{index}] event {e['id']}"
+                  for index, e in enumerate(events) if e["action"] == "duplicate"}
+    _duplicate_groups(_pair_decisions(prior), references)
 
 
 def _pair_decisions(latest):
@@ -198,7 +200,33 @@ def _pair_decisions(latest):
             for (action, _), e in latest.items() if action == "duplicate"}
 
 
-def _duplicate_groups(decisions):
+def _confirmation_path(decisions, left, right):
+    # Construct a path only for a damaged ledger. Parent pointers used for
+    # grouping compress paths and cannot identify the original decision edges.
+    edges = defaultdict(list)
+    for pair, decision in decisions.items():
+        if decision == "confirm-duplicate":
+            a, b = pair
+            edges[a].append((b, pair))
+            edges[b].append((a, pair))
+    previous = {left: None}
+    pending = [left]
+    while pending:
+        current = pending.pop()
+        if current == right:
+            break
+        for neighbour, pair in edges[current]:
+            if neighbour not in previous:
+                previous[neighbour] = (current, pair)
+                pending.append(neighbour)
+    path = []
+    while right != left:
+        right, pair = previous[right]
+        path.append(pair)
+    return reversed(path)
+
+
+def _duplicate_groups(decisions, references=None):
     parents = {}
 
     def root(key):
@@ -215,7 +243,11 @@ def _duplicate_groups(decisions):
             parents[b] = a
     for (left, right), decision in decisions.items():
         if decision == "reject-duplicate" and root(left) == root(right):
-            raise ValueError(f"confirmed links conflict with the rejected pair {left}, {right}; review its decisions")
+            message = f"confirmed links conflict with the rejected pair {left}, {right}"
+            if references:
+                confirmed = ", ".join(references[pair] for pair in _confirmation_path(decisions, left, right))
+                message += f" (rejection: {references[left, right]}; confirmations: {confirmed})"
+            raise ValueError(message + "; review its decisions")
     return {key: root(key) for key in parents}
 
 

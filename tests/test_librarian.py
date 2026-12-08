@@ -11,6 +11,8 @@ suite exercises the real parsing paths without touching any backend.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shlex
@@ -568,11 +570,14 @@ with tempfile.TemporaryDirectory() as td:
     render.shutil.which = lambda name: None       # no LaTeX, no pandoc
     try:
         (run / "prisma.json").unlink()
-        out = report.write_reports(run, "simple", ["md", "pdf", "html"], quiet=True)
+        _pdf_warnings = io.StringIO()
+        with contextlib.redirect_stderr(_pdf_warnings):
+            out = report.write_reports(run, "simple", ["md", "pdf", "html"], quiet=True)
     finally:
         render.shutil.which = real_which
     check("write_reports writes every requested format",
-          set(out) == {"md", "pdf", "html"} and all(p.exists() for p in out.values()))
+          set(out) == {"md", "pdf", "html"} and all(p.exists() for p in out.values())
+          and "using the builtin PDF writer" in _pdf_warnings.getvalue())
     check("pdf falls back to the builtin writer without LaTeX/pandoc",
           (run / "report.pdf").read_bytes().startswith(b"%PDF"))
     check("intermediate .tex is removed when not requested", not (run / "report.tex").exists())
@@ -592,8 +597,6 @@ with tempfile.TemporaryDirectory() as td:
     check("legacy run renders", "PRISMA" in report.render_md(*report.build(d_old, "full")))
 
     # --- 3.3.0: report language (scaffolding translated, data and logs intact) ---
-    import contextlib
-    import io
     import subprocess
     import i18n  # noqa: E402
     d = report.load_run(run)

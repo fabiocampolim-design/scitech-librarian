@@ -2122,7 +2122,7 @@ def correction_notes(selected):
         prior = member.get("source", {}).get("supersedes")
         if prior in included and member["id"] in included:
             notes.append(f"Both the correction {member['id']} and original {prior} are included. "
-                         f"After checking the correction, use project.py exclude {prior} to omit the original.")
+                         f"After checking the correction, use project.py exclude manual/{prior} to omit the original.")
     return notes
 
 

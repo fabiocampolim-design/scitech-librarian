@@ -69,7 +69,22 @@ class Corrections(unittest.TestCase):
         return self.cli(["--outdir", out, "--no-report", "--backends", backend,
                          *(["--queries", self.query] if queries else []), *args])
 
+    def isolate_queries(self):
+        install = self.root / "isolated" / "tools"
+        install.mkdir(parents=True)
+        (install / "queries.example.json").write_text('{"EXAMPLE":{"groups":[["public example"]]}}')
+        working = self.root / "isolated-work"
+        working.mkdir()
+        previous = Path.cwd()
+        os.chdir(working)
+        self.addCleanup(os.chdir, previous)
+        for attr, value in (("HERE", install), ("ROOT", install.parent)):
+            patcher = patch.object(lib, attr, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_working_query_examples_and_override(self):
+        self.isolate_queries()
         previous = os.getcwd()
         os.chdir(self.root)
         self.addCleanup(os.chdir, previous)
@@ -404,6 +419,7 @@ class Corrections(unittest.TestCase):
         self.assertTrue(read(page)["truncated"])
 
     def test_explicit_overlay_destination_and_example_pilot(self):
+        self.isolate_queries()
         cfg = self.root / "local.json"
         code, msg = self.cli(["--init-backends", "--queries", self.query, "--backends-file", cfg])
         self.assertEqual(code, 0, msg)
@@ -442,6 +458,7 @@ class Corrections(unittest.TestCase):
         self.assertIn("estimate", msg.lower())
 
     def test_wos_walk_refuses_inferred_example(self):
+        self.isolate_queries()
         with patch("builtins.input", return_value="q"):
             code, msg = self.cli(["walk", "--outdir", self.root], wos_manual.main)
         self.assertEqual(code, 2, msg)
