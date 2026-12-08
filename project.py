@@ -738,6 +738,13 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
             raise ValueError("A linked import must keep its search's exploratory or formal designation.")
         exploratory = linked_purpose
     search_id = search_source.get("search_id") or search_link
+    defaults = search_source
+    if (same_search_as and search_id != search_link and search_id not in (".", "..")
+            and Path(search_id).name == search_id and "\\" not in search_id
+            and (manual / search_id / "source.json").is_file()):
+        root = _prior_import(manual, search_id)
+        if (root.get("search_id") or search_id) == search_id:
+            defaults = root
     previous = linked.get(supersedes, {})
     if supersedes and (previous.get("search_id") or supersedes) == search_id:
         previous_name = previous.get("display_name") or previous.get("name") or supersedes
@@ -748,14 +755,15 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
     if method is None:
         method = search_source.get("method", "other")
     if block is None:
-        block = previous.get("block") or search_source.get("block") or "MANUAL"
+        block = previous.get("block") or defaults.get("block") or search_source.get("block") or "MANUAL"
     if name is None:
-        name = (previous_name or search_source.get("display_name") or search_source.get("name")
+        name = (previous_name or defaults.get("display_name") or defaults.get("name")
+                or search_source.get("display_name") or search_source.get("name")
                 or (Path(files[0]).stem if files else "manual"))
     if reported_hits is _UNSET and method == "database":
         reported_hits = previous.get("reported_hits", _UNSET)
     if search_date is None:
-        search_date = previous.get("search_date") or search_source.get("search_date", "")
+        search_date = previous.get("search_date") or defaults.get("search_date") or search_source.get("search_date", "")
     if origin is None:
         origin = previous.get("origin", "")
     if acquisition_id is None:
@@ -1106,6 +1114,45 @@ def _check_backend_names(names, backends_file):
         raise ValueError(f"Unknown databases: {', '.join(unknown)}. Available: {', '.join(sorted(available))}")
 
 
+def _qualify_member_edits(outdir, current, candidate, before, after):
+    """Qualify touched member settings for both comparison and storage, preserving legacy evidence."""
+    touched = {key for key in before.keys() | after.keys() if key[0] in ("exclude", "label")
+               and before.get(key) != after.get(key)}
+    if not touched:
+        return {}
+    index = _archive_index(outdir, current)
+    targets = {}
+    for action, operand in touched:
+        if (action, operand) not in after and len(index.get(operand, ())) != 1:
+            continue  # An obsolete legacy setting may still be removed.
+        ref = resolve_member(index, operand)
+        bare = ref.split("/", 1)[1]
+        targets[action, ref] = [bare, ref] if index.get(bare) == [ref] else [ref]
+
+    labels, excluded = dict(candidate["labels"]), set(candidate["exclude"])
+    for (action, ref), operands in targets.items():
+        # Both spellings can coexist while a caller edits a legacy dictionary.
+        # Prefer its explicit edit; do not guess between inconsistent new values.
+        edits = {after[action, k] for k in operands if (action, k) in touched and (action, k) in after}
+        if len(edits) > 1:
+            raise ValueError(f"conflicting {action} settings for {ref}")
+        for state in (before, after):
+            values = [state.pop((action, k)) for k in operands if (action, k) in state]
+            if values:
+                state[action, ref] = next(iter(edits)) if state is after and edits else values[-1]
+        if action == "label":
+            for k in operands:
+                labels.pop(k, None)
+            if (action, ref) in after:
+                labels[ref] = after[action, ref]
+        else:
+            excluded.difference_update(operands)
+            if (action, ref) in after:
+                excluded.add(ref)
+    candidate.update(labels=labels, exclude=sorted(excluded))
+    return targets
+
+
 def save_project(outdir: Path, p: dict, *, who=None, reason=None, backends_file=None) -> None:
     """Persist Python API settings changes with their history, serialized against other writers."""
     path = Path(outdir) / "project.json"
@@ -1116,11 +1163,13 @@ def save_project(outdir: Path, p: dict, *, who=None, reason=None, backends_file=
             raise ValueError("Project history changed. Please reload the project before saving settings.")
         candidate = load_project(outdir, editing=True, manifest=p)
         before, after = audit.project_settings(current), audit.project_settings(candidate)
+        member_operands = _qualify_member_edits(outdir, current, candidate, before, after)
         changes = []
         for action, target in sorted(before.keys() | after.keys()):
             absent = False if action == "exclude" else None
             key = action, target
-            if before.get(key, absent) != after.get(key, absent):
+            # Explicit qualification can preserve a value while correcting the target.
+            if key in member_operands or before.get(key, absent) != after.get(key, absent):
                 changes.append((action, target, before.get(key, absent), after.get(key, absent)))
         events = list(current.get("history", []))
         events.extend(audit.project_observations(raw, events))
@@ -1129,19 +1178,15 @@ def save_project(outdir: Path, p: dict, *, who=None, reason=None, backends_file=
             who, reason = audit.identity(argparse.Namespace(who=who, reason=reason), required=True)
             if candidate["block_aliases"] != current["block_aliases"]:
                 resolved_aliases(candidate["block_aliases"])
-            changed_members = [target for action, target, _, new in changes if
-                               (action == "label" and new is not None) or (action == "exclude" and new)]
-            if changed_members:
-                index = _archive_index(outdir, current)
-                for target in changed_members:
-                    resolve_member(index, target)
             for action, target, old, new in changes:
                 if action == "approved_backends":
                     _check_database_approver(events, who)
                     _check_backend_names(new or [], backends_file)
-                audit.record(candidate, action, target, old, new, who, reason)
+                operands = member_operands.get((action, target), [target])
+                prior = next((e for e in reversed(events) if e["action"] == action and e["target"] in operands), None)
+                audit.record(candidate, action, target, old, new, who, reason, prior=prior)
         write_json(path, candidate)
-        p["history"] = events
+        p.update(history=events, labels=candidate["labels"], exclude=candidate["exclude"])
 
 
 def _stamp_to_date(stamp: str) -> str:

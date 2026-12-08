@@ -467,3 +467,125 @@ class ReviewCorrections(unittest.TestCase):
         self.add(("A", "A"), reported_hits=7)
         self.add(("B",), reported_hits=4, exploratory=True)
         self.assertIn("Formal project: database hits=7 retrieved=2 unique=1", project.status(self.data))
+
+    def test_legacy_scalar_correction_keeps_split_obligation_for_other_member(self):
+        self.add()
+        self.cli("screen", self.a, "title", "include")
+        self.cli("confirm-duplicate", self.a, self.b)
+        self.cli("screen", self.a, "title", "exclude")
+        group = self.history()[-1]
+        self.cli("revoke-duplicate", self.a, self.b)
+        self.cli("screen", self.a, "title", "include")
+        path = self.data / "project.json"
+        settings = json.loads(path.read_bytes())
+        for event in settings["history"]:
+            if event["action"] == "screen-title":
+                event["evidence"].pop("prior_decisions", None)
+        settings["history"][-1].update(before="exclude", supersedes=group["id"])
+        project.write_json(path, settings)
+        self.cli("history")
+        self.cli("screen", self.b, "fulltext", "include", rc=2)
+        flow, notes = self.draft()
+        self.assertIsNone(flow["screened"])
+        self.assertTrue(any(group["id"] in note and self.b in note and "re-review" in note
+                            for note in notes.splitlines()), notes)
+        self.cli("screen", self.b, "title", "include")
+        self.assertNotIn(group["id"], self.draft()[1])
+
+    def test_api_member_updates_are_portable_before_later_id_collision(self):
+        source = self.add(reported_hits=7)
+        ref = "manual/" + source
+        path = self.data / "project.json"
+        project.write_json(path, {"labels": {source: "old"}})
+        settings = project.load_project(self.data)
+        settings["labels"][source] = "revised"
+        settings["exclude"] = [source]
+        project.save_project(self.data, settings, who="Reader", reason="Checked source")
+        saved = json.loads(path.read_bytes())
+        self.assertEqual((saved["labels"], saved["exclude"]), ({ref: "revised"}, [ref]))
+        self.assertEqual((settings["labels"], settings["exclude"]), (saved["labels"], saved["exclude"]))
+        old, new = [e for e in saved["history"] if e["action"] == "label"]
+        self.assertEqual((old["target"], new["target"], new["supersedes"], new["before"]),
+                         (source, ref, old["id"], "old"))
+        self.assertEqual([e["target"] for e in saved["history"] if e["action"] == "exclude"], [ref])
+        project.write_json(self.data / "runs" / source / "counts.json", {"A": {"ads": 3}})
+        self.assertEqual(self.draft()[0]["identified"], 3)
+        included, = project.members(self.data)
+        self.assertEqual((included["kind"], included["label"]), ("run", ""))
+        self.cli("include", ref)
+        restored = {m["kind"]: m["label"] for m in project.members(self.data)}
+        self.assertEqual(restored, {"manual": "revised", "run": ""})
+
+    def test_unknown_legacy_database_pair_remains_unknown_beside_observed_counts(self):
+        self.add(("Referral",), method="expert")
+        self.assertEqual(self.draft()[0]["identified"], 0)
+        run = self.data / "runs" / "legacy"
+        counts = run / "counts.json"
+        project.write_json(counts, {})
+        project.write_json(run / "records" / "Q_ads.json", [{"title": "A"}])
+        single = report.stats(report.load_run(run))
+        self.assertEqual((single["db_identified"], single["n_identified"], single["n_unique"]), ({"ads": None}, None, 1))
+        flow, _ = self.draft()
+        self.assertEqual((flow["identified"], flow["retrieved"], flow["all_unique"]), (None, 2, 2))
+        status = project.status(self.data)
+        self.assertIn("reported=unknown retrieved=1 retained=1", status)
+        self.assertIn("Formal project: database hits=unknown retrieved=2 unique=2", status)
+        self.assertEqual(json.loads(counts.read_bytes()), {})
+        project.write_json(counts, {"R": {"ads": 3}})
+        self.assertIsNone(self.draft()[0]["identified"])
+        project.write_json(counts, {"Q": {"ads": 0}})
+        flow, notes = self.draft()
+        self.assertEqual(flow["identified"], 0)
+        self.assertIn("0 hits", notes)
+
+    def test_secondary_legacy_batch_links_default_to_the_archived_search_root(self):
+        root = self.add(("A",), name="Search platform", block="Q", search_date="2024-01-02", reported_hits=9)
+        legacy = self.add(("B",), same_search_as=root, name="batch-two", block="MANUAL")
+        file = self.data / "manual" / legacy / "source.json"
+        manifest = json.loads(file.read_bytes())
+        del manifest["search_date"]
+        project.write_json(file, manifest)
+        before = file.read_bytes()
+        third = self.add(("C",), same_search_as=legacy)
+        fourth = self.add(("D",), same_search_as=legacy, name="Override", block="D", search_date="2025-06-12")
+        for ident, expected in ((third, ("Search platform", "Q", "2024-01-02")),
+                                (fourth, ("Override", "D", "2025-06-12"))):
+            src = json.loads((self.data / "manual" / ident / "source.json").read_bytes())
+            self.assertEqual((src["display_name"], src["block"], src.get("search_date")), expected)
+            self.assertEqual((src["search_id"], src["same_search_as"], src.get("reported_hits")), (root, legacy, None))
+        self.assertEqual(file.read_bytes(), before)
+
+    def test_extra_records_cannot_initialize_a_missing_latest_or_replay_workspace(self):
+        extra = self.root / "extra.json"
+        extra.write_text('[{"title":"Note"}]')
+        for selector in (["--latest"], ["--replay", "d54c2eb1-1959-4fea-b8af-a69f0d91d06a"],
+                         ["--project", "--latest"]):
+            with self.subTest(selector=selector):
+                self.data = self.root / selector[-1].strip("-") / str(len(selector))
+                self.cli(*selector, "--records", str(extra), app=report, rc=2)
+                self.assertFalse(self.data.exists())
+        self.cli("--project", "--records", str(extra), app=report)
+
+    def test_api_qualification_of_unchanged_legacy_value_keeps_the_prior_attribution(self):
+        source = self.add()
+        ref = "manual/" + source
+        project.write_json(self.data / "project.json", {"exclude": [source]})
+        settings = project.load_project(self.data)
+        settings["exclude"] = [ref]
+        project.save_project(self.data, settings, who="Reader", reason="Identify the inspected archive")
+        events = [e for e in json.loads(self.cli("history", "--json")) if e["action"] == "exclude"]
+        self.assertEqual(len(events), 2)
+        prior, new = events
+        self.assertEqual((new["target"], new["who"], new["supersedes"], new["before"], new["after"]),
+                         (ref, "Reader", prior["id"], True, True))
+
+    def test_search_root_with_only_a_legacy_name_precedes_secondary_display_name(self):
+        root = self.add(("A",), name="Platform")
+        file = self.data / "manual" / root / "source.json"
+        src = json.loads(file.read_bytes())
+        del src["display_name"]
+        project.write_json(file, src)
+        second = self.add(("B",), same_search_as=root, name="batch-two")
+        third = self.add(("C",), same_search_as=second)
+        saved = json.loads((self.data / "manual" / third / "source.json").read_bytes())
+        self.assertEqual(saved["display_name"], "Platform")

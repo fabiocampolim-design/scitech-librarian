@@ -378,16 +378,18 @@ def _check_archived_records(counts, errors, records, omitted, replays):
         error.setdefault("kind", kind)
         error["message"] = " ".join(filter(None, [error.get("message"), message]))
 
-    zeros = {(block, backend) for block, calls in counts.items() for backend, hits in calls.items()
-             if hits == 0 and errors.get(block, {}).get(backend, {}).get("kind") != "count_mismatch"}
-    if zeros:
-        received = Counter((r.get("block"), r.get("backend")) for r in records)
-        received.update(omitted)
-        for block, backend in sorted(zeros):
-            rows = received[block, backend]
-            if rows:
-                add_issue(block, backend, "count_mismatch",
-                          f"Provider reported 0 hits despite archived retrievals (n = {rows}).")
+    received = Counter((r.get("block"), r.get("backend")) for r in records)
+    received.update(omitted)
+    for (block, backend), rows in received.items():
+        if not block or not backend:
+            continue
+        calls = counts.setdefault(block, {})
+        if backend not in calls:
+            calls[backend] = None
+            add_issue(block, backend, "missing_count", "Retrieved rows have no archived hit observation.")
+        elif calls[backend] == 0 and errors.get(block, {}).get(backend, {}).get("kind") != "count_mismatch":
+            add_issue(block, backend, "count_mismatch",
+                      f"Provider reported 0 hits despite archived retrievals (n = {rows}).")
     for (block, backend), n in omitted.items():
         add_issue(block, backend, "malformed", f"Archived rows with no bibliographic fields omitted (n = {n}).")
     for (block, backend), message in replays.items():
@@ -2647,8 +2649,8 @@ def main() -> int:
             return 2
         if not args.outdir:
             outdir = run.parent.parent if run.parent.name == "runs" else run
-    if (_project and (args.project or args.latest or args.replay) and not args.records
-            and not _project.has_project_evidence(outdir)):
+    needs_workspace = args.latest or args.replay or (args.project and not args.records)
+    if _project and needs_workspace and not _project.has_project_evidence(outdir):
         print(f"No research project evidence in {outdir}", file=sys.stderr)
         return 2
     log = _project.setup_logging("report", args, outdir) if _project else None

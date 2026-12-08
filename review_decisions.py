@@ -97,11 +97,14 @@ class _PaperRevisions:
                     if keys.issuperset(self.entries[ident][1]["evidence"]["records"])]
         return [event for _, event in sorted(relevant)]
 
-    def apply(self, entry, previous):
+    def apply(self, entry, previous, *, obligations=False):
         # Earlier releases linked same-target corrections explicitly and recorded
         # the complete cluster even when the operand differed from its predecessor.
         retired = {e["id"] for e in previous}
-        retired.add(entry["supersedes"])
+        if not obligations:
+            # A legacy scalar can retire the authority of a larger group.
+            # Its remaining members still need re-review after the group splits.
+            retired.add(entry["supersedes"])
         for ident in retired:
             pair = self.entries.pop(ident, None)
             if pair:
@@ -114,12 +117,12 @@ class _PaperRevisions:
             self.by_key[entry["action"], key].add(entry["id"])
 
 
-def _paper_revisions(project):
+def _paper_revisions(project, *, obligations=False):
     revisions = _PaperRevisions()
     for entry in project.get("history", ()):
         if entry["action"] in _PAPER_ACTIONS:
             prior = revisions.previous(entry["action"], set(entry["evidence"]["records"]))
-            revisions.apply(entry, prior)
+            revisions.apply(entry, prior, obligations=obligations)
     return revisions
 
 
@@ -392,7 +395,7 @@ def review_notes(d):
         other_methods[mapping.get(key, key)].update(methods[m] for m in members if m in methods)
     events = _decisions(p, mapping, d["retry_aliases"])
     notes = list(d.get("orphan_notes", ()))
-    for _, event in _paper_revisions(p).entries.values():
+    for _, event in _paper_revisions(p, obligations=True).entries.values():
         evidence, action = event["evidence"], event["action"]
         group = {mapping.get(key, key) for key in evidence["records"]}
         pending = [key for key in sorted(group.intersection(routes)) if not events.get((action, key))]
