@@ -450,3 +450,95 @@ class ReportPopulationTests(unittest.TestCase):
         self.assertIn("researcher approval", advice)
         self.assertIn("independent search", advice)
         self.assertNotIn("--retry-of", advice)
+
+    def test_reconciled_counts_only_zero_rejects_saved_screening_and_preserves_failure(self):
+        import test_project_retries as fixtures
+        archive = fixtures.ProjectRetryTests()
+        archive.out = self.root
+        first = archive.attempt(fixtures.FIRST, {"Q": ("ERR", [])}, partial=True)
+        second = archive.attempt(fixtures.SECOND, {"Q": (0, [])}, parent=fixtures.FIRST)
+        for run in (first, second):
+            meta = json.loads((run / "meta.json").read_text())
+            project.write_json(run / "meta.json", dict(meta, counts_only=True))
+        form = {"members": ["runs/" + run.name for run in (first, second)], "records_screened": 1}
+        project.write_json(self.root / "screening.json", form)
+        d = report.load_project(self.root)
+        flow = self.flow(d)
+        self.assertEqual((flow["identified"], flow["db_acquired"], flow["db_unacquired"], flow["to_screen"],
+                          flow["screened"]), (0, 0, 0, 0, None))
+        notes = " ".join(report.diagnostics(d))
+        self.assertIn("records_screened=1 > database_records_available=0", notes)
+        self.assertIn(fixtures.FIRST + " / Q / openalex: page download interrupted", notes)
+        self.assertEqual(json.loads((self.root / "screening.json").read_text()), form)
+        # An independent full acquisition in the same block/provider pair does not change the zero probe.
+        archive.attempt(fixtures.THIRD, {"Q": (5, [])})
+        self.assertEqual(self.flow(report.load_project(self.root))["to_screen"], 0)
+        project.write_json(second / "counts.json", {"Q": {"openalex": "ERR"}})
+        self.assertIsNone(self.flow(report.load_project(self.root))["to_screen"])
+
+    def test_damaged_manifest_preserves_settings_uncertainty_in_its_possible_scope(self):
+        import test_project_retries as fixtures
+        archive = fixtures.ProjectRetryTests()
+        archive.out = self.root
+        first = archive.attempt(fixtures.FIRST, {"A": (2, [])})
+        second = archive.attempt(fixtures.SECOND, {"B": (0, [])}, backend="ads")
+        (second / "meta.json").write_text("[")
+
+        def checklist(**selection):
+            d = report.apply_filters(report.load_project(self.root), **selection)
+            return {k: v for k, _, v in report._prisma_s_rows(d, report.stats(d))}
+
+        items = checklist()
+        self.assertIn(first.name + ": record download capped at 600", items["9"])
+        self.assertIn(second.name + ": not recorded", items["9"])
+        self.assertIn("2 selected run archive(s)", items["12"])
+        self.assertIn(second.name, items["12"])
+        for selection in ({"blocks": ["A"]}, {"backends": ["openalex"]}):
+            items = checklist(**selection)
+            self.assertNotIn(second.name, items["9"] + items["12"])
+            self.assertIn("capped at 600", items["9"])
+            self.assertIn("1 run(s) combined", items["12"])
+        filtered = report.apply_filters(report.load_project(self.root), backends=["openalex"])
+        report.write_reports(d=filtered, formats=["txt"], quiet=True)
+        snap = json.loads(next(self.root.glob("audit/reports/*/snapshot.json")).read_text())
+        frozen = json.loads((self.root / "audit/blobs" / snap["inputs_sha256"]).read_text())
+        self.assertEqual(frozen["acquisitions"]["runs/" + second.name]["archived_call_scope"], [["B", "ads"]])
+        items = checklist(blocks=["B"])
+        self.assertIn(second.name + ": not recorded", items["9"])
+        self.assertIn("1 selected run archive(s)", items["12"])
+        # Conflicting or absent evidence cannot prove that the damaged run is disjoint.
+        for raw in ('{"C":{"ads":"query"}}', '[', '{}'):
+            (second / "queries.json").write_text(raw)
+            items = checklist(blocks=["A"])
+            self.assertIn(second.name + ": not recorded", items["9"])
+            self.assertIn("2 selected run archive(s)", items["12"])
+        (second / "queries.json").unlink()
+        self.assertIn(second.name, checklist(blocks=["A"])["9"])
+        self.assertEqual((second / "meta.json").read_text(), "[")
+        # Readable scope declarations can disagree even if another manifest field is damaged.
+        project.write_json(second / "queries.json", {"B": {"ads": "stellar"}})
+        project.write_json(second / "meta.json", {"blocks": ["A"], "backends": ["ads"], "archive_version": 2,
+                                                   "junk_count": 0, "exploratory": "uncertain"})
+        self.assertIn(second.name, checklist(blocks=["A"])["9"])
+        d = report.load_project(self.root, member_refs=["runs/" + first.name])
+        self.assertNotIn(second.name, str(report._prisma_s_rows(d, report.stats(d))))
+
+    def test_oa_enrichment_advice_preserves_partial_retry_identity(self):
+        import librarian
+        import test_project_retries as fixtures
+        archive = fixtures.ProjectRetryTests()
+        archive.out = self.root
+        run = archive.attempt(fixtures.FIRST, {"Q": (5, [fixtures.article(1)])}, partial=True)
+        meta = json.loads((run / "meta.json").read_text())
+        updated = dict(meta, pdfs=True, pdf_blocks=["Q"])
+        self.assertEqual(librarian.retry_lineage(run.parent, run.name,
+                         queries=json.loads((run / "queries.json").read_text()),
+                         definitions=json.loads((run / "backends.json").read_text()),
+                         settings=librarian.retry_settings(updated)), (run.name, False))
+        for data in (report.load_run(run), report.load_project(self.root)):
+            advice = report.suggest(data, report.stats(data))
+            self.assertTrue(any("--retry-of " + run.name in line for line in advice))
+            oa = next(line for line in advice if "--pdfs" in line)
+            self.assertNotIn("independent search", oa)
+            self.assertIn("project.py oa", oa)
+            self.assertIn("retry", oa)

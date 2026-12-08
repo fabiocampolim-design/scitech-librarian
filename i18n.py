@@ -1063,16 +1063,21 @@ _C = {
         "(kostenloses Token) oder Scopus hinzufügen, bevor Zahlen zitiert werden.",
         "Aucun backend de niveau citation (Scopus, Web of Science, NASA ADS) n'a participé à cette "
         "recherche ; ajoutez ADS (jeton gratuit) ou Scopus avant de citer des décomptes."),
-    "Open-access status was not looked up; rerun with `--pdfs` (optionally `--pdf-blocks`) to "
-    "collect legal OA PDF links via Unpaywall.": (
-        "O status de acesso aberto não foi consultado; execute de novo com `--pdfs` (opcionalmente "
-        "`--pdf-blocks`) para coletar links legais de PDF em AA via Unpaywall.",
-        "No se consultó el estado de acceso abierto; vuelva a ejecutar con `--pdfs` (opcionalmente "
-        "`--pdf-blocks`) para recopilar enlaces legales a PDF en AA vía Unpaywall.",
-        "Der Open-Access-Status wurde nicht abgefragt; mit `--pdfs` (optional `--pdf-blocks`) erneut "
-        "ausführen, um legale OA-PDF-Links über Unpaywall zu sammeln.",
-        "Le statut de libre accès n'a pas été consulté ; relancez avec `--pdfs` (éventuellement "
-        "`--pdf-blocks`) pour collecter des liens PDF légaux en LA via Unpaywall."),
+    "{n} selected run archive(s). Settings unverified for {members}.": (
+        "{n} arquivo(s) de execução selecionado(s). Configurações não verificadas para {members}.",
+        "{n} archivo(s) de ejecución seleccionado(s). Configuración sin verificar para {members}.",
+        "{n} ausgewählte Laufarchive. Die Einstellungen für {members} sind unbestätigt.",
+        "{n} archive(s) d’exécution sélectionnée(s). Paramètres non vérifiés pour {members}."),
+    "Use `project.py oa` for saved project records. A retry of the same acquisition can also request "
+    "Unpaywall links with `--pdfs` (optionally `--pdf-blocks`).": (
+        "Use `project.py oa` para registros salvos no projeto. Uma nova tentativa da mesma aquisição também pode "
+        "obter links do Unpaywall com `--pdfs` (opcionalmente `--pdf-blocks`).",
+        "Use `project.py oa` para los registros guardados en el proyecto. Al reintentar la misma adquisición también "
+        "puede solicitar enlaces de Unpaywall con `--pdfs` (opcionalmente `--pdf-blocks`).",
+        "Für gespeicherte Projektdatensätze `project.py oa` verwenden. Bei einer Wiederholung derselben Abfrage "
+        "lassen sich Unpaywall-Links mit `--pdfs` (optional `--pdf-blocks`) abrufen.",
+        "Utiliser `project.py oa` pour les références enregistrées du projet. Une nouvelle tentative de la même "
+        "acquisition permet aussi de demander les liens Unpaywall avec `--pdfs` (et éventuellement `--pdf-blocks`)."),
     "The PRISMA flow's manual stages are empty: fill in {file} (screened / excluded / assessed / "
     "included) and rerun report.py to complete the diagram.": (
         "As etapas manuais do fluxo PRISMA estão vazias: preencha {file} (triados / excluídos / "

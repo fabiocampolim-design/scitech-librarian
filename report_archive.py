@@ -43,7 +43,7 @@ def publish(data, document, statistics, flow, options, written, who, reason, arg
         members.append(ref)
         acquisition[ref] = {key: member[key] for key in
                             ("meta", "source", "date", "label", "method", "queries", "counts", "state",
-                             "oa", "damage", "retry_error", "retry_root") if key in member}
+                             "oa", "damage", "archived_call_scope", "retry_error", "retry_root") if key in member}
     inputs = {key: data.get(key) for key in (
         "meta", "blocks", "queries", "counts", "errors", "failed_calls", "raw", "junk", "unique",
         "acquired_unique", "display_missing", "provenance", "journals", "history", "oa", "screening_members",

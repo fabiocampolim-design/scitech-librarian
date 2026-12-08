@@ -479,7 +479,10 @@ def load_run(run: Path, *, with_context=True) -> dict:
                 counts[n][b] = "ERR"
     for r in uniq:
         r.setdefault("found_by", [r.get("backend", "?")])
+    nonempty_or_unknown_probes = {(block, backend) for block, calls in counts.items() for backend, value in calls.items()
+                               if meta.get("counts_only") and _int(value) != 0}
     return {"run": run, "stamp": meta.get("run_id") or meta.get("stamp") or run.name, "meta": meta,
+            "nonempty_or_unknown_probes": nonempty_or_unknown_probes,
             "counts": counts, "errors": errors, "state": state.get("status"), "oa": _run_oa(run, meta), "queries": queries, "blocks": blocks,
             "block_names": block_names, "backends": backends,
             "unique": uniq, "raw": raw, "junk": junk, "prisma": prisma,
@@ -770,6 +773,40 @@ def _draft_read(member, section, read, fallback, *args, **kwargs):
         return fallback
 
 
+def _corroborated_run_scope(run):
+    """Recover only the planned call scope when independent archive files agree."""
+    files = ("meta", "blocks", "backends", "queries", "counts")
+    if run.is_symlink() or any((run / (name + ".json")).is_symlink() for name in files):
+        return None
+    try:
+        blocks = _run_map(run, "blocks", True)
+        definitions = _json(run / "backends.json", {}, required=True)
+        queries = _run_map(run, "queries", True)
+        counts = _run_map(run, "counts", True)
+    except (OSError, ValueError):
+        return None
+    if (not blocks or not definitions or set(queries) != set(blocks) or set(counts) != set(blocks)
+            or not all(isinstance(config, dict) for config in definitions.values())):
+        return None
+    # A readable manifest can have a damaged field unrelated to source selection.
+    # Its surviving block/provider declarations must also agree with this scope.
+    try:
+        meta = _json(run / "meta.json", {})
+    except (OSError, ValueError):
+        meta = {}
+    for name, archived in (("blocks", blocks), ("backends", definitions)):
+        if name in meta:
+            declared = meta[name]
+            if (not isinstance(declared, list) or not all(isinstance(v, str) for v in declared)
+                    or len(declared) != len(archived) or set(declared) != set(archived)):
+                return None
+    for block in blocks:
+        if (queries[block].keys() != definitions.keys() or counts[block].keys() != definitions.keys()
+                or not all(query.strip() for query in queries[block].values())):
+            return None
+    return [[block, backend] for block in blocks for backend in definitions]
+
+
 def _missing_records(member, blocks=None, backends=None):
     damage = member.get("damage", {})
     if "manifest" in damage:
@@ -921,6 +958,7 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
     earlier_hits = defaultdict(dict)
     formal_paths = {m["path"] for m in included}
     retry_conflicts, retry_surpluses = {}, {}
+    counts_only_searches, nonempty_or_unknown_probes = set(), set()
     retry_acquired, credited_slots, estimated_calls = Counter(), set(), set()
     order = {m["path"]: index for index, m in enumerate(archive)}
     backends, cfg = [], {}
@@ -973,6 +1011,8 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
             meta = {}
             m["meta"] = meta
         limit = max(limit, meta.get("limit") or 0)
+        if meta.get("counts_only"):
+            counts_only_searches.add(retry_roots.get(m["id"], m["id"]))
         keep_junk = keep_junk or bool(meta.get("keep_junk"))
         pdfs = pdfs or bool(meta.get("pdfs"))
         cfg.update(meta.get("backend_config", {}))
@@ -1056,6 +1096,8 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
             value = None
         else:
             value = next((v for v in values.values() if v is not None), None)
+        if search in counts_only_searches and value != 0:
+            nonempty_or_unknown_probes.add((n, b))
         if value is not None:
             known_counts[n][b] += value
             call = (search, original, b)
@@ -1112,8 +1154,12 @@ def load_project(outdir: Path, since: str = "", until: str = "", latest: bool = 
     journals = _draft_read(project_files, "metrics", _journals.load_store, {}, outdir) if _journals else {}
     if project_files.get("damage"):
         damaged.append(project_files)
+    for member in ms:
+        if member["kind"] == "run" and {"manifest", "configuration"}.intersection(member.get("damage", {})):
+            member["archived_call_scope"] = _corroborated_run_scope(member["path"])
     data = {"run": outdir, "stamp": p["name"], "meta": meta, "automated_counts": dict(counts),
             "failed_calls": failed_calls, "known_counts": known_counts, "errors": dict(errors),
+            "nonempty_or_unknown_probes": nonempty_or_unknown_probes,
             "retry_surpluses": retry_surpluses, "retry_conflicts": retry_conflicts,
             "retry_identity_conflicts": identity_conflicts,
             "queries": queries, "blocks": blocks, "block_names": block_names,
@@ -1654,7 +1700,7 @@ def stats(d: dict) -> dict:
                                and not (estimated or allocation_unknown or mismatch or d.get("visible_count_issues")
                                         or d.get("manual_surpluses") or any(_selected_retry_surpluses(d))) else None)
     counts_only_without_records = acquired == 0 and any(
-        member["meta"].get("counts_only") and _int(value) != 0 for member, _, _, value in _selected_run_calls(d))
+        block in selected_blocks and backend in backends for block, backend in d["nonempty_or_unknown_probes"])
     result["db_to_screen"] = None if counts_only_without_records else result["db_unique"]
     result["n_displayed"] = len(d["unique"])
     result["n_display_removed"] = n_unique - result["n_displayed"] if result["n_unique"] is not None else None
@@ -1755,8 +1801,8 @@ def suggest(d: dict, s: dict, lang: str = "en") -> list[str]:
         out.append(_("Obtain researcher approval before adding databases or expanding the search.")
                    + " " + _("Run the revised search independently."))
     if d.get("acquired_unique", d["unique"]) and not s["oa_checked"] and not meta.get("pdfs"):
-        out.append(_("Open-access status was not looked up; rerun with `--pdfs` (optionally "
-                     "`--pdf-blocks`) to collect legal OA PDF links via Unpaywall.") + " " + approval)
+        out.append(_("Use `project.py oa` for saved project records. A retry of the same acquisition can also request "
+                     "Unpaywall links with `--pdfs` (optionally `--pdf-blocks`)."))
     if (d["unique"] and not d.get("screening_scoped")
             and _screening_evidence(d, s)[0].get("records_screened") is None):
         out.append(_("The PRISMA flow's manual stages are empty: fill in {file} (screened / "
@@ -2678,6 +2724,29 @@ def _manual_search_selected(d, member):
             and (selected_blocks is None or d.get("resolved_block_aliases", {}).get(block, block) in selected_blocks))
 
 
+def _uncertain_run_settings(d):
+    blocks, backends = d.get("record_selection", (None, None))
+    aliases = d.get("resolved_block_aliases", {})
+    if blocks == [] or (backends is not None and all(backend.startswith("manual:") for backend in backends)):
+        return
+    for member in d.get("members", ()):
+        if "archived_call_scope" not in member:
+            continue
+        scope = member["archived_call_scope"]
+        if scope is None or any((blocks is None or aliases.get(block, block) in blocks)
+                                and (backends is None or backend in backends) for block, backend in scope):
+            yield member["id"]
+
+
+def _run_restriction(mode, _):
+    counts_only, limit = mode
+    if counts_only:
+        return _("counts only, no records")
+    if limit is None:
+        return _("not recorded")
+    return _("record download capped at {limit} per block and backend, in provider order", limit=limit or _("n/a"))
+
+
 def _prisma_s_rows(d, s, lang: str = "en") -> list:
     _ = _i18n.translator(lang)
     meta, backends = d["meta"], d["backends"]
@@ -2704,8 +2773,12 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
         platforms = dict.fromkeys(m["source"].get("platform") or missing for m in batches)
         database_sources.append(f"{' / '.join(names)} ({_('Platform')}: {' / '.join(platforms)}; {search}; {ids})")
     dbs = [b for b in backends if b in selected_backends]
-    n_runs = len(selected_runs)
-    if d.get("project"):
+    uncertain_runs = set(_uncertain_run_settings(d))
+    n_runs = len(selected_runs.keys() | uncertain_runs)
+    if uncertain_runs:
+        updates = _("{n} selected run archive(s). Settings unverified for {members}.",
+                    n=n_runs, members=", ".join(sorted(uncertain_runs)))
+    elif d.get("project"):
         updates = _("{n} run(s) combined; see Timeline", n=n_runs)
     elif d["history"] is None:
         updates = _("Count history unavailable")
@@ -2714,16 +2787,18 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
         previous = {r["run_id"] for r in d["history"] if r["timestamp"] < cutoff}
         updates = (_("{n} earlier run(s) archived; counts tracked in counts_history.csv", n=len(previous))
                    if previous else _("No strictly earlier start is recorded in the count history"))
-    modes = {(m["meta"].get("counts_only"), m["meta"].get("limit")) for m in selected_runs.values()}
-    if any({"manifest", "configuration"}.intersection(m.get("damage", {})) for m in selected_runs.values()):
-        restrictions = missing
-    elif modes and all(counts_only for counts_only, _ in modes):
+    modes = {ident: (m["meta"].get("counts_only"), m["meta"].get("limit")) for ident, m in selected_runs.items()
+             if ident not in uncertain_runs}
+    if uncertain_runs:
+        lines = [f"{ident}: {_run_restriction(mode, _)}" for ident, mode in modes.items()]
+        lines.extend(f"{ident}: {missing}" for ident in sorted(uncertain_runs))
+        restrictions = "; ".join(lines)
+    elif modes and all(counts_only for counts_only, _limit in modes.values()):
         restrictions = _("counts only, no records")
-    elif len(modes) > 1:
+    elif len(set(modes.values())) > 1:
         restrictions = _("Mixed acquisition settings (see individual runs)")
     else:
-        restrictions = _("record download capped at {limit} per block and backend, in provider order",
-                         limit=next((limit for _, limit in modes), None) or _("n/a"))
+        restrictions = _run_restriction(next(iter(modes.values()), (None, None)), _)
     auto = {
         "1": "; ".join(part for part in (
              _("{dbs} (documented public APIs)", dbs=", ".join(dbs)) if dbs else "",
@@ -2753,8 +2828,7 @@ def _prisma_s_rows(d, s, lang: str = "en") -> list:
                 n=_.num(s["n_dupes"])),
     }
     if not dbs:
-        for item in ("2", "9"):
-            auto[item] = missing
+        auto["2"] = missing
     strategies = [auto["8"]] if auto["8"] else []
     strategies.extend(f"{m['id']}: {m['source'].get('search_query') or missing}"
                       for m in manual if m["method"] == "database")
