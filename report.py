@@ -815,10 +815,15 @@ def _stored_call_scope(run, stems, blocks, backends):
                 and ("backend" not in row or isinstance(row["backend"], str) and row["backend"] in backend_names))
 
     for name in ("junk", "all_records"):
-        if any(not matches(r, blocks, backends) or
-               ("blocks" in r and not _scope_names(r["blocks"], blocks, list, complete=False))
-               for r in _json(run / (name + ".json"), [])):
-            return False
+        for row in _json(run / (name + ".json"), []):
+            if (not matches(row, blocks, backends)
+                    or "blocks" in row and not _scope_names(row["blocks"], blocks, list, complete=False)):
+                return False
+            # Merged source tags identify a provider and member, without a block.
+            for tag in row.get("found_by") or ():
+                provider, separator, member = tag.rpartition("@")
+                if separator and member == run.name and provider not in backends:
+                    return False
     exports = run / "ris"
     if exports.exists() and any(file.is_symlink() or file.stem not in stems
                                 for file in exports.iterdir() if file.suffix == ".ris"):
@@ -885,7 +890,7 @@ def _corroborated_run_scope(run):
         if ("blocks" in oa and not _scope_names(oa["blocks"], blocks, list, complete=False)
                 or not _stored_call_scope(run, stems, blocks, backends)):
             return None
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     return [list(pair) for pair in stems.values()]
 

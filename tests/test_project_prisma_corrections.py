@@ -626,3 +626,74 @@ class ReportPopulationTests(unittest.TestCase):
         _, items = selected()
         self.assertNotIn(damaged.name, items["9"] + items["12"])
         self.assertIn("1 run(s) combined", items["12"])
+
+    def damaged_ads_and_healthy_crossref(self):
+        import test_project_retries as fixtures
+        archive = fixtures.ProjectRetryTests()
+        archive.out = self.root
+        healthy = archive.attempt(fixtures.FIRST, {"B": (7, [fixtures.article(1)])}, backend="crossref")
+        damaged = archive.attempt(fixtures.SECOND, {"B": (1, [fixtures.article(2)])}, backend="ads")
+        (damaged / "meta.json").write_bytes(b"[")
+        return healthy, damaged
+
+    def assert_crossref_draft(self, healthy, damaged, *, certified):
+        data = report.apply_filters(report.load_project(self.root), backends=["crossref"])
+        stats = report.stats(data)
+        items = {k: v for k, _, v in report._prisma_s_rows(data, stats)}
+        cap = "record download capped at 600 per block and backend, in provider order"
+        if certified:
+            self.assertEqual((items["9"], items["12"]), (cap, "1 run(s) combined; see Timeline"))
+        else:
+            self.assertEqual(items["9"], f"{healthy.name}: {cap}; {damaged.name}: not recorded")
+            self.assertEqual(items["12"], f"2 selected run archive(s). Settings unverified for {damaged.name}.")
+        self.assertEqual((stats["identified"], stats["retrieved"]), ({"crossref": 7}, {"crossref": 1}))
+        self.assertEqual([r["doi"] for r in data["unique"]], ["10.1234/1"])
+        self.assertEqual((stats["n_identified"], stats["n_retrieved"], stats["n_unique"]), (None, None, None))
+        receipts = self.root / "audit/reports"
+        previous = set(receipts.glob("*/snapshot.json"))
+        report.write_reports(d=data, formats=["txt"], quiet=True)
+        receipt, = set(receipts.glob("*/snapshot.json")) - previous
+        snapshot = json.loads(receipt.read_text())
+        inputs = json.loads((self.root / "audit/blobs" / snapshot["inputs_sha256"]).read_text())
+        scope = inputs["acquisitions"]["runs/" + damaged.name]["archived_call_scope"]
+        self.assertEqual(scope, [["B", "ads"]] if certified else None)
+        self.assertEqual((damaged / "meta.json").read_bytes(), b"[")
+
+    def test_damaged_scope_checks_secondary_providers_from_this_run(self):
+        healthy, damaged = self.damaged_ads_and_healthy_crossref()
+        ads, = json.loads((damaged / "records/B_ads.json").read_text())
+        ads["member"] = damaged.name
+        combined = damaged / "all_records.json"
+        for label, sources, certified in (
+                ("ADS only", [ads], True),
+                ("earlier project discovery", [ads, dict(ads, backend="crossref", member=healthy.name)], True),
+                ("unattributed legacy tag", [ads, dict(ads, found_by=["crossref"])], True),
+                ("same-run secondary source", [ads, dict(ads, backend="crossref")], False)):
+            with self.subTest(label=label):
+                row, = project.merge(sources)
+                self.assertEqual((row["backend"], row["blocks"]), ("ads", ["B"]))
+                if not certified:
+                    self.assertEqual(row["found_by"], ["ads@" + damaged.name, "crossref@" + damaged.name])
+                project.write_json(combined, [row])
+                original = combined.read_bytes()
+                self.assert_crossref_draft(healthy, damaged, certified=certified)
+                self.assertEqual(combined.read_bytes(), original)
+
+    def test_undecodable_checkpoint_preserves_draft_and_scope_uncertainty(self):
+        healthy, damaged = self.damaged_ads_and_healthy_crossref()
+        checkpoint = damaged / "pages/B_ads/000001.json"
+        checkpoint.parent.mkdir(parents=True)
+        header = b'{"block":"B","backend":"ads","rows":[],"response":'
+        nested = header + b"[" * 1100 + b"]" * 1100 + b"}"
+        # The same valid raw response exceeds the 3.9 JSON decoder's recursion limit
+        # but remains readable on interpreters with a higher decoding limit.
+        try:
+            json.loads(nested)
+            decodable = True
+        except RecursionError:
+            decodable = False
+        for raw, certified in ((header + b"[]}", True), (nested, decodable), (header + b"[", False)):
+            with self.subTest(size=len(raw), certified=certified):
+                checkpoint.write_bytes(raw)
+                self.assert_crossref_draft(healthy, damaged, certified=certified)
+                self.assertEqual(checkpoint.read_bytes(), raw)
