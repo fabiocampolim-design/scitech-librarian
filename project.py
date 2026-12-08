@@ -695,8 +695,12 @@ def manual_inputs(member: dict, *, records=None) -> list:
     return []
 
 
+def _is_import_id(value: str) -> bool:
+    return bool(value) and value not in {".", ".."} and Path(value).name == value and "\\" not in value
+
+
 def _prior_import(manual: Path, prior: str) -> dict:
-    if prior in {".", ".."} or Path(prior).name != prior or "\\" in prior:
+    if not _is_import_id(prior):
         raise ValueError(f"invalid prior import ID: {prior!r}")
     path = manual / prior
     if not (path / "records.json").is_file():
@@ -704,13 +708,40 @@ def _prior_import(manual: Path, prior: str) -> dict:
     return _source(path)
 
 
-def _import_links(manual: Path, who: str, same_search_as: str, supersedes: str, method: str | None) -> dict:
+def _linked_search_defaults(manual: Path, ident: str, source: dict) -> dict:
+    """Use the nearest explicit correction on this batch's path, or its archived search root."""
+    root = source.get("search_id") or ident
+    current = source
+    visited = {ident}
+    while ident != root and not current.get("supersedes"):
+        linked = current.get("same_search_as")
+        ident = linked or root  # Some legacy batches recorded only their search ID.
+        if not _is_import_id(ident):
+            if linked:
+                raise ValueError(f"invalid linked import ID: {ident!r}")
+            return source  # An older external search ID need not name an archived import.
+        if ident in visited:
+            raise ValueError(f"cycle in linked manual imports at {ident}")
+        visited.add(ident)
+        if not (manual / ident / "source.json").is_file():
+            return source  # Only the selected batch can corroborate its defaults.
+        current = _prior_import(manual, ident)
+        if (current.get("search_id") or ident) != root:
+            if linked:
+                raise ValueError(f"linked import {ident} belongs to a different search")
+            return source
+    return current
+
+
+def _import_links(manual: Path, who: str, same_search_as: str, supersedes: str, method: str | None) -> tuple[dict, dict]:
     if supersedes and not who.strip():
         raise ValueError("--supersedes requires --who to identify who recorded the revision")
     links = {ident: _prior_import(manual, ident) for ident in {same_search_as, supersedes} if ident}
     if same_search_as and method is not None and links[same_search_as].get("method", "other") != method:
         raise ValueError("--same-search-as requires the same acquisition method as the linked import")
-    return links
+    source = links.get(same_search_as or supersedes, {})
+    defaults = _linked_search_defaults(manual, same_search_as, source) if same_search_as else source
+    return links, defaults
 
 
 def ingest(outdir: Path, files: list, name: str | None = None, block: str | None = None, kind: str = "auto",
@@ -725,7 +756,7 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
     who = who or os.environ.get("LIBRARIAN_ACTOR", "")
     reason = reason or os.environ.get("LIBRARIAN_REASON", "")
     manual = Path(outdir) / "manual"
-    linked = _import_links(manual, who, same_search_as, supersedes, method)
+    linked, defaults = _import_links(manual, who, same_search_as, supersedes, method)
     if supersedes and not reason.strip():
         raise ValueError("--supersedes requires --reason to explain the correction")
     search_link = same_search_as or supersedes
@@ -738,13 +769,6 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
             raise ValueError("A linked import must keep its search's exploratory or formal designation.")
         exploratory = linked_purpose
     search_id = search_source.get("search_id") or search_link
-    defaults = search_source
-    if (same_search_as and search_id != search_link and search_id not in (".", "..")
-            and Path(search_id).name == search_id and "\\" not in search_id
-            and (manual / search_id / "source.json").is_file()):
-        root = _prior_import(manual, search_id)
-        if (root.get("search_id") or search_id) == search_id:
-            defaults = root
     previous = linked.get(supersedes, {})
     if supersedes and (previous.get("search_id") or supersedes) == search_id:
         previous_name = previous.get("display_name") or previous.get("name") or supersedes
@@ -763,7 +787,10 @@ def ingest(outdir: Path, files: list, name: str | None = None, block: str | None
     if reported_hits is _UNSET and method == "database":
         reported_hits = previous.get("reported_hits", _UNSET)
     if search_date is None:
-        search_date = previous.get("search_date") or defaults.get("search_date") or search_source.get("search_date", "")
+        # A correction can explicitly withdraw a date. A later export's own date
+        # cannot establish the search date that the reviewer left unknown.
+        fallback = "" if defaults.get("supersedes") else search_source.get("search_date", "")
+        search_date = previous.get("search_date", defaults.get("search_date") or fallback)
     if origin is None:
         origin = previous.get("origin", "")
     if acquisition_id is None:

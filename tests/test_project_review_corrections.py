@@ -589,3 +589,75 @@ class ReviewCorrections(unittest.TestCase):
         third = self.add(("C",), same_search_as=second)
         saved = json.loads((self.data / "manual" / third / "source.json").read_bytes())
         self.assertEqual(saved["display_name"], "Platform")
+
+    def test_link_to_a_correction_inherits_its_metadata_and_preserves_search_counts(self):
+        original = self.add(("A",), name="Mistyped", block="OLD", search_date="2020-01-01", reported_hits=30)
+        correction = self.add(("A",), supersedes=original, name="Verified source", block="Q",
+                              search_date="2024-02-03", reported_hits=18)
+        self.cli("exclude", original)
+        parents = [self.data / "manual" / ident / "source.json" for ident in (original, correction)]
+        before = [p.read_bytes() for p in parents]
+        added = self.add(("B",), same_search_as=correction)
+        src = json.loads((self.data / "manual" / added / "source.json").read_bytes())
+        self.assertEqual((src["display_name"], src["block"], src.get("search_date")),
+                         ("Verified source", "Q", "2024-02-03"))
+        self.assertEqual((src["search_id"], src["same_search_as"], src.get("reported_hits")),
+                         (original, correction, None))
+        flow, _ = self.draft()
+        self.assertEqual((flow["identified_by"], flow["retrieved"], flow["all_unique"]),
+                         ({"manual:Verified-source": 18}, 2, 2))
+        self.assertEqual([p.read_bytes() for p in parents], before)
+
+    def test_only_the_linked_branch_supplies_established_metadata_for_later_batches(self):
+        root = self.add(("A",), name="Original", block="OLD", search_date="2020-01-01", reported_hits=30)
+        corrected = self.add(("A",), supersedes=root, name="Verified", block="Q", search_date="2024-02-03",
+                             reported_hits=18)
+        self.add(("A",), supersedes=root, name="Independent correction", block="R", search_date="2025-01-01")
+        # The immediate batch has a local export label and date. Neither it nor
+        # a sibling correction defines the search cited by its saved link.
+        middle = self.add(("B",), same_search_as=corrected, name="batch-two", block="MANUAL",
+                          search_date="2025-02-01")
+        file = self.data / "manual" / middle / "source.json"
+        before = file.read_bytes()
+        third = self.add(("C",), same_search_as=middle)
+        fourth = self.add(("D",), same_search_as=third)
+        custom = self.add(("E",), same_search_as=middle, name="Requested", block="X", search_date="2026-04-01")
+        for ident, parent, expected in (
+                (third, middle, ("Verified", "Q", "2024-02-03")),
+                (fourth, third, ("Verified", "Q", "2024-02-03")),
+                (custom, middle, ("Requested", "X", "2026-04-01"))):
+            src = json.loads((self.data / "manual" / ident / "source.json").read_bytes())
+            self.assertEqual((src["display_name"], src["block"], src.get("search_date")), expected)
+            self.assertEqual((src["search_id"], src["same_search_as"], src.get("reported_hits")), (root, parent, None))
+        self.assertEqual(file.read_bytes(), before)
+
+    def test_corrected_empty_search_date_is_not_restored_by_a_secondary_export(self):
+        root = self.add(("A",), name="Database", block="Q", search_date="2020-01-01", reported_hits=9)
+        corrected = self.add(("A",), supersedes=root, search_date="")
+        middle = self.add(("B",), same_search_as=corrected, search_date="2025-02-01")
+        last = self.add(("C",), same_search_as=middle)
+        src = json.loads((self.data / "manual" / last / "source.json").read_bytes())
+        self.assertFalse(src.get("search_date"))
+        self.assertIsNone(src.get("reported_hits"))
+
+    def test_a_cyclic_batch_chain_is_refused_before_publishing_an_import(self):
+        root = self.add(("A",))
+        middle = self.add(("B",), same_search_as=root)
+        last = self.add(("C",), same_search_as=middle)
+        path = self.data / "manual" / middle / "source.json"
+        src = json.loads(path.read_bytes())
+        src["same_search_as"] = last
+        project.write_json(path, src)
+        before = list(sorted((self.data / "manual").iterdir()))
+        self.cli("ingest", str(self.root / "export.json"), "--same-search-as", last, rc=2)
+        self.cli("ingest", "--inbox", "--same-search-as", last, rc=2)
+        self.assertFalse((self.data / "inbox").exists())
+        self.assertEqual(list(sorted((self.data / "manual").iterdir())), before)
+
+    def test_linked_batch_keeps_an_observed_date_when_ordinary_root_has_none(self):
+        root = self.add(("A",), name="Platform", reported_hits=7)
+        second = self.add(("B",), same_search_as=root, search_date="2024-03-04")
+        last = self.add(("C",), same_search_as=second)
+        src = json.loads((self.data / "manual" / last / "source.json").read_bytes())
+        self.assertEqual(src.get("search_date"), "2024-03-04")
+        self.assertIsNone(src.get("reported_hits"))
