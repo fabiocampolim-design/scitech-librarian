@@ -14,6 +14,9 @@ does not add empty fields to older records.
 | Field | Value and meaning |
 | --- | --- |
 | `publication_type` | Text: `article-journal`, `article`, `book`, `chapter`, `paper-conference`, `proceedings`, `report`, `thesis`, or `document`. Recognized source aliases are normalized; an unfamiliar source label is retained verbatim. |
+| `publication_type_raw` | Original display label for a normalized alias, such as Scopus `Review` or RIS `EJOUR`. |
+| `year_raw` | Unresolved publication date. Manual imports keep the supplied text, or serialized CSL date parts, and log the input file and row. |
+| `issns` | Ordered distinct ISSN labels supplied together by one source, including the first label stored in `issn`. Present when multiple labels were supplied. |
 | `container_title` | Text: a containing book, proceedings volume or other source container. Older `journal` values remain available for compatibility. |
 | `volume`, `issue`, `pages` | Text, preserving labels, supplements, electronic locators, Roman numerals and supplied page-range punctuation. Integer labels are converted to text during normalization. |
 | `publisher` | Text naming the publisher supplied by the source. |
@@ -51,9 +54,16 @@ for missing authors to manufacture a match.
   report and thesis entries, retaining volume, number, pages, publisher,
   booktitle, ISBN, editor, school/institution and type. `number` supplies issue
   for ordinary entries and the report/thesis number for those types. Nested
-  braced text and braced organizational names are supported. The parser decodes
-  the literal escapes emitted by Librarian; it is not a full TeX interpreter
-  and does not expand BibTeX string macros or concatenated expressions.
+  braced text and braced organizational names are supported. Entries can use
+  braces or parentheses. Percent-line comments between fields and entries,
+  delimited `@comment` blocks and preambles are skipped. Supported values are
+  braced or quoted literals and bare nonnegative integers. Expand string macros
+  and concatenations to literals before import. Invalid delimiters, repeated
+  fields, string declarations and unsupported expressions produce an import error.
+  Text decoding supports common accents (such as acute, umlaut and cedilla),
+  letter commands such as `\ss` and `\ae`, and grouped text styling such as
+  `\emph{...}` and `\textit{...}`. Unknown alphabetic commands produce an
+  error. TeX commands are never executed.
 - RIS reads publication type, editors (`A2`/`ED`), container (`T2`/`BT`), volume,
   issue, pagination, publisher and genre. `AU`/`A1` are authors. `T2`/`BT`
   retains a container or series for every publication type. An `SN` value with
@@ -61,12 +71,37 @@ for missing authors to manufacture a match.
   book/chapter/proceedings types supply the ISBN fallback and other types supply
   ISSN. Native exports retain exact identifier kinds in a namespaced note when
   the ordinary tags could lose the distinction. This does not validate ISBN/ISSN
-  check digits or establish an edition match.
+  check digits for matching or establish an edition match. Repeated ISSN tags
+  retain source order. Separated paragraphs in `AB`/`N2` survive import and
+  export. Single physical continuation lines are joined with spaces. Full
+  journal tags (`JF`, `JO`) take precedence over abbreviated tags (`JA`, `J9`).
+  Nonempty usable year fields are selected in `PY`, `Y1`, `DA` order.
 - CSV reads the optional field names, common aliases such as `booktitle`,
   `document type` and `school`, ordered `editors_json`, and structured-name
   `author_names_json`/`editor_names_json`. Rich CSV exports add
-  those columns; legacy records retain the existing CSV header. JSON name
-  columns preserve organizations containing punctuation or the word “and”.
+  those columns. Exports append an `abstract` or `issn` column when any row
+  supplies the field. The basic header stays compatible for rows without
+  additional metadata. Structured bylines preserve punctuation and “and”.
+  Semicolons in plain author/editor cells delimit whole names. Without
+  semicolons the legacy “and” separator applies. Spreadsheet applications can
+  evaluate formula-like cell text. The writer warns once per affected CSV.
+  Import its cells as text to retain the original values.
+
+Manual imports recognize a four-digit year, year-first calendar dates with
+hyphens or slashes, slash-separated day/month dates ending in a four-digit year,
+RIS dates with empty trailing components, and English month names followed by
+a year. CSL date ranges must have valid endpoints in the same year to supply
+one publication year. Unrecognized or invalid dates leave the year empty.
+An empty recognized export produces a warning and retains its observed row
+count. A database hit count requires a separate observation. A DOI alone can
+identify a usable record.
+
+A source-supplied ISSN list, comma/semicolon-delimited field, repeated RIS
+tag, or separate CSV ISSN and eISSN columns can supply related labels. The
+first stays in the scalar `issn` for existing readers. Manual import warns
+about malformed labels and check-digit mismatches and preserves the labels.
+Automated runs summarize these diagnostics by block and provider in `run.log`.
+Multiple ISBN editions still require the original export.
 
 Crossref's built-in mapping retains its supplied type, container, volume, issue,
 page, publisher, first ISBN and ordered author/editor name evidence. Crossref
@@ -90,6 +125,16 @@ selection and acquisition limits are unchanged.
 | Report | `techreport` | `report` | `RPRT` |
 | Thesis | `misc`, or an explicitly supported degree type | `thesis` | `THES` |
 | Unrecognized type | `misc` | `document` | `GEN` |
+
+Scopus-style `Article` and `Review` map to journal articles, `Conference Paper`
+to conference papers, and RIS `EJOUR` to journal articles. The canonical CSL
+`article` keeps its generic meaning. A BibTeX conference paper or chapter uses
+`booktitle` for its container. An unknown type with a known venue retains the
+venue in `journal`. BibTeX DOI and URL fields preserve ordinary URI punctuation,
+including underscores and percent escapes, for BibTeX/BibLaTeX readers.
+Literal braces and backslashes require Librarian's text escapes and have
+reader-specific behavior. RIS writes one `SN` tag per ISSN. BibTeX, CSL-JSON
+and CSV use a comma-separated ISSN field.
 
 An unspecified thesis exports as BibTeX `misc`; Librarian does not assume a PhD
 or master's degree. The exact explicit `PhD thesis` and `Master's thesis` genres
@@ -118,6 +163,12 @@ an import/provider diagnostic rather than an inferred citation field.
 
 ## Merging and old archives
 
+Merging keeps the identifiers associated with the chosen venue. A source's
+multi-identifier observation remains available in bibliography evidence even
+when a different venue is selected. Conflicting sets stay separate. Venue
+names alone cannot establish that identifiers from different records belong to
+the same journal.
+
 Merging fills missing fields and keeps the first supplied nonempty value when
 sources disagree. Ordered editor lists are kept intact rather than combined
 into an invented order. Structured names can fill missing evidence only when
@@ -127,6 +178,11 @@ rather than reusing their old identity. `bibliography_conflicts` exposes disagre
 `bibliography_evidence` retains their actual source tags across repeated merges.
 For older already-merged records that cannot attribute a field to one member,
 the observation's source is `unknown`.
+
+New automated runs record `bibliography_version: 2` in `state.json` and
+`meta.json`. Offline run recovery uses the recorded interpretation. Absence
+selects the historical scalar ISSN and type/byline behavior. The worker
+locking protocol and archive format keep their existing version numbers.
 
 Checksums still cover the full ordered saved record content. Reading an older
 checksummed archive does not rewrite it or add newly recoverable fields. For

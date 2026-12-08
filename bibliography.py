@@ -18,3 +18,7 @@ validate_conflicts = _source._validate_bibliography_conflicts
 csl_people = _source._csl_people
 csl_name = _source._csl_name
 validate_names = _source._validate_name_details
+issn_values = _source._issn_values
+issn_fields = _source._issn_fields
+issn_problem = _source._issn_problem
+byline = _source._byline

@@ -677,23 +677,59 @@ def _provider_citations(row):
     return dict(row, cited_by=count)
 
 
+def _issn_values(value):
+    """Ordered source labels from one field; never infer identifiers from surrounding text."""
+    items = value if isinstance(value, (tuple, list)) else [value]
+    labels = []
+    for item in items:
+        if item is None:
+            continue
+        if not isinstance(item, str):
+            raise ValueError("expected ISSNs as text")
+        labels.extend(label.strip() for label in re.split(r"[,;]", item) if label.strip())
+    return list(dict.fromkeys(labels))
+
+
+def _issn_problem(label):
+    """Diagnose a supplied label without removing it from the record."""
+    if not re.fullmatch(r"[0-9]{4}-?[0-9]{3}[0-9Xx]", label):
+        return "unexpected ISSN format"
+    compact = label.upper().replace("-", "")
+    digits = [10 if digit == "X" else int(digit) for digit in compact]
+    if sum(digit * weight for digit, weight in zip(digits, range(8, 0, -1))) % 11:
+        return "ISSN check digit mismatch"
+    return ""
+
+
+def _issn_fields(value, additional=None):
+    labels = list(dict.fromkeys(_issn_values(value) + _issn_values(additional)))
+    fields = {"issn": labels[0] if labels else ""}
+    if len(labels) > 1:
+        fields["issns"] = labels
+    return fields
+
+
+def _byline(value):
+    return [part.strip() for part in re.split(";" if ";" in value else r"\band\b", value) if part.strip()]
+
+
 def _rec(title, year, doi, journal, authors, url, abstract="", cited=None, issn="") -> dict:
-    if isinstance(issn, list):
-        issn = next((s for s in issn if isinstance(s, str) and s.strip()), "")
     doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", (doi or "").strip(), flags=re.I)
     row = {"title": (title or "").strip(), "year": str(year or ""), "doi": doi,
            "journal": (journal or "").strip(), "authors": [a for a in (authors or []) if a],
            "url": url or "", "abstract": (abstract or "").strip(), "cited_by": cited,
-           "issn": (issn or "").strip()}
+           **_issn_fields(issn)}
     return _provider_citations(row)
 
 
 BIBLIOGRAPHY_TEXT_FIELDS = ("publication_type", "container_title", "volume", "issue", "pages", "publisher",
-               "isbn", "institution", "genre", "number")
+               "isbn", "institution", "genre", "number", "publication_type_raw", "year_raw")
 BIBLIOGRAPHY_NAME_FIELDS = ("author_names", "editor_names")
-BIBLIOGRAPHY_FIELDS = (*BIBLIOGRAPHY_TEXT_FIELDS, "editors", *BIBLIOGRAPHY_NAME_FIELDS)
+BIBLIOGRAPHY_FIELDS = (*BIBLIOGRAPHY_TEXT_FIELDS, "editors", "issns", *BIBLIOGRAPHY_NAME_FIELDS)
 _CSL_NAME_TEXT_FIELDS = ("literal", "family", "given", "non-dropping-particle", "dropping-particle", "suffix")
 _CSL_NAME_BOOL_FIELDS = ("comma-suffix", "static-ordering", "parse-names")
+_BIBLIOGRAPHY_DISPLAY_TYPES = {"Article": "article-journal", "Review": "article-journal",
+                               "Conference Paper": "paper-conference"}
 _BIBLIOGRAPHY_ALIASES = {"journal-article": "article-journal", "journal article": "article-journal",
             "book-chapter": "chapter", "book-section": "chapter", "incollection": "chapter",
             "inbook": "chapter", "proceedings-article": "paper-conference",
@@ -711,10 +747,12 @@ _BIBLIOGRAPHY_RIS_TYPES = {"article-journal": "JOUR", "article": "GEN", "book": 
              "document": "GEN"}
 
 
-def _bibliography_metadata(record):
+def _bibliography_metadata(record, *, legacy=False):
     """Return supplied fields only; an absent field never acquires a default."""
     result = {}
     for field in BIBLIOGRAPHY_TEXT_FIELDS:
+        if legacy and field in ("publication_type_raw", "year_raw"):
+            continue
         value = record.get(field)
         if value is None:
             continue
@@ -726,11 +764,16 @@ def _bibliography_metadata(record):
             result[field] = value.strip()
     if "publication_type" in result:
         value = result["publication_type"]
-        result["publication_type"] = _BIBLIOGRAPHY_ALIASES.get(value.casefold(), value)
+        # The canonical CSL "article" can denote a preprint. Preserve its meaning
+        # alongside the distinct provider display labels.
+        canonical = _BIBLIOGRAPHY_ALIASES.get(value.casefold(), value)
+        result["publication_type"] = canonical if legacy else _BIBLIOGRAPHY_DISPLAY_TYPES.get(value, canonical)
+        if not legacy and value != result["publication_type"]:
+            result.setdefault("publication_type_raw", value)
     editors = record.get("editors")
     if editors is not None:
         if isinstance(editors, str):
-            editors = [part.strip() for part in re.split(r";|\band\b", editors) if part.strip()]
+            editors = re.split(r";|\band\b", editors) if legacy else _byline(editors)
         if not isinstance(editors, (list, tuple)) or any(not isinstance(name, str) for name in editors):
             raise ValueError("expected editor names as text")
         names = [name.strip() for name in editors if name.strip()]
@@ -758,7 +801,7 @@ def _validate_bibliography_conflicts(conflicts):
             if not isinstance(observation, dict) or not isinstance(observation.get("source"), str):
                 raise ValueError("invalid bibliography_conflicts observation")
             value = observation.get("value")
-            if field == "editors":
+            if field in ("editors", "issns"):
                 valid = isinstance(value, list) and all(isinstance(name, str) for name in value)
             elif field in BIBLIOGRAPHY_NAME_FIELDS:
                 _validate_name_details(value)
@@ -837,7 +880,7 @@ def _require_reference(row):
     """Require at least one bibliographic field supplied by the provider."""
     if not isinstance(row, dict):
         raise ValueError("expected a record object")
-    for key in ("title", "year", "doi", "journal", "authors", "url", "abstract", "issn"):
+    for key in ("title", "year", "doi", "journal", "authors", "url", "abstract", "issn", "issns"):
         value = row.get(key)
         if key == "year" and type(value) is int and value > 0:
             return row
@@ -1094,7 +1137,7 @@ DEFAULT_BACKENDS: dict[str, dict] = {
                              "first_page": "biblio.first_page", "last_page": "biblio.last_page",
                              "container_title": "primary_location.source.display_name",
                              "journal": "primary_location.source.display_name",
-                             "issn": "primary_location.source.issn_l",
+                             "issn": "primary_location.source.issn_l", "issns": "primary_location.source.issn",
                              "authors": "authorships[].author.display_name",
                              "url": "id",
                              "abstract": {"path": "abstract_inverted_index",
@@ -1159,7 +1202,7 @@ DEFAULT_BACKENDS: dict[str, dict] = {
                              "editors": {"path": "editor[]", "transform": "given_family_literal"},
                              "author_names": {"path": "author[]", "transform": "crossref_name_details"},
                              "editor_names": {"path": "editor[]", "transform": "crossref_name_details"},
-                             "issn": "ISSN[0]",
+                             "issn": "ISSN",
                              "authors": {"path": "author[]", "transform": "given_family"},
                              "url": "URL", "abstract": "abstract",
                              "cited": "is-referenced-by-count"}},
@@ -1219,7 +1262,7 @@ DEFAULT_BACKENDS: dict[str, dict] = {
                   "fields": {"title": "dc:title",
                              "year": {"path": "prism:coverDate", "first4": True},
                              "doi": "prism:doi", "journal": "prism:publicationName",
-                             "issn": "prism:issn",
+                             "issn": "prism:issn", "issns": "prism:eIssn",
                              "authors": {"path": "dc:creator", "aslist": True},
                              "url": "prism:url", "abstract": "dc:description",
                              "cited": "citedby-count"}},
@@ -1250,7 +1293,7 @@ DEFAULT_BACKENDS: dict[str, dict] = {
         "parse": {"total": "metadata.total", "items": "hits",
                   "fields": {"title": "title", "year": "source.publishYear",
                              "doi": "identifiers.doi", "journal": "source.sourceTitle",
-                             "issn": "identifiers.issn|identifiers.eissn",
+                             "issn": "identifiers.issn", "issns": "identifiers.eissn",
                              "authors": "names.authors[].displayName",
                              "url": "links.record",
                              "cited": "citations[0].count"}},
@@ -1397,17 +1440,29 @@ _WORK_ID_PATHS = {DEFAULT_BACKENDS[name]["request"]["url"]: path for name, path 
     ("ads", "bibcode"), ("scopus", "eid|dc:identifier"), ("wos", "uid"), ("crossref", "DOI"))}
 
 
-def _json_record(item, fields, record_id_path=None):
+def _json_record(item, fields, record_id_path=None, legacy_bibliography=False):
     if not isinstance(item, dict):
         raise ValueError("expected a record object")
     f = {k: _field(item, spec, defaults=False) for k, spec in fields.items()}
+    if legacy_bibliography:
+        f.pop("issns", None)
     _require_reference(f)
     # Display defaults may enrich a real record, but cannot establish that one exists.
     for k, spec in fields.items():
-        if f[k] in (None, "", []) and isinstance(spec, dict) and ("default" in spec or "template" in spec):
+        if f.get(k) in (None, "", []) and isinstance(spec, dict) and ("default" in spec or "template" in spec):
             f[k] = _field(item, spec)
+    issn = f.get("issn")
+    if legacy_bibliography and isinstance(issn, list):
+        issn = next((item for item in issn if isinstance(item, str) and item.strip()), "")
     row = _rec(f.get("title"), f.get("year"), f.get("doi"), f.get("journal"),
-               f.get("authors"), f.get("url"), f.get("abstract"), f.get("cited"), f.get("issn"))
+               f.get("authors"), f.get("url"), f.get("abstract"), f.get("cited"), issn)
+    if legacy_bibliography:
+        # Pre-protocol responses have no stored rows. Rebuild exactly the original
+        # scalar projection, including a source cell containing a comma.
+        row["issn"] = (issn or "").strip()
+        row.pop("issns", None)
+    elif f.get("issns"):
+        row.update(_issn_fields(issn, f["issns"]))
     if not f.get("pages") and f.get("first_page") not in (None, ""):
         first, last = f["first_page"], f.get("last_page")
         if type(first) not in (str, int) or last is not None and type(last) not in (str, int):
@@ -1415,7 +1470,7 @@ def _json_record(item, fields, record_id_path=None):
         f["pages"] = str(first)
         if last not in (None, "") and str(last) != str(first):
             f["pages"] += "-" + str(last)
-    row.update(_bibliography_metadata(f))
+    row.update(_bibliography_metadata(f, legacy=legacy_bibliography))
     if record_id_path:
         identifier = _extract(item, record_id_path)
         if type(identifier) in (str, int) and str(identifier).strip():
@@ -2062,15 +2117,15 @@ def write_ris(recs, path: Path):
             elif r.get("journal") and publication_type in ("chapter", "paper-conference"):
                 f.write(f"T2  - {r['journal']}\n")
             issn = (r.get("issn") or "").strip()
-            if issn:
-                f.write(f"SN  - {issn}\n")
+            for label in r.get("issns") or ([issn] if issn else []):
+                f.write(f"SN  - {label}\n")
             if r.get("isbn"):
                 f.write(f"SN  - {r['isbn']}\n")
             for field, tag in (("volume", "VL"), ("issue", "IS"), ("pages", "SP"),
                                ("publisher", "PB"), ("genre", "M3")):
                 if r.get(field):
                     f.write(f"{tag}  - {r[field]}\n")
-            extension = {field: r[field] for field in ("institution", "number") if r.get(field)}
+            extension = {field: r[field] for field in ("institution", "number", "publication_type_raw", "year_raw") if r.get(field)}
             extension.update(_bibliography_name_metadata(r))
             if publication_type and (publication_type not in _BIBLIOGRAPHY_RIS_TYPES or publication_type == "article"):
                 extension["publication_type"] = publication_type
@@ -2079,6 +2134,8 @@ def write_ris(recs, path: Path):
             if ((r.get("isbn") and (issn or publication_type not in ("book", "chapter", "proceedings")))
                     or (issn and publication_type in ("book", "chapter", "proceedings"))):
                 extension.update(isbn=r.get("isbn", ""), issn=issn)
+                if r.get("issns"):
+                    extension["issns"] = r["issns"]
             if extension:
                 f.write("N1  - librarian:" + json.dumps(extension, ensure_ascii=False) + "\n")
             if r.get("block"):
@@ -2088,7 +2145,7 @@ def write_ris(recs, path: Path):
             if r["url"]:
                 f.write(f"UR  - {r['url']}\n")
             if r["abstract"]:
-                f.write(f"AB  - {r['abstract']}\n")
+                f.write("AB  - " + "\n      ".join(r["abstract"].splitlines()) + "\n")
             f.write("ER  - \n\n")
 
 
@@ -2110,6 +2167,9 @@ _BIB_ESC = {"\\": r"\textbackslash{}", "&": r"\&", "%": r"\%", "$": r"\$", "#": 
 # Balanced TeX commands also work for an unmatched brace in abstract text.
 _BIB_ABSTRACT_ESC = str.maketrans({**_BIB_ESC, "{": r"\textbraceleft{}", "}": r"\textbraceright{}",
                                    "^": r"\textasciicircum{}"})
+
+
+_BIB_IDENTIFIER_ESC = str.maketrans({char: _BIB_ABSTRACT_ESC[ord(char)] for char in "{}\\"})
 
 
 def _bib_esc(s) -> str:
@@ -2146,16 +2206,22 @@ def write_bibtex(recs, path: Path):
                 if name_metadata.get(field):
                     f.write(f"  librarian_{field} = {{{esc(json.dumps(name_metadata[field], ensure_ascii=False))}}},\n")
             journal = r.get("journal") or r.get("container_title")
-            if journal and (not publication_type or publication_type in ("article-journal", "article")):
+            if journal and publication_type not in ("chapter", "paper-conference"):
                 f.write(f"  journal = {{{esc(journal)}}},\n")
             if publication_type in ("chapter", "paper-conference") and (r.get("container_title") or r.get("journal")):
                 f.write(f"  booktitle = {{{esc(r.get('container_title') or r['journal'])}}},\n")
             for field, bib_field in (("volume", "volume"), ("pages", "pages"),
-                                     ("publisher", "publisher"), ("isbn", "isbn"), ("issn", "issn"),
+                                     ("publisher", "publisher"), ("isbn", "isbn"),
                                      ("institution", "school" if publication_type == "thesis" else "institution"),
                                      ("genre", "type"), ("container_title", "librarian_container_title")):
                 if r.get(field):
                     f.write(f"  {bib_field} = {{{esc(r[field])}}},\n")
+            if r.get("issn"):
+                labels = r.get("issns") or [r["issn"]]
+                f.write(f"  issn = {{{esc(', '.join(labels))}}},\n")
+            for field in ("publication_type_raw", "year_raw"):
+                if r.get(field):
+                    f.write(f"  librarian_{field} = {{{esc(r[field])}}},\n")
             number_field = "number" if publication_type in ("report", "thesis") else "issue"
             if r.get(number_field):
                 f.write(f"  number = {{{esc(r[number_field])}}},\n")
@@ -2166,10 +2232,12 @@ def write_bibtex(recs, path: Path):
                 f.write(f"  librarian_type = {{{esc(publication_type)}}},\n")
             if r["year"]:
                 f.write(f"  year = {{{esc(r['year'])}}},\n")
-            if r["doi"]:
-                f.write(f"  doi = {{{esc(r['doi'])}}},\n")
-            if r["url"]:
-                f.write(f"  url = {{{esc(r['url'])}}},\n")
+            for field in ("doi", "url"):
+                if r.get(field):
+                    # BibLaTeX reads identifiers verbatim. Keep normal URI punctuation
+                    # literal and protect only characters which break field boundaries.
+                    value = r[field].translate(_BIB_IDENTIFIER_ESC)
+                    f.write(f"  {field} = {{{value}}},\n")
             abstract = (r.get("abstract") or "").strip()
             if abstract:
                 f.write(f"  abstract = {{{abstract.translate(_BIB_ABSTRACT_ESC)}}},\n")
@@ -2200,7 +2268,10 @@ def write_csl(recs, path: Path):
                                  ("genre", "genre"), ("number", "number")):
             if r.get(field):
                 it[csl_field] = r[field]
+        if r.get("issns"):
+            it["ISSN"] = ", ".join(r["issns"])
         extension = _bibliography_name_metadata(r)
+        extension.update({field: r[field] for field in ("publication_type_raw", "year_raw") if r.get(field)})
         if publication_type and kind != publication_type:
             extension["publication_type"] = publication_type
         if r.get("institution"):
@@ -2233,9 +2304,11 @@ def write_csv(recs, path: Path):
     # Keep the legacy header for legacy records; rich exports add optional cells.
     rich = any(any(record.get(field) for field in BIBLIOGRAPHY_FIELDS) for record in recs)
     extra = (*BIBLIOGRAPHY_TEXT_FIELDS, "editors_json", *(field + "_json" for field in BIBLIOGRAPHY_NAME_FIELDS)) if rich else ()
+    optional = [field for field in ("abstract", "issn") if any(r.get(field) for r in recs)]
+    formula_warning = False
     with path.open("w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
-        w.writerow((*columns, "authors_json", *extra))
+        w.writerow((*columns, "authors_json", *extra, *optional))
         for r in recs:
             row = [r.get(column) for column in columns]
             row.append(json.dumps(r.get("authors") or [], ensure_ascii=False))
@@ -2244,6 +2317,13 @@ def write_csv(recs, path: Path):
                 row.append(json.dumps(r.get("editors") or [], ensure_ascii=False))
                 name_metadata = _bibliography_name_metadata(r)
                 row.extend(json.dumps(name_metadata.get(field) or [], ensure_ascii=False) for field in BIBLIOGRAPHY_NAME_FIELDS)
+            for field in optional:
+                row.append(", ".join(r["issns"]) if field == "issn" and r.get("issns") else r.get(field))
+            if not formula_warning and any(isinstance(cell, str) and
+                    cell.lstrip().startswith(("=", "+", "-", "@")) for cell in row):
+                logging.getLogger("librarian").warning(
+                    "CSV contains formula-like text. Import cells as text when opening in a spreadsheet.")
+                formula_warning = True
             w.writerow(row)
 
 
@@ -2812,11 +2892,11 @@ def diagnosis_lines(findings: list) -> list[str]:
 
 # ---------------------------------------------------------------------------
 
-def _unique_records(everything, run, started, _project):
+def _unique_records(everything, run, started, _project, *, legacy_bibliography=False):
     uniq = []
     if everything:
         if _project:                                  # one dedup rule for runs and projects
-            uniq = _project.merge(everything)
+            uniq = _project.merge(everything, legacy_bibliography=legacy_bibliography)
         else:
             by_key = {}
             for r in sorted(everything, key=lambda x: x["cited_by"] if x.get("cited_by") is not None else -1,
@@ -2862,7 +2942,7 @@ def _recovery_json(path, expected, default=None):
     return data
 
 
-def _legacy_page_rows(page, definition, available, entry_digests):
+def _legacy_page_rows(page, definition, available, entry_digests, *, legacy_bibliography=True):
     """Reparse only the supplied provider response. Older checkpoints have no row digest."""
     body = page.get("response")
     if body is None:
@@ -2887,7 +2967,7 @@ def _legacy_page_rows(page, definition, available, entry_digests):
         if not isinstance(body, dict) or entries is None:
             raise ValueError("Cannot verify legacy provider response")
         record_id = parse.get("record_id", _WORK_ID_PATHS.get(definition["request"]["url"]))
-        rows, problem = _parse_page(entries[:take], _json_record, parse["fields"], record_id)
+        rows, problem = _parse_page(entries[:take], _json_record, parse["fields"], record_id, legacy_bibliography)
         digest = _page_digest([item for _, item in entries], archived=True)
     if total != page["reported_hits"]:
         raise ValueError("Legacy response disagrees with checkpoint count")
@@ -2925,7 +3005,8 @@ def _recovery_call(run, state, block, backend, definition, started, limit):
             rows = page["rows"]
             page_error = page.get("error")
         else:
-            rows, page_error = _legacy_page_rows(page, definition, limit - offset, entry_digests)
+            rows, page_error = _legacy_page_rows(page, definition, limit - offset, entry_digests,
+                                                 legacy_bibliography="bibliography_version" not in state)
         if len(rows) > limit - offset:
             raise ValueError(f"{path}: persisted rows exceed the requested limit")
         for ordinal, row in enumerate(rows, offset):
@@ -3144,7 +3225,7 @@ def _validate_recovery_meta(run, state, meta, terminal):
     # State.started is UTC. Meta.started is the original local timestamp. A running
     # marker may legitimately lack the final status/time and recovery attribution.
     shared = (state.keys() & meta.keys()) - {"inputs", "started", "status", "finished", "recovery"}
-    provenance = {"who", "reason", "search_id", "retry_of", "run_id", "blocks", "backends",
+    provenance = {"bibliography_version", "who", "reason", "search_id", "retry_of", "run_id", "blocks", "backends",
                   "limit", "counts_only", "exploratory", "keep_junk", "pdfs"}
     for field in shared | provenance:
         if field in state or field in meta:
@@ -3174,6 +3255,9 @@ def _missing_call_error(started, pair, received, has_page):
 
 def _finalize_recovery(run, state, project, who, reason, confirmed):
     """Validate all source checkpoints and existing derivatives before publishing any recovery output."""
+    if "bibliography_version" in state and (type(state["bibliography_version"]) is not int
+                                             or state["bibliography_version"] != 2):
+        raise ValueError("unsupported bibliography version in archive")
     terminal = state["status"] in ("partial", "complete")
     limit = retry_settings(state)["limit"]
     blocks, backends = state["blocks"], state["backends"]
@@ -3291,7 +3375,7 @@ def _finalize_recovery(run, state, project, who, reason, confirmed):
             observed.update(enrichment or {})
         if terminal:
             projections[f"runs/{run.name}/records/{stem}.json"] = group, saved_rows[stem]
-    unique = _unique_records(rows, run, started, project)
+    unique = _unique_records(rows, run, started, project, legacy_bibliography="bibliography_version" not in state)
     if terminal or (run / "all_records.json").exists():
         combined = run / "all_records.json"
         saved_combined = _recovery_json(combined, list)
@@ -3663,7 +3747,8 @@ def _run_search(run, args, backends, definitions, queries, search_id, t_start, s
     if args.retry_of is not None:
         state["retry_of"] = args.retry_of
     source = _source_identity()
-    state.update(source, version=VERSION, writer_protocol=1, last_started=None, query_file=query_file_label(), timeout=args.timeout,
+    state.update(source, version=VERSION, writer_protocol=1, bibliography_version=2, last_started=None,
+                 query_file=query_file_label(), timeout=args.timeout,
                  effective_limits={b: _effective_limit(definitions[b], want) for b in backends},
                  pdf_blocks=list(args.pdf_blocks or args.blocks) if args.pdfs else [],
                  source_selection="explicit" if args.backends else "project")
@@ -3825,6 +3910,15 @@ def _run_search(run, args, backends, definitions, queries, search_id, t_start, s
     for (block, backend), number in negative_citations.items():
         log(f"    {block}/{backend}: negative citation counts on {number} record(s). "
             "Citations are unknown for those observations. See the archived provider pages.")
+
+    identifier_issues = Counter()
+    for row in chain(everything, junk_all):
+        for label in row.get("issns") or ([row["issn"]] if row.get("issn") else []):
+            problem = _issn_problem(label)
+            if problem:
+                identifier_issues[row["block"], row["backend"], problem] += 1
+    for (block, backend, problem), number in identifier_issues.items():
+        log(f"    {block}/{backend}: {problem} on {number} supplied label(s). See the archived records.")
 
     (run / "run.log").write_text("\n".join(log_lines), encoding="utf-8")
     meta = run_meta(stamp, args, backends, t_start, interrupted, run.name, definitions, source)

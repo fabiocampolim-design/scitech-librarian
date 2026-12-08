@@ -305,7 +305,9 @@ class BibliographyTests(unittest.TestCase):
                 for field, expected in record.items():
                     self.assertEqual(restored.get(field), expected, field)
                 out = self.directory / ("crlf" if ending == "\r\n" else "cr")
-                source = project.ingest(out, [path], who="Reviewer", reason="Import physical newlines")
+                with self.assertLogs("project", "WARNING") as messages:
+                    source = project.ingest(out, [path], who="Reviewer", reason="Import physical newlines")
+                self.assertIn("ISSN check digit mismatch", " ".join(messages.output))
                 archive = out / "manual" / source["import_id"]
                 self.assertEqual((archive / source["inputs"][0]["path"]).read_bytes(), data)
                 archived, = project.member_records(project.members(out)[0])
