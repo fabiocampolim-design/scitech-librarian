@@ -2,9 +2,9 @@
 # Copyright 2026 Fabio Campolim
 """GITHUBIFY conformance checker — the 17+ playbook rules as executable checks.
 
-Stdlib-only, single file, vendorable byte-identically into a repo's ``tests/``
-(rule 14: record the single source of truth — it is
-``claude/tools/GITHUBIFY/conformance.py`` — and ``cmp`` after every change).
+Stdlib-only, single file, vendorable byte-identically into a repo's ``tests/``.
+The canonical source is the owner's maintained private copy beside the
+configured rules file. Compare bytes after every update (rule 14).
 
 Usage:
     python conformance.py --repo <path> [--type from-scratch|study-and-contribute]
@@ -37,8 +37,9 @@ VERSION = "1.6.7"
 TEXT_EXT = {".py", ".md", ".ipynb", ".txt", ".yml", ".yaml", ".json", ".ps1",
             ".bib", ".cff", ".toml", ".cfg", ".ini", ".bat", ".sh", ".html",
             ".tex", ".rst", ".xml", ".csv"}
+# Include bulk research trees among the mirror directories.
 MIRROR_DIRS = ("mirror", "upstream", "repos", "forum", "papers",
-               "book", "books", "extracted", "literature")   # 1.5.0: PRACTICALMETEOROLOGY book/, PDFEXTRACT extracted/
+               "book", "books", "extracted", "literature", "competitors")
 NB_WARN, NB_FAIL = 1_000_000, 1_500_000   # rule 25: 1 MB target, 1.5 MB hard cap (Fabio 2026-08-31)
 PDF_WARN, PDF_MAX = 5_000_000, 20_000_000  # rule 7: a tracked PDF over 20 MB is literature; 5-20 MB is a built deck/manual to justify
 COMMUNITY = ("CONTRIBUTING.md", "CODE_OF_CONDUCT.md", "docs/DESIGN.md")   # rule 26
@@ -357,13 +358,31 @@ def _workflows(repo, ctx):
             and f.endswith((".yml", ".yaml"))]
 
 
+def _first_step_line(text, names):
+    """Line number of the first step that RUNS one of `names`, or -1.
+
+    Text mentions in comments and dependency-installation commands do not
+    establish execution order, so skip those lines when locating steps.
+    """
+    for n, line in enumerate(text.splitlines()):
+        stripped = line.strip().lstrip("- ").strip()
+        if stripped.startswith("#") or not stripped:
+            continue
+        body = stripped.split("#", 1)[0]
+        if re.search(r"\bpip\s+install\b|\buv\s+(pip\s+)?install\b", body):
+            continue
+        if any(name in body for name in names):
+            return n
+    return -1
+
+
 def chk_ci_pyflakes(repo, ctx):
     wfs = _workflows(repo, ctx)
     if not wfs:
         return "FAIL", "no .github/workflows/*.yml"
     for rel in wfs:
         text = read_text(repo, rel) or ""
-        i, j = text.find("pyflakes"), max(text.find("pytest"), text.find("unittest"))
+        i, j = _first_step_line(text, ("pyflakes",)),             _first_step_line(text, ("pytest", "unittest"))
         if i >= 0 and (j < 0 or i < j):
             return "PASS", "%s runs pyflakes before the suite" % rel
         if i >= 0:
@@ -442,8 +461,13 @@ def chk_tests_exist(repo, ctx):
 
 
 def chk_no_tracked_mirrors(repo, ctx):
-    bad = sorted({f.replace("\\", "/").split("/")[0] for f in ctx["files"]
-                  if f.replace("\\", "/").split("/")[0] in MIRROR_DIRS})
+    # A mirror directory may retain its own documentation under docs/.
+    # Other content under that directory remains a tracked-mirror finding.
+    bad = sorted({
+        parts[0] for f in ctx["files"]
+        for parts in [f.replace("\\", "/").split("/")]
+        if parts[0] in MIRROR_DIRS and not (len(parts) > 1 and parts[1] == "docs")
+    })
     if bad:
         return "FAIL", "tracked files under: " + ", ".join(bad) + " (rules 7/S1)"
     return "PASS", "no mirror/upstream/repos/forum/papers content tracked"
@@ -1051,14 +1075,28 @@ def run_keep(root):
             name, body = m.groups()
             pm = re.search(r"path:\s*([^,}]+)", body)
             if pm:
-                entries.append((section, name, pm.group(1).strip()))
+                am = re.search(r'absorbed:\s*"[^"]*?\binto\s+(claude/[^\s"(;,]+)', body)
+                entries.append((section, name, pm.group(1).strip(), am.group(1) if am else None))
 
     cat_of = {"githubify": "githubify", "yann": "yann"}
-    for sec, name, relpath in entries:
-        full = os.path.join(root, *relpath.replace("claude/", "", 1).split("/"))
+
+    def on_disk(rel):
+        return os.path.join(root, *rel.replace("claude/", "", 1).split("/"))
+
+    for sec, name, relpath, absorbed_into in entries:
+        full = on_disk(relpath)
         if not os.path.isdir(full):
-            results.append(dict(rule="K1", check="path", status="FAIL",
-                                detail="%s: manifest path %s missing" % (name, relpath)))
+            # A row absorbed into another project keeps its old path (KEEP rules/01) and the
+            # folder is deleted once the move is confirmed: check the absorbing target instead.
+            if absorbed_into and os.path.isdir(on_disk(absorbed_into)):
+                results.append(dict(rule="K1", check="path", status="PASS",
+                                    detail="%s: absorbed into %s" % (name, absorbed_into)))
+            elif absorbed_into:
+                results.append(dict(rule="K1", check="path", status="FAIL",
+                                    detail="%s: absorbed target %s missing" % (name, absorbed_into)))
+            else:
+                results.append(dict(rule="K1", check="path", status="FAIL",
+                                    detail="%s: manifest path %s missing" % (name, relpath)))
             continue
         marker = os.path.join(full, ".project-class")
         if not os.path.isfile(marker):

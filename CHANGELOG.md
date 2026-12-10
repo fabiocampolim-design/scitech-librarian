@@ -2,6 +2,12 @@
 
 All notable changes to scitech-librarian. Dates are release dates.
 
+## 3.7.1 - 2026-12-10
+
+- Use CORE's canonical search URL so requests reach the provider with their authorization and client identity intact. Existing editable provider configurations should use `https://api.core.ac.uk/v3/search/works/` for CORE's `request.url`; keep archived provider definitions unchanged.
+
+- Synchronize the vendored conformance checker with its canonical source.
+
 ## 3.7.0 - 2026-12-08
 
 ### Migration

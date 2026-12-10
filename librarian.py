@@ -56,7 +56,7 @@ from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
-VERSION = "3.7.0"
+VERSION = "3.7.1"
 
 
 def _report_lang(value: str) -> str:
@@ -1273,7 +1273,8 @@ DEFAULT_BACKENDS: dict[str, dict] = {
                  "value": "Bearer {key}", "optional": True,
                  "hint": "free key at https://core.ac.uk/services/api; "
                          "anonymous callers work but are rate-limited"},
-        "request": {"url": "https://api.core.ac.uk/v3/search/works",
+        # The canonical trailing slash avoids redirecting endpoint-only headers.
+        "request": {"url": "https://api.core.ac.uk/v3/search/works/",
                     "params": {"q": "{q}", "limit": "{n}", "offset": "{start}"},
                     "paging": {"style": "offset", "size": 100, "sleep": 0.3}},
         "parse": {"total": "totalHits", "items": "results",
@@ -1491,6 +1492,8 @@ def _auth_params(entry: dict, endpoint=None) -> dict:
 _WORK_ID_PATHS = {DEFAULT_BACKENDS[name]["request"]["url"]: path for name, path in (
     ("openalex", "id"), ("inspire", "id"), ("semanticscholar", "paperId"), ("core", "id"),
     ("ads", "bibcode"), ("scopus", "eid|dc:identifier"), ("wos", "uid"), ("crossref", "DOI"))}
+# Older CORE archives retain the pre-canonical URL in their provider definitions.
+_WORK_ID_PATHS["https://api.core.ac.uk/v3/search/works"] = "id"
 
 
 def _json_record(item, fields, record_id_path=None, legacy_bibliography=False):

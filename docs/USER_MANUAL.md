@@ -1,7 +1,7 @@
 ---
 title: "scitech-librarian — User Manual"
-subtitle: "version 3.7.0"
-date: "2026-12-08"
+subtitle: "version 3.7.1"
+date: "2026-12-10"
 lang: "en"
 ---
 
