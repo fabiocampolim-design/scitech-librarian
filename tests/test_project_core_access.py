@@ -8,7 +8,7 @@ import unittest
 from copy import deepcopy
 from email.message import Message
 from unittest.mock import patch
-from urllib.request import BaseHandler, build_opener
+from urllib.request import BaseHandler, HTTPSHandler, build_opener
 from urllib.response import addinfourl
 from urllib.parse import urlsplit, urlunsplit
 
@@ -45,8 +45,13 @@ class CoreAccessTests(unittest.TestCase):
     def test_builtin_core_search_reaches_provider_with_credential_and_identity(self):
         # CORE's slashless route redirects to the documented endpoint.
         # urllib drops endpoint-only headers, and CORE refuses the next request.
-        class CoreServer(BaseHandler):
+        class CoreServer(HTTPSHandler):
             handler_order = 100
+
+            def __init__(self):
+                # Replace the default HTTPS handler without loading a real
+                # platform trust store for this entirely synthetic transport.
+                BaseHandler.__init__(self)
 
             def https_open(self, request):
                 parts = urlsplit(request.full_url)
@@ -78,6 +83,8 @@ class CoreAccessTests(unittest.TestCase):
         with patch.dict(os.environ, {"CORE_API_KEY": "synthetic-core-key",
                                      "CORE_CONTACT_EMAIL": "core-contact@example.org"}, clear=True), \
                 patch("librarian.urllib.request.build_opener", side_effect=local_opener), \
+                patch("ssl._create_default_https_context",
+                      side_effect=AssertionError("real TLS context forbidden in offline fixture")), \
                 patch.object(socket, "create_connection", side_effect=AssertionError("external network forbidden")):
             try:
                 total, records = librarian._make_fetch(librarian.DEFAULT_BACKENDS["core"])("graphene", 2)
